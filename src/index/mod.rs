@@ -382,8 +382,11 @@ fn positions<'a>(
         .collect()
 }
 
+/// ファイルを置き換えても選ばれる宣言が変わらないように、ファイルの番号の順に並べる。
 fn add(table: &mut HashMap<Box<str>, Vec<Location>>, key: String, location: Location) {
-    table.entry(key.into()).or_default().push(location);
+    let locations = table.entry(key.into()).or_default();
+    let at = locations.partition_point(|other| other.file <= location.file);
+    locations.insert(at, location);
 }
 
 fn drop_file(table: &mut HashMap<Box<str>, Vec<Location>>, key: &str, file: usize) {
@@ -428,6 +431,31 @@ mod tests {
 
         index.set("b.php".into(), summary("<?php class B {}"));
         assert_eq!(index.classes("B").count(), 1);
+    }
+
+    #[test]
+    fn replacing_a_file_keeps_the_order_of_declarations() {
+        let mut index = Index::default();
+        let source = "<?php class A {} class A {} function f() {} const C = 1;";
+        for path in ["a.php", "b.php", "c.php"] {
+            index.set(path.into(), summary(source));
+        }
+        let order = |index: &Index| {
+            let classes = index.classes("A").map(|(path, class)| (path, class.range));
+            let functions = index.functions("f").map(|(path, f)| (path, f.range));
+            let constants = index.constants("C").map(|(path, c)| (path, c.range));
+            let all = classes.chain(functions).chain(constants);
+            all.map(|(path, range)| (path.unwrap().to_owned(), range))
+                .collect::<Vec<_>>()
+        };
+        let before = order(&index);
+        assert_eq!(before.len(), 12);
+
+        index.set("a.php".into(), summary(source));
+        assert_eq!(order(&index), before);
+        index.remove(Path::new("b.php"));
+        index.set("b.php".into(), summary(source));
+        assert_eq!(order(&index), before);
     }
 
     #[test]
