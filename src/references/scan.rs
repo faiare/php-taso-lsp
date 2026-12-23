@@ -14,6 +14,7 @@ use mago_syntax::cst::{
     UseItem, UseItems, UseType, Variable,
 };
 
+use super::documented::{Documented, Named, documented};
 use super::target::{Member, MemberKind, Reach, Target, receivers, short};
 use super::variables::{braced_name, string_content};
 use crate::index::{Index, is_word_byte};
@@ -71,6 +72,7 @@ pub(crate) fn scan(
     let mut answers = Answers::default();
     analyze(program, index, &mut answers);
     let mut scanner = Scanner {
+        source: program.source_text,
         index,
         answers: &answers,
         target,
@@ -84,9 +86,7 @@ pub(crate) fn scan(
     Node::Program(program).visit_children(|child| scanner.visit(child));
     scanner.close_block();
     scanner.known_strings();
-    if let Target::Class(name) = target {
-        scanner.documented(program, name);
-    }
+    scanner.documented(program);
     scanner.hits
 }
 
@@ -100,6 +100,7 @@ struct Block {
 }
 
 struct Scanner<'a> {
+    source: &'a [u8],
     index: &'a Index,
     answers: &'a Answers,
     target: &'a Target,
@@ -312,19 +313,137 @@ impl Scanner<'_> {
         }
     }
 
-    /// docblock の中の、同じクラスを指すように読める名前。
-    fn documented(&mut self, program: &Program, class: &str) {
+    // docblock。
+
+    fn documented(&mut self, program: &Program) {
+        if matches!(self.target, Target::Argument { .. }) {
+            return;
+        }
+        let words: Vec<&str> = [Some(self.target.name()), self.new_name]
+            .into_iter()
+            .flatten()
+            .collect();
+        let names = documented(program, |docblock| {
+            words.iter().any(|word| mentions(docblock.value, word))
+        });
+        let mut maybe = Vec::new();
+        for name in &names {
+            let reach = match (self.target, &name.named) {
+                (Target::Class(_), Named::Class(full)) => self.documented_class(name, full),
+                (Target::Member(member), Named::Member { class, name, kind })
+                    if member.kind.same_name(&member.name, name) =>
+                {
+                    self.documented_member(member, class, *kind)
+                }
+                (
+                    Target::Member(member),
+                    Named::Call {
+                        class: Some(class),
+                        name,
+                        ..
+                    },
+                ) if member.kind == MemberKind::Method
+                    && member.kind.same_name(&member.name, name) =>
+                {
+                    self.reach(member, class, member.kind).at_most_maybe()
+                }
+                (Target::Function(_), Named::Call { functions, .. }) => {
+                    let is = functions.iter().any(|name| self.target.is_named(name));
+                    if is { Reach::Maybe } else { Reach::Not }
+                }
+                _ => Reach::Not,
+            };
+            match reach {
+                Reach::Certain if name.is_certain => {
+                    if self.is_documented_alias(name) {
+                        self.hits.aliased.push(name.range);
+                    } else {
+                        self.hits.references.push(name.range);
+                    }
+                }
+                Reach::Certain if self.is_documented_alias(name) => {}
+                Reach::Certain | Reach::Maybe => maybe.push(name.range),
+                Reach::Not => {}
+            }
+        }
+        if let Target::Class(class) = self.target {
+            self.described(program, class, &mut maybe);
+        }
+        // タグと文章の両方で読んだものは、タグとして扱う。
+        let known = |range: &TextRange| {
+            self.hits.references.contains(range) || self.hits.aliased.contains(range)
+        };
+        maybe.retain(|range| !known(range));
+        self.hits.maybe.extend(maybe);
+    }
+
+    fn documented_class(&mut self, name: &Documented, full: &str) -> Reach {
+        let class = self.index.class(full);
+        if self
+            .target
+            .is_named(class.map_or(full, |class| &class.name))
+        {
+            return Reach::Certain;
+        }
+        // 改名した後の名前を書いているなら、別のものを指すようになる。
+        if name.is_certain && name.written == name.range {
+            self.occupies(short(full), name.range);
+        }
+        Reach::Not
+    }
+
+    fn documented_member(&self, member: &Member, class: &str, kind: Option<MemberKind>) -> Reach {
+        let reach = self.reach(member, class, member.kind);
+        match kind {
+            Some(kind) if kind == member.kind => reach,
+            Some(_) => Reach::Not,
+            // `Foo::bar` だけでは、同じ名前のメソッドと定数を見分けられない。
+            None => {
+                let other = match member.kind {
+                    MemberKind::Method => Some(MemberKind::Constant),
+                    MemberKind::Constant => Some(MemberKind::Method),
+                    MemberKind::Property => None,
+                };
+                let told_apart =
+                    other.is_some_and(|k| k.owner(self.index, class, &member.name).is_none());
+                if told_apart {
+                    reach
+                } else {
+                    reach.at_most_maybe()
+                }
+            }
+        }
+    }
+
+    /// 探すクラスに `as` で付けた別名で書いたものか。
+    fn is_documented_alias(&self, name: &Documented) -> bool {
+        let Named::Class(_) = name.named else {
+            return false;
+        };
+        let written = self.block_at(name.range.start).is_some_and(|block| {
+            let source = &self.source[name.range.start as usize..name.range.end as usize];
+            self.is_alias(block, &text(source))
+        });
+        written && name.written == name.range
+    }
+
+    /// `position` を含む、読み終えた名前空間。
+    fn block_at(&self, position: u32) -> Option<&Block> {
+        let before = self.blocks.iter().filter(|block| block.start <= position);
+        before.max_by_key(|block| block.start)
+    }
+
+    /// 文章の中の、同じクラスを指すように読める名前。
+    fn described(&self, program: &Program, class: &str, found: &mut Vec<TextRange>) {
         for trivia in &program.trivia {
             if trivia.kind != TriviaKind::DocBlockComment {
                 continue;
             }
             let start = TextRange::of(trivia).start;
-            let around = self.blocks.iter().filter(|block| block.start <= start);
-            let Some(block) = around.max_by_key(|block| block.start) else {
+            let Some(block) = self.block_at(start) else {
                 continue;
             };
             let mut at = start as usize;
-            let mut found = Vec::new();
             for word in trivia.value.split(|b| !is_word_byte(*b) && *b != b'\\') {
                 let end = at + word.len();
                 let span = trivia.span;
@@ -343,7 +462,6 @@ impl Scanner<'_> {
                 }
                 at = end + 1;
             }
-            self.hits.maybe.extend(found);
         }
     }
 
@@ -703,7 +821,7 @@ impl Scanner<'_> {
             return;
         };
         let value = text(string.value.unwrap_or(content));
-        if contains_word(&value, self.target.name()) {
+        if mentions(value.as_bytes(), self.target.name()) {
             self.strings.push(range);
         }
         // `Foo::bar` と `Foo@bar`。
@@ -739,10 +857,10 @@ impl Scanner<'_> {
     }
 }
 
-/// 大文字と小文字を区別せずに、単語 `word` を含むか。
-fn contains_word(text: &str, word: &str) -> bool {
-    let mut words = text.as_bytes().split(|byte| !is_word_byte(*byte));
-    words.any(|found| found.eq_ignore_ascii_case(word.as_bytes()))
+/// `text` に `word` があるか。大文字と小文字は区別しない。
+fn mentions(text: &[u8], word: &str) -> bool {
+    let mut windows = text.windows(word.len());
+    windows.any(|window| window.eq_ignore_ascii_case(word.as_bytes()))
 }
 
 /// 祖先のどれかから受け継ぐもの。1 つでも確かなら確か。

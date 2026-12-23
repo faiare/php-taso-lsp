@@ -1,0 +1,227 @@
+//! 尋ねられた位置にある名前と、その指すもの。
+
+use mago_syntax::cst::{Expression, Hint, Node, Program};
+
+use crate::index::{FileSummary, Index, summarize};
+use crate::infer::{Observer, Symbol, analyze};
+use crate::parse::TextRange;
+use crate::references::{Scopes, constant_name, documented};
+use crate::types::Type;
+
+/// 1 つの名前について分かったこと。
+pub struct Pointed {
+    /// 書かれた全体（名前空間と `$` を含む）。
+    pub name: TextRange,
+    /// 指すものが分からなければ `None`。
+    pub symbol: Option<Symbol>,
+    /// この名前で終わる、いちばん短い式（`$a` や `A::B`）と、その型。
+    pub expression: Option<TextRange>,
+    pub r#type: Type,
+}
+
+impl Pointed {
+    /// `offset` にある名前。名前の直後も含める。空白・文章・ただの文字列の中では `None`。
+    pub fn at(program: &Program, index: &Index, offset: u32) -> Option<Self> {
+        let Some(name) = name_at(program, offset) else {
+            return Self::in_docblock(program, index, offset)
+                .or_else(|| Self::in_define(program, offset));
+        };
+        let mut pointed = Self::new(name, None);
+        analyze(program, index, &mut pointed);
+        if pointed.symbol.is_none() {
+            // 宣言している名前そのもの。
+            pointed.symbol = declarations(&summarize(program))
+                .into_iter()
+                .find_map(|(range, symbol)| (range == name).then_some(symbol));
+        }
+        Some(pointed)
+    }
+
+    fn new(name: TextRange, symbol: Option<Symbol>) -> Self {
+        Self {
+            name,
+            symbol,
+            expression: None,
+            r#type: Type::Missing,
+        }
+    }
+
+    fn in_docblock(program: &Program, index: &Index, offset: u32) -> Option<Self> {
+        let contains = |range: TextRange| range.start <= offset && offset <= range.end;
+        let names = documented(program, |docblock| contains(TextRange::of(docblock)));
+        let mut here = names.iter().filter(|name| contains(name.written));
+        // 文章としても読めるものは、タグとして読んだ方を先に返してくる。
+        let name = here.next()?;
+        Some(Self::new(name.written, name.symbol(index)))
+    }
+
+    /// `define('NAME', 値)` の文字列。
+    fn in_define(program: &Program, offset: u32) -> Option<Self> {
+        let summary = summarize(program);
+        let mut constants = summary.constants.iter();
+        let here = |range: TextRange| range.start <= offset && offset <= range.end;
+        let constant = constants.find(|constant| here(constant.range))?;
+        Some(Self::new(
+            constant_name(constant),
+            Some(Symbol::GlobalConstant(constant.name.clone())),
+        ))
+    }
+
+    /// 参照を探す記号。[`Self::symbol`] に、推論が評価しない場所の変数を加えたもの。
+    pub fn searched(&self, program: &Program) -> Option<Symbol> {
+        self.symbol.clone().or_else(|| {
+            let variable = Scopes::of(program).at(self.name)?;
+            Some(Symbol::Variable(*variable.ranges.first()?))
+        })
+    }
+}
+
+impl Observer for Pointed {
+    fn expression(&mut self, range: TextRange, r#type: &Type) {
+        let ends_here = range.end == self.name.end && range.start <= self.name.start;
+        if ends_here
+            && self
+                .expression
+                .is_none_or(|known| range.start >= known.start)
+        {
+            self.expression = Some(range);
+            self.r#type = r#type.clone();
+        }
+    }
+
+    fn reference(&mut self, range: TextRange, symbol: Option<&Symbol>) {
+        // `App\Models\Post` の指すものは、最後の `Post` の範囲で知らせてくる。
+        if range.end == self.name.end && range.start >= self.name.start {
+            self.symbol = symbol.cloned();
+        }
+    }
+}
+
+/// `offset` にある名前。名前の直後も含める。コメント・空白・文字列の中では `None`。
+fn name_at(program: &Program, offset: u32) -> Option<TextRange> {
+    let mut before = None;
+    find_name(Node::Program(program), offset, &mut before).or(before)
+}
+
+/// `offset` を含む名前。すぐ前で終わる名前は `before` に入れる。
+fn find_name(node: Node, offset: u32, before: &mut Option<TextRange>) -> Option<TextRange> {
+    let mut found = None;
+    node.visit_children(|child| {
+        let range = TextRange::of(&child);
+        if found.is_some() || offset < range.start || range.end < offset {
+            return;
+        }
+        if !is_name(&child) {
+            found = find_name(child, offset, before);
+        } else if offset < range.end {
+            found = Some(range);
+        } else if range.start < range.end {
+            *before = Some(range);
+        }
+    });
+    found
+}
+
+fn is_name(node: &Node) -> bool {
+    matches!(
+        node,
+        Node::Identifier(_)
+            | Node::LocalIdentifier(_)
+            | Node::DirectVariable(_)
+            | Node::Expression(
+                Expression::Self_(_) | Expression::Static(_) | Expression::Parent(_)
+            )
+            | Node::Hint(Hint::Self_(_) | Hint::Static(_) | Hint::Parent(_))
+    )
+}
+
+/// ファイルの宣言の、名前の範囲と記号。
+pub fn declarations(summary: &FileSummary) -> Vec<(TextRange, Symbol)> {
+    let mut found = Vec::new();
+    for function in &summary.functions {
+        found.push((function.range, Symbol::Function(function.name.clone())));
+    }
+    for constant in &summary.constants {
+        let symbol = Symbol::GlobalConstant(constant.name.clone());
+        found.push((constant_name(constant), symbol));
+    }
+    for class in &summary.classes {
+        let owner = || class.name.clone();
+        found.push((class.range, Symbol::Class(owner())));
+        found.extend(class.methods.iter().map(|method| {
+            let name = method.name.clone();
+            let class = owner();
+            (method.range, Symbol::Method { class, name })
+        }));
+        found.extend(class.properties.iter().map(|property| {
+            let name = property.name.clone();
+            let class = owner();
+            (property.range, Symbol::Property { class, name })
+        }));
+        found.extend(class.constants.iter().map(|constant| {
+            let name = constant.name.clone();
+            let class = owner();
+            (constant.range, Symbol::Constant { class, name })
+        }));
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use mago_allocator::LocalArena;
+
+    use super::*;
+    use crate::parse::parse;
+
+    const SOURCE: &str = r#"<?php
+// $comment
+# foo
+/** @var Foo $doc */
+$a = 'text $a' . "in $b {$c->d}";
+namespace\foo(/* bar */ $e);
+$f = <<<TXT
+here $g doc
+TXT;
+?> html $h
+"#;
+
+    /// `marker` の先頭から `after` バイト後ろにある名前。
+    fn name(marker: &str, after: usize) -> Option<&'static str> {
+        let arena = LocalArena::new();
+        let offset = SOURCE.find(marker).unwrap() + after;
+        let range = name_at(
+            parse(&arena, SOURCE.as_bytes()),
+            u32::try_from(offset).unwrap(),
+        )?;
+        Some(&SOURCE[range.start as usize..range.end as usize])
+    }
+
+    #[test]
+    fn names_include_their_ends() {
+        assert_eq!(name("$a =", 0), Some("$a"));
+        assert_eq!(name("$a =", 2), Some("$a"));
+        assert_eq!(name("$a =", 3), None);
+        assert_eq!(name("namespace\\foo", 11), Some("namespace\\foo"));
+        // 前の名前の終わりより、後の名前の始まりを選ぶ。
+        assert_eq!(name("$c->d", 4), Some("d"));
+        assert_eq!(name("$c->d", 5), Some("d"));
+    }
+
+    #[test]
+    fn comments_strings_and_html_have_no_names() {
+        for marker in ["comment", "foo\n", "Foo", "doc */", "text", "a' .", "in $b"] {
+            assert_eq!(name(marker, 1), None, "{marker}");
+        }
+        for marker in ["bar", "here", "html", "h\n"] {
+            assert_eq!(name(marker, 0), None, "{marker}");
+        }
+    }
+
+    #[test]
+    fn variables_in_strings_are_names() {
+        assert_eq!(name("$b {", 1), Some("$b"));
+        assert_eq!(name("$c->", 0), Some("$c"));
+        assert_eq!(name("$g", 0), Some("$g"));
+    }
+}

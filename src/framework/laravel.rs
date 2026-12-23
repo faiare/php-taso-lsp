@@ -439,26 +439,17 @@ impl<'a> Laravel<'a> {
         (returns_query && self.custom_builder(model).is_some()).then(|| self.query(model))
     }
 
-    /// Builder・関係・コレクションが扱うモデル。
+    /// Builder か関係が扱うモデル。
     fn model_of(&self, object: &Type) -> Option<Arc<str>> {
         let Type::Class { name, arguments } = object else {
             return None;
         };
-        let argument = |arguments: &[Type]| arguments.first()?.class_name().cloned();
-        argument(arguments).or_else(|| {
-            // `@extends Builder<Post>`
-            self.parents(name).find_map(|class| {
-                let ancestors = &class.documented.as_ref()?.ancestors;
-                ancestors.iter().find_map(|ancestor| match ancestor {
-                    Type::Class { name, arguments }
-                        if matches!(self.kind(name), Kind::Builder | Kind::Relation) =>
-                    {
-                        argument(arguments)
-                    }
-                    _ => None,
-                })
-            })
-        })
+        let is_base = |name: &str| [BUILDER, RELATION].contains(&name);
+        let index = self.index;
+        let found = index.find_arguments(name, arguments, &is_base);
+        // `@extends` を書いていない独自の Builder には、[`Self::query`] がモデルを付けている。
+        let model = found.as_ref().unwrap_or(arguments).first();
+        model?.class_name().cloned()
     }
 
     /// Builder と関係のメソッド。自身にないものは、スコープ、`Query\Builder` の順に探される。
@@ -553,6 +544,15 @@ impl<'a> Laravel<'a> {
     // プロパティ。
 
     pub(super) fn property(&self, class: &str, name: &str, object: &Type) -> Option<Property> {
+        let mut property = self.magic(class, name, object)?;
+        if property.r#type.has_placeholders() {
+            property.r#type = Type::Missing;
+        }
+        Some(property)
+    }
+
+    /// `Model::getAttribute` の探す順に、列でないものを探す。
+    fn magic(&self, class: &str, name: &str, object: &Type) -> Option<Property> {
         if self.kind(class) != Kind::Model {
             return None;
         }
@@ -674,7 +674,7 @@ impl<'a> Laravel<'a> {
         let argument = |r#type: &Type| match r#type {
             Type::Class { name, arguments } if **name == *CASTS_ATTRIBUTES => arguments
                 .first()
-                .filter(|argument| !matches!(argument, Type::Template(_)))
+                .filter(|argument| !argument.has_placeholders())
                 .cloned(),
             _ => None,
         };
@@ -704,7 +704,7 @@ impl<'a> Laravel<'a> {
         let declared = found.r#type.bind(object, object).strip_null();
         let class = match &declared {
             Type::Class { name, arguments } if self.kind(name) == Kind::Relation => {
-                if !arguments.is_empty() {
+                if !arguments.is_empty() && !declared.has_placeholders() {
                     return Some(declared);
                 }
                 name.clone()
@@ -854,7 +854,11 @@ impl<'a> Laravel<'a> {
             Kind::Model => Some(class.clone()),
             Kind::Builder | Kind::Relation => self.model_of(receiver),
             _ if self.index.is_subclass(class, COLLECTION) => match receiver {
-                Type::Class { arguments, .. } => arguments.get(1)?.class_name().cloned(),
+                Type::Class { name, arguments } => {
+                    let is_base = |name: &str| *name == *COLLECTION;
+                    let found = self.index.find_arguments(name, arguments, &is_base)?;
+                    found.get(1)?.class_name().cloned()
+                }
                 _ => None,
             },
             _ => None,

@@ -1,6 +1,6 @@
 //! 探す記号と、クラスからその記号に行き着くか。
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::index::{Class, Constant, Index, constant_key};
 use crate::infer::Symbol;
@@ -19,6 +19,15 @@ impl MemberKind {
         match self {
             Self::Method => left.eq_ignore_ascii_case(right),
             Self::Property | Self::Constant => left == right,
+        }
+    }
+
+    pub(crate) fn symbol(self, class: &str, name: &str) -> Symbol {
+        let (class, name) = (class.into(), name.into());
+        match self {
+            Self::Method => Symbol::Method { class, name },
+            Self::Property => Symbol::Property { class, name },
+            Self::Constant => Symbol::Constant { class, name },
         }
     }
 
@@ -115,6 +124,14 @@ pub(crate) enum Reach {
 }
 
 impl Reach {
+    /// 書き方からは断定できないもの。
+    pub(crate) fn at_most_maybe(self) -> Self {
+        match self {
+            Self::Not => Self::Not,
+            Self::Certain | Self::Maybe => Self::Maybe,
+        }
+    }
+
     /// 持ち主が、いくつかのうちのどれか。
     pub(crate) fn any(each: impl Iterator<Item = Self>) -> Self {
         let mut all: Vec<Self> = each.collect();
@@ -147,6 +164,14 @@ impl Target {
     pub(crate) fn method(class: &str, name: &str, index: &Index) -> Self {
         let owners = [class].into_iter();
         Self::Member(Member::new(MemberKind::Method, name, owners, index))
+    }
+
+    /// `function` に渡す、名前付き引数 `name`。
+    pub(crate) fn argument(function: Self, name: &str) -> Self {
+        Self::Argument {
+            function: Box::new(function),
+            name: name.to_owned(),
+        }
     }
 
     /// ソースに書かれる、最後の部分の名前。
@@ -202,6 +227,33 @@ impl Member {
             owners,
             relatives,
         }
+    }
+
+    /// トレイトのメソッドに `as` で付けた別名。小文字にする。
+    pub(crate) fn aliases(&self, index: &Index) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        if self.kind != MemberKind::Method {
+            return found;
+        }
+        let files = index.files_with(&self.declared);
+        for class in files
+            .filter_map(|path| index.file(path))
+            .flat_map(|f| &f.classes)
+        {
+            for alias in &class.aliases {
+                let traits = match &alias.r#trait {
+                    Some(name) => std::slice::from_ref(name),
+                    None => &class.traits,
+                };
+                let reaches = |name: &str| self.reach(index, name, self.kind) != Reach::Not;
+                if self.kind.same_name(&self.declared, &alias.method)
+                    && traits.iter().any(|name| reaches(name))
+                {
+                    found.insert(alias.alias.to_ascii_lowercase());
+                }
+            }
+        }
+        found
     }
 
     pub(crate) fn is(&self, symbol: &Symbol) -> bool {

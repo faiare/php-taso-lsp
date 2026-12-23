@@ -171,8 +171,9 @@ impl Analyzer<'_> {
                 trivia: self.trivia,
                 deferred: self.deferred,
                 names: body.names.clone(),
-                local: self.class_local(body.class.as_deref()),
+                local: LocalNames::new(),
                 documented: Vec::new(),
+                expected: Vec::new(),
                 class: body.class.clone(),
                 scope: Scope::default(),
                 loops: 0,
@@ -183,6 +184,9 @@ impl Analyzer<'_> {
                 analyzer.scope = analyzer.instance_scope();
             }
             let class = body.class.as_deref();
+            if let Some(class) = class {
+                analyzer.enter_class(class);
+            }
             let class = class.and_then(|class| self.index.method_at(class, body.range));
             let class = class.map(|(class, _)| class);
             analyzer.declared_body(Some((class, function)), body.parameters, Some(body.block))
@@ -246,6 +250,7 @@ impl Analyzer<'_> {
             names: value.names.clone(),
             local: LocalNames::new(),
             documented: Vec::new(),
+            expected: Vec::new(),
             class: class.map(str::to_owned),
             scope: Scope::default(),
             loops: 0,

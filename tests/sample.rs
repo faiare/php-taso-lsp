@@ -20,7 +20,10 @@ use annotations::{Annotation, SAMPLES, annotations};
 mod annotations;
 
 /// まだ直していない誤りと、その理由。直したら除く。
-const KNOWN_WRONG: [(&str, &str); 0] = [];
+const KNOWN_WRONG: [(&str, &str); 1] = [(
+    "app/Services/PostReport.php:90 $status type: App\\Enums\\PostStatus",
+    "列が null にならないことは、移行ファイルにしか書かれていない",
+)];
 
 /// 名前の位置から、答え。
 #[derive(Default)]

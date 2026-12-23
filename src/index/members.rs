@@ -5,8 +5,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::narrow::{can_be_narrowed, is_vague, narrow};
-use super::{Class, ClassDocs, ClassKind, Constant, Function, Index, Property};
+use super::narrow::{can_be_narrowed, is_vague, narrow, settle};
+use super::{Class, ClassDocs, ClassKind, Constant, Function, Index, Parameter, Property};
 use crate::parse::TextRange;
 use crate::types::Type;
 
@@ -20,8 +20,36 @@ pub struct Found<'a, T> {
     pub member: &'a T,
     /// `@method` か `@property` にしかなければ `false`。どこで実際に宣言しているかは分からない。
     pub is_declared: bool,
-    /// メンバーの型か、戻り値の型。`self` は解決してあり、`static` は残っている。
+    /// メンバーの型か、戻り値の型。`self` は解決してあり、`static` と、`owner` の型引数など、使う場所で
+    /// 決まるもの（[`Type::has_placeholders`]）は残っている。
     pub r#type: Type,
+    /// 型宣言の型。`type` が使う場所で決まる（[`Type::is_open`]）ときだけ。[`Index::settle`] で使う。
+    pub declared: Option<Type>,
+}
+
+/// 引数の型。
+pub struct Accepted {
+    /// [`Found::type`] と同じ。
+    pub r#type: Type,
+    /// [`Found::declared`] と同じ。
+    pub declared: Option<Type>,
+}
+
+/// 親かインターフェースの docblock の型を、いまのクラスの型引数で表したもの。
+pub(super) struct Inherited {
+    pub r#type: Type,
+    /// 型引数で決まる型か。入れる型は、いまのクラスのために書かれているので、継承を確かめられなくても使う。
+    pub by_template: bool,
+}
+
+/// クラスの外の関数の引数。
+impl From<&Parameter> for Accepted {
+    fn from(parameter: &Parameter) -> Self {
+        Self {
+            r#type: parameter.r#type.clone(),
+            declared: parameter.declared.as_deref().cloned(),
+        }
+    }
 }
 
 impl<'a, T> Found<'a, T> {
@@ -32,6 +60,7 @@ impl<'a, T> Found<'a, T> {
             member,
             is_declared: true,
             r#type: declared.bind(&Type::class(user), &Type::Static),
+            declared: None,
         }
     }
 }
@@ -67,7 +96,11 @@ impl Member for Property {
     fn find<'a>(index: &'a Index, class: &'a Class, name: &str) -> Option<Found<'a, Self>> {
         index.lineage(class).find_map(|(owner, user)| {
             let property = owner.properties.iter().find(|p| p.is_named(name))?;
-            Some(Found::new(owner, user, property, &property.r#type))
+            let declared = property.declared.as_deref();
+            Some(Found {
+                declared: declared.map(|t| t.bind(&Type::class(user), &Type::Static)),
+                ..Found::new(owner, user, property, &property.r#type)
+            })
         })
     }
 
@@ -90,19 +123,43 @@ impl Index {
         let mut found = self.member::<Function>(self.class(class)?, name, &mut Vec::new())?;
         let docs = found.member.documented.as_ref();
         if let Some(declared) = docs.and_then(|docs| docs.declared.as_ref()) {
-            // docblock が、宣言したクラスの親を書いていれば、宣言の方が詳しい。
-            let fits = |documented: &str, declared: &str| !self.is_subclass(declared, documented);
             let owner = Type::class(&found.owner.name);
             let declared = declared.bind(&owner, &Type::Static);
-            found.r#type = narrow(&declared, &found.r#type, &fits).unwrap_or(declared);
+            if found.r#type.is_open() {
+                found.declared = Some(declared);
+            } else {
+                found.r#type = self.settle(found.r#type, Some(&declared));
+            }
         } else if !docs.is_some_and(|docs| docs.returns)
             && can_be_narrowed(&found.r#type)
             && let Some(inherited) = self.inherited_return(found.owner, &found.member.name)
-            && let Some(narrowed) = self.narrow_inherited(&found.r#type, &inherited)
         {
-            found.r#type = narrowed;
+            if inherited.r#type.is_open() {
+                found.declared = Some(std::mem::replace(&mut found.r#type, inherited.r#type));
+            } else if let Some(narrowed) = self.narrow_inherited(&found.r#type, &inherited) {
+                found.r#type = narrowed;
+            }
         }
         Some(found)
+    }
+
+    /// 使う場所で決まった後の `documented` と、型宣言の型（[`Found::declared`]）から選ぶ。
+    #[must_use]
+    pub fn settle(&self, documented: Type, declared: Option<&Type>) -> Type {
+        let Some(declared) = declared else {
+            return documented;
+        };
+        // docblock が、宣言したクラスの親を書いていれば、宣言の方が詳しい。
+        settle(declared, &documented, &|documented, declared| {
+            !self.is_subclass(declared, documented)
+        })
+    }
+
+    /// 宣言された型を、値の来る所から分かる `known` で詳しくする。
+    #[must_use]
+    pub fn refine(&self, declared: Type, known: &Type) -> Type {
+        let fits = |known: &str, declared: &str| self.is_subclass(known, declared);
+        narrow(&declared, known, &fits).unwrap_or(declared)
     }
 
     #[must_use]
@@ -134,16 +191,33 @@ impl Index {
     /// `@param` がなければ、親かインターフェースの同じメソッドのものを使う。
     #[must_use]
     pub fn parameter_types(&self, class: &Class, method: &Function) -> Vec<Type> {
+        let accepted = self.accepted(class, method).into_iter();
+        accepted.map(|accepted| accepted.r#type).collect()
+    }
+
+    /// [`Self::parameter_types`] と、型宣言の型。
+    #[must_use]
+    pub fn accepted(&self, class: &Class, method: &Function) -> Vec<Accepted> {
         let parameters = method.parameters.iter();
         parameters
             .map(|parameter| {
                 let of_class = Type::class(&class.name);
-                let declared = parameter.r#type.bind(&of_class, &Type::Static);
+                let r#type = parameter.r#type.bind(&of_class, &Type::Static);
+                let declared = parameter.declared.as_deref();
+                let declared = declared.map(|t| t.bind(&of_class, &Type::Static));
                 if parameter.documented {
-                    return declared;
+                    return Accepted { r#type, declared };
                 }
-                self.inherited_parameter(class, &method.name, &parameter.name, &declared)
-                    .unwrap_or(declared)
+                match self.inherited_parameter(class, &method.name, &parameter.name, &r#type) {
+                    Some(inherited) if inherited.is_open() => Accepted {
+                        r#type: inherited,
+                        declared: Some(r#type),
+                    },
+                    inherited => Accepted {
+                        r#type: inherited.unwrap_or(r#type),
+                        declared,
+                    },
+                }
             })
             .collect()
     }
@@ -163,8 +237,12 @@ impl Index {
             let method = owner.methods.iter().find(|m| m.is_named(method))?;
             let mut parameters = method.parameters.iter();
             let parameter = parameters.find(|p| p.documented && *p.name == *parameter)?;
-            Some(parameter.r#type.bind(&Type::class(user), &Type::Static))
+            let r#type = parameter.r#type.bind(&Type::class(user), &Type::Static);
+            Some(self.inherited_type(class, owner, method, r#type))
         })?;
+        if inherited.r#type.is_open() {
+            return Some(inherited.r#type);
+        }
         self.narrow_inherited(declared, &inherited)
     }
 
@@ -226,20 +304,18 @@ impl Index {
             .find_map(|(owner, user)| {
                 let docs = T::documented(owner.documented.as_ref()?);
                 let member = docs.iter().find(|m| m.is_named(name))?;
-                let r#type = match member.declared_type() {
-                    Type::Template(_) => &Type::Missing,
-                    r#type => r#type,
-                };
                 Some(Found {
                     is_declared: false,
-                    ..Found::new(owner, user, member, r#type)
+                    ..Found::new(owner, user, member, member.declared_type())
                 })
             });
         match (declared, documented) {
             (Some(mut found), Some(documented))
                 if documented.member.declared_type().is_defined() =>
             {
-                found.r#type = documented.r#type;
+                // 型引数は、書いたクラスのもの。
+                found.r#type = documented.r#type.replaced(&|_| Some(Type::Missing));
+                found.declared = None;
                 Some(found)
             }
             (Some(found), _) | (None, Some(found)) => Some(found),
@@ -260,7 +336,7 @@ impl Index {
     }
 
     /// `class` の親とインターフェースのうち、最も近い docblock の戻り値の型。
-    fn inherited_return(&self, class: &Class, name: &str) -> Option<Type> {
+    fn inherited_return(&self, class: &Class, name: &str) -> Option<Inherited> {
         self.lineage(class).skip(1).find_map(|(owner, user)| {
             let docs = owner.documented.iter().flat_map(|docs| &docs.methods);
             let documented = docs.filter(|method| method.returned.is_defined());
@@ -269,22 +345,31 @@ impl Index {
                 documented.is_some_and(|docs| docs.returns)
             });
             let method = documented.chain(methods).find(|m| m.is_named(name))?;
-            Some(method.returned.bind(&Type::class(user), &Type::Static))
+            let returned = method.returned.bind(&Type::class(user), &Type::Static);
+            Some(self.inherited_type(class, owner, method, returned))
         })
     }
 
     /// 継承した docblock は、いまの宣言より詳しいと分かるときだけ使う。
-    fn narrow_inherited(&self, declared: &Type, inherited: &Type) -> Option<Type> {
-        // 型引数による型。広すぎる宣言（`object` など）を、代わりに答えない。
-        if matches!(inherited, Type::Missing | Type::Template(_)) {
+    fn narrow_inherited(&self, declared: &Type, inherited: &Inherited) -> Option<Type> {
+        let Inherited {
+            r#type,
+            by_template,
+        } = inherited;
+        if *by_template && r#type.is_defined() {
+            return Some(self.settle(r#type.clone(), Some(declared)));
+        }
+        // 型引数が決まらない。広すぎる宣言（`object` など）を、代わりに答えない。
+        if *r#type == Type::Missing {
             return is_vague(declared).then_some(Type::Missing);
         }
-        narrow(declared, inherited, &|inherited, declared| {
+        narrow(declared, r#type, &|inherited, declared| {
             self.is_subclass(inherited, declared)
         })
     }
 
-    pub(crate) fn is_subclass(&self, class: &str, parent: &str) -> bool {
+    #[must_use]
+    pub fn is_subclass(&self, class: &str, parent: &str) -> bool {
         self.class(class).is_some_and(|class| {
             let mut ancestors = self.lineage(class);
             ancestors.any(|(ancestor, _)| ancestor.name.eq_ignore_ascii_case(parent))

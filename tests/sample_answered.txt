@@ -13,6 +13,7 @@ app/Http/Controllers/DraftController.php:20 waiting def: App\Services\DraftDesk:
 app/Http/Controllers/DraftController.php:25 titled decl: App\Http\Controllers\DraftController::titled
 app/Http/Controllers/PostController.php:12 PostController decl: App\Http\Controllers\PostController
 app/Http/Controllers/PostController.php:15 index decl: App\Http\Controllers\PostController::index
+app/Http/Controllers/PostController.php:18 $posts type: Illuminate\Database\Eloquent\Collection<int, App\Models\Post>
 app/Http/Controllers/PostController.php:19 published def: App\Models\Post::published
 app/Http/Controllers/PostController.php:20 latest def: Illuminate\Database\Eloquent\Builder::latest
 app/Http/Controllers/PostController.php:23 response def: response
@@ -21,8 +22,12 @@ app/Http/Controllers/PostController.php:31 $post type: App\Models\Post
 app/Http/Controllers/PostController.php:32 load def: Illuminate\Database\Eloquent\Model::load
 app/Http/Controllers/PostController.php:33 author def: App\Models\Post::author
 app/Http/Controllers/PostController.php:34 comments def: App\Models\Post::comments
+app/Http/Controllers/PostController.php:42 $user type: App\Models\User
 app/Http/Controllers/PostController.php:44 $request type: App\Http\Requests\StorePostRequest
 app/Http/Controllers/PostController.php:45 validated def: Illuminate\Foundation\Http\FormRequest::validated
+app/Http/Controllers/PostController.php:47 $post type: App\Models\Post
+app/Http/Controllers/PostController.php:48 posts def: App\Models\User::posts
+app/Http/Controllers/PostController.php:49 create def: Illuminate\Database\Eloquent\Relations\HasOneOrMany::create
 app/Http/Controllers/PostController.php:55 publish decl: App\Http\Controllers\PostController::publish
 app/Http/Controllers/PostController.php:58 run def: App\Services\PostPublisher::run
 app/Http/Controllers/PostController.php:61 summary none: 
@@ -135,12 +140,17 @@ app/Services/PostReport.php:100 PostStatus def: App\Enums\PostStatus
 app/Services/PostReport.php:103 $status type: App\Enums\PostStatus
 app/Services/PostReport.php:104 PostStatus def: App\Enums\PostStatus
 app/Services/PostReport.php:105 PostStatus def: App\Enums\PostStatus
+app/Services/PostReport.php:20 $posts type: Illuminate\Database\Eloquent\Collection<int, App\Models\Post>
 app/Services/PostReport.php:21 query def: Illuminate\Database\Eloquent\Model::query
 app/Services/PostReport.php:22 published def: App\Models\Post::published
 app/Services/PostReport.php:23 with def: Illuminate\Database\Eloquent\Builder::with
 app/Services/PostReport.php:24 comments def: App\Models\Post::comments
 app/Services/PostReport.php:25 get def: Illuminate\Database\Eloquent\Builder::get
 app/Services/PostReport.php:28 $posts def: @posts
+app/Services/PostReport.php:30 $comments type: Illuminate\Database\Eloquent\Collection<int, App\Models\Comment>
+app/Services/PostReport.php:31 $post type: App\Models\Post
+app/Services/PostReport.php:32 comments def: App\Models\Post::comments
+app/Services/PostReport.php:34 count def: Illuminate\Support\Collection::count
 app/Services/PostReport.php:43 Comment def: App\Models\Comment
 app/Services/PostReport.php:48 $post def: @post
 app/Services/PostReport.php:49 comments def: App\Models\Post::comments
@@ -152,17 +162,22 @@ app/Services/PostReport.php:56 $comment def: @comment
 app/Services/PostReport.php:57 $comment type: App\Models\Comment
 app/Services/PostReport.php:6 PostStatus def: App\Enums\PostStatus
 app/Services/PostReport.php:60 $minimum type: int
+app/Services/PostReport.php:63 $longest type: App\Models\Comment|null
 app/Services/PostReport.php:64 $long type: Illuminate\Database\Eloquent\Collection<int, App\Models\Comment>
 app/Services/PostReport.php:65 sortByDesc def: Illuminate\Support\Collection::sortByDesc
 app/Services/PostReport.php:66 Comment def: App\Models\Comment
 app/Services/PostReport.php:67 $other type: App\Models\Comment
 app/Services/PostReport.php:68 first def: Illuminate\Support\Collection::first
+app/Services/PostReport.php:76 $post type: App\Models\Post|null
 app/Services/PostReport.php:77 find def: Illuminate\Database\Eloquent\Builder::find
 app/Services/PostReport.php:8 Newsletter def: App\Mail\Newsletter
 app/Services/PostReport.php:80 Newsletter def: App\Mail\Newsletter
 app/Services/PostReport.php:81 $empty type: App\Mail\Newsletter
 app/Services/PostReport.php:82 make def: App\Mail\Message::make
 app/Services/PostReport.php:85 title def: App\Mail\Message::$title
+app/Services/PostReport.php:89 $post type: App\Models\Post
+app/Services/PostReport.php:92 $label type: string
+app/Services/PostReport.php:93 label def: App\Enums\PostStatus::label
 app/Services/PostReport.php:96 title none: 
 config/packages/app.php:21 Member def: App\Entity\Member
 config/routes.php:7 import def: Symfony\Component\Routing\Loader\Configurator\RoutingConfigurator::import
@@ -246,8 +261,10 @@ src/Entity/Book.php:100 count def: Countable::count
 src/Entity/Book.php:16 BookRepository def: App\Repository\BookRepository
 src/Entity/Book.php:18 Book decl: App\Entity\Book
 src/Entity/Book.php:22 Labelled def: App\Entity\Concerns\Labelled
+src/Entity/Book.php:23 describe def: App\Entity\Concerns\Labelled::describe
 src/Entity/Book.php:24 Shelved def: App\Entity\Concerns\Shelved
 src/Entity/Book.php:26 Shelved def: App\Entity\Concerns\Shelved
+src/Entity/Book.php:27 describe def: App\Entity\Concerns\Shelved::describe
 src/Entity/Book.php:35 $title decl: App\Entity\Book::$title
 src/Entity/Book.php:40 $caption decl: App\Entity\Book::$caption
 src/Entity/Book.php:43 $shelf type: string
@@ -298,6 +315,7 @@ src/Entity/Member.php:19 Loan def: App\Entity\Loan
 src/Entity/Member.php:22 $loans decl: App\Entity\Member::$loans
 src/Entity/Member.php:29 loans def: App\Entity\Member::$loans
 src/Entity/Member.php:33 currentLoan decl: App\Entity\Member::currentLoan
+src/Entity/Member.php:36 $current type: App\Entity\Loan|null
 src/Entity/Member.php:37 loans def: App\Entity\Member::$loans
 src/Entity/Member.php:38 findFirst def: Doctrine\Common\Collections\ReadableCollection::findFirst
 src/Entity/Member.php:39 $loan type: App\Entity\Loan
@@ -339,6 +357,7 @@ src/Export/Exporter.php:23 export decl: App\Export\Exporter::export
 src/Export/Exporter.php:26 header def: App\Export\Exporter::$header
 src/Export/Exporter.php:27 heading def: App\Export\Exporter::heading
 src/Export/Exporter.php:30 row def: App\Export\Exporter::row
+src/Export/Exporter.php:31 $item type: App\Contract\Describable
 src/Export/Exporter.php:38 withHeader decl: App\Export\Exporter::withHeader
 src/Export/Exporter.php:4 Export none: 
 src/Export/Exporter.php:42 header def: App\Export\Exporter::$header
@@ -365,6 +384,7 @@ src/Repository/BookRepository.php:36 $genre type: App\Enum\Genre
 src/Repository/BookRepository.php:40 getQuery def: Doctrine\ORM\QueryBuilder::getQuery
 src/Repository/BookRepository.php:41 getResult def: Doctrine\ORM\AbstractQuery::getResult
 src/Repository/BookRepository.php:46 Book def: App\Entity\Book
+src/Repository/BookRepository.php:49 $book type: App\Entity\Book|null
 src/Repository/BookRepository.php:50 findOneBy def: Doctrine\Bundle\DoctrineBundle\Repository\ServiceEntityRepository::findOneBy
 src/Repository/BookRepository.php:52 $title def: @title
 src/Repository/BookRepository.php:6 Book def: App\Entity\Book
@@ -397,6 +417,8 @@ src/Service/Catalog.php:147 $describe def: @describe
 src/Service/Catalog.php:151 $captions type: array<string, string>
 src/Service/Catalog.php:157 Describable def: App\Contract\Describable
 src/Service/Catalog.php:32 exporters def: App\Service\Catalog::$exporters
+src/Service/Catalog.php:34 $exporter type: App\Export\Exporter
+src/Service/Catalog.php:35 format def: App\Export\Exporter::format
 src/Service/Catalog.php:36 $format type: string
 src/Service/Catalog.php:45 export decl: App\Service\Catalog::export
 src/Service/Catalog.php:48 $exporter type: App\Export\Exporter|null
@@ -410,8 +432,11 @@ src/Service/Catalog.php:60 onShelf def: App\Repository\BookRepository::onShelf
 src/Service/Catalog.php:61 pageSize def: App\Service\Catalog::$pageSize
 src/Service/Catalog.php:7 Book def: App\Entity\Book
 src/Service/Catalog.php:75 summary def: App\Service\Catalog::summary
+src/Service/Catalog.php:76 $book type: App\Entity\Book
 src/Service/Catalog.php:78 $total def: @total
+src/Service/Catalog.php:79 count def: App\Entity\Book::count
 src/Service/Catalog.php:83 $total def: @total
+src/Service/Catalog.php:84 $total type: int
 src/Service/Catalog.php:92 getRepository def: Doctrine\ORM\EntityManagerInterface::getRepository
 src/Service/Catalog.php:93 Book def: App\Entity\Book
 src/Service/Catalog.php:96 $lines type: Generator<int, string, mixed, int>
@@ -424,7 +449,11 @@ src/Service/Lending.php:30 $loan type: App\Entity\Loan
 src/Service/Lending.php:31 lendTo def: App\Entity\Book::lendTo
 src/Service/Lending.php:33 entityManager def: App\Service\Lending::$entityManager
 src/Service/Lending.php:34 persist def: Doctrine\Persistence\ObjectManager::persist
+src/Service/Lending.php:37 $event type: App\Event\BookBorrowed
 src/Service/Lending.php:38 dispatch def: Symfony\Contracts\EventDispatcher\EventDispatcherInterface::dispatch
 src/Service/Lending.php:39 BookBorrowed def: App\Event\BookBorrowed
+src/Service/Lending.php:42 loan def: App\Event\BookBorrowed::$loan
+src/Service/Lending.php:48 $loan type: App\Entity\Loan
 src/Service/Lending.php:49 get def: App\Service\Lending::get
+src/Service/Lending.php:51 giveBack def: App\Entity\Loan::giveBack
 src/Service/Lending.php:6 Book def: App\Entity\Book

@@ -3,12 +3,19 @@
 //! 読めない型は [`TypeSyntax::Unsupported`] として残し、読めた所までを型とみなさない。
 
 mod lexer;
+mod mention;
 mod parser;
 
 use std::ops::Range;
 
+pub(crate) use mention::{Mention, mentions};
 pub(crate) use parser::is_callable;
 pub use parser::tags;
+
+/// [`tags`] などが返した `part` の、`docblock` の先頭からの位置。
+pub(crate) fn offset_of(docblock: &str, part: &str) -> usize {
+    part.as_ptr().addr() - docblock.as_ptr().addr()
+}
 
 /// タグ 1 つ。
 #[derive(Debug, PartialEq)]
@@ -48,8 +55,10 @@ pub enum TagKind<'a> {
         name: Option<&'a str>,
         r#type: Option<TypeSyntax<'a>>,
     },
-    /// `@phpstan-import-type`。ほかのクラスの別名を、`name` で使う。
+    /// `@phpstan-import-type`。`class` の別名 `imported` を、`name` で使う。
     ImportType {
+        imported: Option<&'a str>,
+        class: Option<&'a str>,
         name: Option<&'a str>,
     },
     Assert {
@@ -129,6 +138,8 @@ pub struct ShapeItem<'a> {
 #[derive(Debug, PartialEq)]
 pub struct Conditional<'a> {
     pub subject: &'a str,
+    /// `is not`。
+    pub negated: bool,
     pub is: Option<TypeSyntax<'a>>,
     pub branches: Option<(TypeSyntax<'a>, TypeSyntax<'a>)>,
 }
