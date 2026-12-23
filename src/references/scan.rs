@@ -15,7 +15,7 @@ use mago_syntax::cst::{
 };
 
 use super::target::{Member, MemberKind, Reach, Target, receivers, short};
-use super::variables::string_content;
+use super::variables::{braced_name, string_content};
 use crate::index::{Index, is_word_byte};
 use crate::infer::{Observer, Symbol, analyze};
 use crate::names::{NameScope, text, variable_name, written};
@@ -30,12 +30,14 @@ const CONSTRUCTOR: &str = "__construct";
 pub(crate) struct Hits {
     /// 確かな参照の、名前だけの範囲。
     pub references: Vec<TextRange>,
-    /// 参照のうち、`use ... as 別名` の別名で書いたもの。
+    /// 参照のうち、別名で書いたもの。
     pub aliased: Vec<TextRange>,
     /// 無名クラスでの、上書きの宣言。
     pub overrides: Vec<TextRange>,
     /// 同じ名前だが、持ち主が分からないもの。
     pub maybe: Vec<TextRange>,
+    /// トレイトのメソッドに、`as` で付けた別名。
+    pub aliases: Vec<String>,
     /// 改名した後の名前を、別の意味で使っている場所。
     pub taken: Vec<TextRange>,
 }
@@ -145,6 +147,13 @@ impl Scanner<'_> {
             // 定数の名前は、クラスの名前ではない。
             Node::ConstantAccess(_) => return,
             Node::LiteralString(string) => self.string(string),
+            // `"${name}"` の名前は、クラスの名前ではない。
+            Node::IndirectVariable(variable) if braced_name(variable).is_some() => {
+                if let Expression::ArrayAccess(access) = variable.expression {
+                    self.visit(Node::Expression(access.index));
+                }
+                return;
+            }
             Node::Attribute(attribute) => {
                 let class = self.block.names.class(&attribute.name);
                 let names = attribute.argument_list.iter().flat_map(partially_named);
@@ -587,20 +596,26 @@ impl Scanner<'_> {
                     }
                 },
             };
+            let mut reach = Reach::Not;
             if let Some(name) = absolute.filter(|name| matches(&name.method_name)) {
                 let class = self.block.names.class(&name.trait_name);
-                let reach = self.reach(member, &class, MemberKind::Method);
+                reach = self.reach(member, &class, MemberKind::Method);
                 self.found(TextRange::of(&name.method_name), reach);
             }
             if let Some(name) = local.filter(|name| matches(name)) {
                 let traits = r#use.trait_names.iter();
                 let classes = traits.map(|name| self.block.names.class(name));
-                let reach = strongest(classes.map(|c| self.reach(member, &c, MemberKind::Method)));
+                reach = strongest(classes.map(|c| self.reach(member, &c, MemberKind::Method)));
                 self.found(TextRange::of(name), reach);
             }
+            let Some(alias) = alias else {
+                continue;
+            };
             // 別名のメソッドは、索引にない。
-            if let Some(name) = alias.filter(|name| matches(name)) {
-                self.hits.maybe.push(TextRange::of(name));
+            if reach != Reach::Not {
+                self.hits.aliases.push(text(alias.value));
+            } else if matches(alias) {
+                self.hits.maybe.push(TextRange::of(alias));
             }
         }
     }
@@ -645,11 +660,14 @@ impl Scanner<'_> {
             Target::Function(full) if full.eq_ignore_ascii_case(class) && split.is_none() => {
                 Some(content.len())
             }
-            Target::Member(member) if member.kind == MemberKind::Method => {
-                let method = split.map_or(&*value, |(_, method)| method);
-                let unrelated = split
-                    .is_some_and(|_| self.reach(member, class, MemberKind::Method) == Reach::Not);
-                (member.name.eq_ignore_ascii_case(method) && !unrelated).then_some(content.len())
+            Target::Member(member) => {
+                let written = split.map_or(&*value, |(_, name)| name.trim_start_matches('$'));
+                let unrelated =
+                    split.is_some_and(|_| self.reach(member, class, member.kind) == Reach::Not);
+                // 定数の名前だけを書いた文字列は、定数を指さない。
+                let alone = member.kind == MemberKind::Constant && split.is_none();
+                (member.kind.same_name(&member.name, written) && !unrelated && !alone)
+                    .then_some(content.len())
             }
             _ => None,
         };

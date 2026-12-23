@@ -160,10 +160,8 @@ impl Renaming<'_> {
         if let Some(range) = taken {
             return Err(self.conflict(file, range));
         }
-        for parameter in &found.parameters {
-            if let Some(function) = parameter.function.and_then(|at| self.declared_at(file, at)) {
-                self.arguments(function, &found.name)?;
-            }
+        for function in found.functions(self.index(), file) {
+            self.arguments(function, &found.name)?;
         }
         self.add_variable(file, &found);
         Ok(found.name)
@@ -192,31 +190,9 @@ impl Renaming<'_> {
         self.result.maybe.extend(maybe);
     }
 
-    /// 名前が `at` にある関数かメソッド。
-    fn declared_at(&self, file: &Path, at: TextRange) -> Option<Target> {
-        let summary = self.index().file(file)?;
-        let mut functions = summary.functions.iter();
-        if let Some(function) = functions.find(|function| function.range == at) {
-            return Some(Target::Function(function.name.to_string()));
-        }
-        summary.classes.iter().find_map(|class| {
-            let method = class.methods.iter().find(|method| method.range == at)?;
-            Some(self.method(&class.name, &method.name))
-        })
-    }
-
-    fn method(&self, class: &str, name: &str) -> Target {
-        let owners = [class].into_iter();
-        Target::Member(Member::new(MemberKind::Method, name, owners, self.index()))
-    }
-
     /// `function` に渡す、名前付き引数。
     fn arguments(&mut self, function: Target, name: &str) -> Result<(), Refusal> {
-        let target = Target::Argument {
-            function: Box::new(function),
-            name: name.to_owned(),
-        };
-        for (path, hits) in self.project.scan(&target, false, None)? {
+        for (path, hits) in self.project.arguments(function, name)? {
             self.add(&path, hits);
         }
         Ok(())
@@ -358,7 +334,8 @@ impl Renaming<'_> {
             return Err(self.conflict(file, range));
         }
         self.add_variable(file, &found);
-        self.arguments(self.method(class, "__construct"), &found.name)
+        let constructor = Target::method(class, "__construct", self.index());
+        self.arguments(constructor, &found.name)
     }
 
     /// プロジェクトの中の宣言なら、そのファイル。

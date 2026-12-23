@@ -52,13 +52,16 @@ impl MemberKind {
 }
 
 /// クラスのメンバー。上書きの関係にある複数の宣言を、まとめて探すことがある。
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Member {
     pub kind: MemberKind,
+    /// ソースに書かれる名前。
     pub name: String,
+    /// 宣言の名前。トレイトのメソッドの別名を探すときだけ、`name` と違う。
+    declared: String,
     /// 宣言しているクラスの、小文字にした名前。
     owners: HashSet<String>,
-    /// `owners` と、その祖先と子孫の、小文字にした名前。
+    /// `owners` と、その子孫と、それらの祖先の、小文字にした名前。同じ値が、両方の型を持ちうるもの。
     relatives: HashSet<String>,
 }
 
@@ -114,6 +117,11 @@ impl Target {
         })
     }
 
+    pub(crate) fn method(class: &str, name: &str, index: &Index) -> Self {
+        let owners = [class].into_iter();
+        Self::Member(Member::new(MemberKind::Method, name, owners, index))
+    }
+
     /// ソースに書かれる、最後の部分の名前。
     pub(crate) fn name(&self) -> &str {
         match self {
@@ -143,9 +151,10 @@ impl Member {
         let owners: HashSet<String> = owners.map(str::to_ascii_lowercase).collect();
         let mut relatives = owners.clone();
         for owner in &owners {
-            let descendants = index.descendants(owner);
-            relatives.extend(descendants.iter().map(|(_, c)| c.name.to_ascii_lowercase()));
-            for (_, class) in index.classes(owner) {
+            let own = index.classes(owner).map(|(_, class)| class);
+            let descendants = index.descendants(owner).into_iter().map(|(_, c)| c);
+            for class in own.chain(descendants) {
+                relatives.insert(class.name.to_ascii_lowercase());
                 let ancestors = index.ancestors(class).classes;
                 relatives.extend(ancestors.iter().map(|(_, c)| c.name.to_ascii_lowercase()));
             }
@@ -153,6 +162,7 @@ impl Member {
         Self {
             kind,
             name: name.to_owned(),
+            declared: name.to_owned(),
             owners,
             relatives,
         }
@@ -165,7 +175,15 @@ impl Member {
             Symbol::Constant { class, name } => (MemberKind::Constant, class, name),
             _ => return false,
         };
-        self.kind == kind && kind.same_name(&self.name, name) && self.owned_by(class)
+        self.kind == kind && kind.same_name(&self.declared, name) && self.owned_by(class)
+    }
+
+    /// `as` で付けた別名で書いたもの。
+    pub(crate) fn renamed(&self, name: String) -> Self {
+        Self {
+            name,
+            ..self.clone()
+        }
     }
 
     fn owned_by(&self, class: &str) -> bool {

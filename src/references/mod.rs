@@ -9,6 +9,7 @@ mod scan;
 mod target;
 mod variables;
 
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -76,7 +77,7 @@ impl fmt::Display for Stopped {
 
 impl Error for Stopped {}
 
-/// `symbol` の参照。`file` は、記号を尋ねたファイル（変数は、このファイルだけを探す）。
+/// `symbol` の参照。`file` は、記号を尋ねたファイル。変数は、このファイルと、名前付き引数だけを探す。
 ///
 /// 上書きの関係にある別の宣言への参照は、含まない。
 ///
@@ -88,15 +89,32 @@ pub fn find(project: &Project, file: &Path, symbol: &Symbol) -> Result<Reference
         return variable(project, file, symbol);
     };
     let declarations = project.declarations(symbol);
+    let outside = project.reaches_outside(symbol);
     let mut found = References::default();
-    for (path, hits) in project.scan(&target, project.reaches_outside(symbol), None)? {
-        let locate = |range| Location {
-            path: path.clone(),
-            range,
-        };
-        let references = hits.references.into_iter().chain(hits.aliased);
-        found.references.extend(references.map(locate));
-        found.maybe.extend(hits.maybe.into_iter().map(locate));
+    let mut aliases = BTreeSet::new();
+    let mut files = Vec::new();
+    for (path, hits) in project.scan(&target, outside, None)? {
+        aliases.extend(hits.aliases.iter().map(|name| name.to_ascii_lowercase()));
+        files.push((path, hits));
+    }
+    found.add(files);
+    if let Target::Member(member) = &target {
+        for alias in aliases {
+            let renamed = Target::Member(member.renamed(alias));
+            found.add(project.scan(&renamed, outside, None)?);
+        }
+    }
+    if let Symbol::Property { class, name } = symbol {
+        for location in &declarations {
+            // コンストラクターの引数で宣言したものは、名前付き引数でも使う。
+            let promoted = project.with_program(&location.path, |program| {
+                Scopes::of(program).at(location.range).is_some()
+            })?;
+            if promoted {
+                let constructor = Target::method(class, "__construct", project.index);
+                found.add_arguments(project, constructor, name)?;
+            }
+        }
     }
     found.declarations = declarations;
     found.sort();
@@ -111,24 +129,49 @@ fn variable(project: &Project, file: &Path, symbol: &Symbol) -> Result<Reference
         path: file.to_owned(),
         range,
     };
-    project.with_program(file, |program| {
-        let mut found = References::default();
-        if let Some(variable) = Scopes::of(program).at(*declared) {
-            let (declarations, references) = variable
-                .ranges
-                .into_iter()
-                .partition::<Vec<_>, _>(|range| range.end == declared.end);
-            found
-                .declarations
-                .extend(declarations.into_iter().map(locate));
-            found.references.extend(references.into_iter().map(locate));
-            found.maybe.extend(variable.maybe.into_iter().map(locate));
+    let mut found = References::default();
+    let variable = project.with_program(file, |program| Scopes::of(program).at(*declared))?;
+    if let Some(variable) = variable {
+        for function in variable.functions(project.index, file) {
+            found.add_arguments(project, function, &variable.name)?;
         }
-        found
-    })
+        let (declarations, references): (Vec<_>, Vec<_>) = variable
+            .ranges
+            .into_iter()
+            .partition(|range| range.end == declared.end);
+        let declarations = declarations.into_iter().map(locate);
+        found.declarations.extend(declarations);
+        found.references.extend(references.into_iter().map(locate));
+        found.maybe.extend(variable.maybe.into_iter().map(locate));
+    }
+    found.sort();
+    Ok(found)
 }
 
 impl References {
+    /// `function` に `name` という引数を渡す、名前付き引数。
+    fn add_arguments(
+        &mut self,
+        project: &Project,
+        function: Target,
+        name: &str,
+    ) -> Result<(), Stopped> {
+        self.add(project.arguments(function, name)?);
+        Ok(())
+    }
+
+    fn add(&mut self, files: Vec<(PathBuf, Hits)>) {
+        for (path, hits) in files {
+            let locate = |range| Location {
+                path: path.clone(),
+                range,
+            };
+            let references = hits.references.into_iter().chain(hits.aliased);
+            self.references.extend(references.map(locate));
+            self.maybe.extend(hits.maybe.into_iter().map(locate));
+        }
+    }
+
     fn sort(&mut self) {
         for list in [
             &mut self.declarations,
@@ -186,6 +229,19 @@ impl Project<'_> {
                 Ok((path.to_owned(), scanned?))
             })
             .collect()
+    }
+
+    /// `function` に渡す、名前付き引数 `name`。
+    pub(crate) fn arguments(
+        &self,
+        function: Target,
+        name: &str,
+    ) -> Result<Vec<(PathBuf, Hits)>, Stopped> {
+        let target = Target::Argument {
+            function: Box::new(function),
+            name: name.to_owned(),
+        };
+        self.scan(&target, false, None)
     }
 
     /// 変数でない記号の、ソースのある宣言。

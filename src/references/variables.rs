@@ -3,13 +3,15 @@
 //! 変数の範囲は構文だけで決まるので、推論を使わない。推論が評価しない場所の変数も漏らさない。
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use mago_span::HasSpan;
 use mago_syntax::cst::{
-    Argument, Expression, Global, Node, Program, StringPart, TriviaKind, Variable,
+    Argument, Expression, Global, Identifier, IndirectVariable, Node, Program, TriviaKind, Variable,
 };
 
-use crate::index::is_word_byte;
+use super::target::Target;
+use crate::index::{Index, is_word_byte};
 use crate::names::{text, variable_name};
 use crate::parse::TextRange;
 
@@ -48,7 +50,7 @@ pub(crate) struct Parameter {
     /// プロパティも宣言しているか。
     pub promoted: bool,
     /// 関数かメソッドの名前の範囲。クロージャでは `None`。
-    pub function: Option<TextRange>,
+    function: Option<TextRange>,
     name: String,
 }
 
@@ -61,6 +63,28 @@ pub(crate) struct Occurrences {
     pub maybe: Vec<TextRange>,
     pub parameters: Vec<Parameter>,
     scopes: Vec<usize>,
+}
+
+impl Occurrences {
+    /// この変数が引数になっている、関数とメソッド。
+    pub(crate) fn functions(&self, index: &Index, file: &Path) -> Vec<Target> {
+        let Some(summary) = index.file(file) else {
+            return Vec::new();
+        };
+        let names = self.parameters.iter().filter_map(|p| p.function);
+        names
+            .filter_map(|at| {
+                let mut functions = summary.functions.iter();
+                if let Some(function) = functions.find(|function| function.range == at) {
+                    return Some(Target::Function(function.name.to_string()));
+                }
+                summary.classes.iter().find_map(|class| {
+                    let method = class.methods.iter().find(|method| method.range == at)?;
+                    Some(Target::method(&class.name, &method.name, index))
+                })
+            })
+            .collect()
+    }
 }
 
 impl<'a> Scopes<'a> {
@@ -244,8 +268,10 @@ impl<'a> Scopes<'a> {
                 self.global(global, scope);
                 scope
             }
-            Node::StringPart(StringPart::Expression(expression)) => {
-                self.braced_name(expression, scope);
+            Node::IndirectVariable(variable) => {
+                if let Some(name) = braced_name(variable) {
+                    self.scopes[scope].insert(text(name.value()), TextRange::of(name));
+                }
                 scope
             }
             Node::FunctionCall(call) => {
@@ -290,22 +316,6 @@ impl<'a> Scopes<'a> {
         }
     }
 
-    /// 文字列の中の `${name}` と `${name[0]}` は、`$name` と同じ。
-    fn braced_name(&mut self, expression: &Expression, scope: usize) {
-        let Expression::Variable(Variable::Indirect(variable)) = expression else {
-            return;
-        };
-        let inner = match variable.expression {
-            Expression::ArrayAccess(access) => access.array,
-            other => other,
-        };
-        if let Expression::ConstantAccess(constant) = inner {
-            let name = text(constant.name.value());
-            let range = TextRange::of(&constant.name);
-            self.scopes[scope].insert(name, range);
-        }
-    }
-
     fn compacted(&mut self, node: Node<'a, 'a>, scope: usize) {
         if let Node::LiteralString(string) = node {
             if let Some((content, range)) = string_content(string) {
@@ -338,6 +348,19 @@ impl Scope {
 
     fn insert(&mut self, name: String, range: TextRange) {
         self.variables.entry(name).or_default().push(range);
+    }
+}
+
+/// 文字列の中の `${name}` と `${name[0]}` の名前。`$name` と同じ変数を指す。
+pub(super) fn braced_name<'a>(variable: &IndirectVariable<'a>) -> Option<&'a Identifier<'a>> {
+    let inner = match variable.expression {
+        Expression::ArrayAccess(access) => access.array,
+        other => other,
+    };
+    // 文字列の外では、`${NAME}` は定数の値を名前とする変数で、別の節になる。
+    match inner {
+        Expression::Identifier(name) => Some(name),
+        _ => None,
     }
 }
 
