@@ -14,6 +14,8 @@ python3 -I tools/dist/licenses.py --check
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 separator=$'\x1f'
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=~${separator}--remap-path-prefix=$cargo_home=cargo${separator}--remap-path-prefix=$PWD=."
+# 対応する最低の macOS。
+export MACOSX_DEPLOYMENT_TARGET=11.0
 cargo build --locked --profile dist --target "$target" --bin php-taso-lsp
 built="${CARGO_TARGET_DIR:-target}/$target/dist/php-taso-lsp"
 if grep -qaF -e "$HOME/" -e "$PWD/" "$built"; then

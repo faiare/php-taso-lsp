@@ -43,6 +43,8 @@ struct Client {
 impl Client {
     fn start() -> Self {
         let mut process = Command::new(env!("CARGO_BIN_EXE_php-taso-lsp"))
+            // 配布したときと同じスタックの大きさで試す（`.cargo/config.toml`）。
+            .env_remove("RUST_MIN_STACK")
             // 標準の宣言のファイルを、利用者の一時ディレクトリに置かない。
             .env("TMPDIR", env!("CARGO_TARGET_TMPDIR"))
             .stdin(Stdio::piped())
@@ -1180,6 +1182,7 @@ fn requests_outside_the_session_are_refused() {
 #[test]
 fn a_closed_input_ends_the_server() {
     let mut process = Command::new(env!("CARGO_BIN_EXE_php-taso-lsp"))
+        .env_remove("RUST_MIN_STACK")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
