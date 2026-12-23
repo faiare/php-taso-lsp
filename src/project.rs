@@ -11,7 +11,11 @@ use crate::index::{FileSummary, Index, summarize};
 use crate::parse::parse;
 use crate::stubs;
 
-/// `directory` の下の PHP のファイル。シンボリックリンクはたどらない。
+/// Laravel Idea が `vendor` に作るディレクトリ。`Request` や `Builder`、アプリのモデルと同じ名前の、中身のない
+/// クラスが入っていて、本物を隠す。
+const GENERATED: &str = "_laravel_idea";
+
+/// `directory` の下の PHP のファイル。シンボリックリンクと [`GENERATED`] はたどらない。
 ///
 /// # Errors
 ///
@@ -27,7 +31,9 @@ pub fn php_files(directory: &Path) -> io::Result<Vec<PathBuf>> {
             };
             let path = entry.path();
             if kind.is_dir() {
-                pending.push(path);
+                if entry.file_name() != GENERATED {
+                    pending.push(path);
+                }
             } else if kind.is_file() && is_php(&path) {
                 files.push(path);
             }
@@ -48,6 +54,9 @@ pub fn php_files(directory: &Path) -> io::Result<Vec<PathBuf>> {
 /// `path` が指す PHP のファイル。ディレクトリなら、その下のすべて。なければ空。
 #[must_use]
 pub fn php_files_at(path: &Path) -> Vec<PathBuf> {
+    if path.iter().any(|name| name == GENERATED) {
+        return Vec::new();
+    }
     match fs::symlink_metadata(path) {
         Ok(found) if found.is_dir() => php_files(path).unwrap_or_default(),
         Ok(found) if found.is_file() && is_php(path) => vec![path.to_owned()],

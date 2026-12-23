@@ -1816,3 +1816,36 @@ fn samples_have_the_same_answers_as_the_library() {
     println!("参照 {searches} 件、定義 {definitions} 件");
     assert!(searches > 0 && definitions > 0);
 }
+
+/// Laravel Idea の生成物は、本物と同じ名前の、中身のないクラスを宣言する。
+#[test]
+fn generated_classes_do_not_hide_the_real_ones() {
+    let generated = "<?php namespace Http { class Request {} }";
+    let used = "<?php\nfunction f(Http\\Request $request) { $request->input(); }\n";
+    let root = project(
+        "generated",
+        &[
+            ("vendor/_laravel_idea/helper.php", generated),
+            (
+                "vendor/http/Request.php",
+                "<?php\nnamespace Http;\nclass Request {\n    function input() {}\n}\n",
+            ),
+            ("a.php", used),
+        ],
+    );
+    let mut client = Client::open(&root, &json!({}));
+    let path = root.join("a.php");
+    client.did_open(&path, used);
+    let expected = [("Request.php".to_owned(), 3)];
+    assert_eq!(client.defined(&path, place(used, "input")), expected);
+    // 作り直されても、索引に入らない。
+    let helper = root.join("vendor/_laravel_idea/helper.php");
+    write_file(&helper, generated);
+    client.file_changed(&helper, 2);
+    client.file_changed(helper.parent().unwrap(), 1);
+    assert_eq!(client.defined(&path, place(used, "input")), expected);
+    assert_eq!(
+        client.defined(&path, place(used, "Request")),
+        [("Request.php".to_owned(), 2)]
+    );
+}
