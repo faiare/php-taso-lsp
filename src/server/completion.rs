@@ -11,9 +11,10 @@ use mago_syntax::cst::{Node, Program};
 use serde_json::{Value, json};
 
 use super::pointed::declarations;
-use super::position::Encoding;
-use super::query::{Snapshot, declaring_files, describe, method_parameters, parameters, same};
-use crate::completion::{Edit, ItemKind, complete, signature};
+use super::query::{
+    Client, Snapshot, declaring_files, describe, method_parameters, parameters, same,
+};
+use crate::completion::{Edit, Item, ItemKind, complete, signature};
 use crate::index::{Index, summarize};
 use crate::infer::Symbol;
 use crate::parse::{TextRange, parse};
@@ -21,13 +22,15 @@ use crate::types::Type;
 
 /// `text` の `offset` の候補。説明は、選ばれたものだけを [`resolve`] で足す。
 ///
+/// メソッドと関数の署名は、`detail` を後から受け取れない相手には、最初から付ける。
+///
 /// `typed` は、打って補完を始めた文字。
 pub fn items(
     index: &Index,
     text: &str,
     offset: usize,
     typed: Option<char>,
-    encoding: Encoding,
+    client: Client,
 ) -> Value {
     // `$a >` や `case 1:` を打っても、候補を開かない。
     let before = &text[..offset];
@@ -40,20 +43,30 @@ pub fn items(
         return json!(CompletionList::default());
     }
     let found = complete(index, text, offset);
-    let edit = |edit: Edit| TextEdit {
-        range: encoding.range(text.as_bytes(), edit.range),
+    let range = |range| client.encoding.range(text.as_bytes(), range);
+    // 行と列は先頭から数えるので、候補ごとに求めない。
+    let replaced = range(found.range);
+    let import = |edit: Edit| TextEdit {
+        range: range(edit.range),
         new_text: edit.text,
     };
+    let detail = |item: &mut Item| {
+        let is_called = matches!(item.kind, ItemKind::Method | ItemKind::Function);
+        let symbol = item.symbol.as_ref();
+        let symbol = symbol.filter(|_| is_called && !client.resolves_detail);
+        let written = symbol.and_then(|symbol| declaration(index, &declared(index, symbol)?));
+        written.or(item.detail.take())
+    };
     let items = found.items.into_iter().enumerate();
-    let items = items.map(|(order, item)| CompletionItem {
+    let items = items.map(|(order, mut item)| CompletionItem {
         kind: Some(kind(item.kind)),
-        detail: item.detail,
+        detail: detail(&mut item),
         sort_text: Some(format!("{order:05}")),
-        text_edit: Some(CompletionTextEdit::Edit(edit(Edit {
-            range: found.range,
-            text: item.text,
-        }))),
-        additional_text_edits: item.import.map(|import| vec![edit(import)]),
+        text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+            range: replaced,
+            new_text: item.text,
+        })),
+        additional_text_edits: item.import.map(|edit| vec![import(edit)]),
         data: item.symbol.as_ref().and_then(to_data),
         label: item.label,
         ..CompletionItem::default()
@@ -93,45 +106,71 @@ fn to_data(symbol: &Symbol) -> Option<Value> {
     })
 }
 
-/// 印の指すもの。メンバーは、宣言しているクラスのものにする。
-fn from_data(index: &Index, data: &Value) -> Option<Symbol> {
+/// 印の指すもの。
+fn from_data(data: &Value) -> Option<Symbol> {
     let text = |at: usize| data.get(at)?.as_str();
-    let name = text(1)?;
+    let name = text(1)?.into();
+    let class = || Some(text(2)?.into());
     Some(match text(0)? {
-        "class" => Symbol::Class(name.into()),
-        "function" => Symbol::Function(name.into()),
-        "constant" => Symbol::GlobalConstant(name.into()),
-        "method" => {
-            let found = index.method(text(2)?, name)?;
+        "class" => Symbol::Class(name),
+        "function" => Symbol::Function(name),
+        "constant" => Symbol::GlobalConstant(name),
+        "method" => Symbol::Method {
+            class: class()?,
+            name,
+        },
+        "property" => Symbol::Property {
+            class: class()?,
+            name,
+        },
+        "class constant" => Symbol::Constant {
+            class: class()?,
+            name,
+        },
+        _ => return None,
+    })
+}
+
+/// メンバーを、宣言しているクラスのものにする。
+fn declared(index: &Index, symbol: &Symbol) -> Option<Symbol> {
+    Some(match symbol {
+        Symbol::Method { class, name } => {
+            let found = index.method(class, name)?;
             Symbol::Method {
                 class: found.owner.name.clone(),
                 name: found.member.name.clone(),
             }
         }
-        "property" => {
-            let found = index.property(text(2)?, name)?;
+        Symbol::Property { class, name } => {
+            let found = index.property(class, name)?;
             Symbol::Property {
                 class: found.owner.name.clone(),
                 name: found.member.name.clone(),
             }
         }
-        "class constant" => {
-            let found = index.constant(text(2)?, name)?;
+        Symbol::Constant { class, name } => {
+            let found = index.constant(class, name)?;
             Symbol::Constant {
                 class: found.owner.name.clone(),
                 name: found.member.name.clone(),
             }
         }
-        _ => return None,
+        other => other.clone(),
     })
+}
+
+/// 宣言の形（`App\Post::send(string $to): bool`）。
+fn declaration(index: &Index, symbol: &Symbol) -> Option<String> {
+    describe(index, "", Some(symbol), &Type::Missing)
 }
 
 /// 候補に、宣言の形と docblock の説明を足す。
 pub fn resolve(snapshot: &Snapshot, mut item: CompletionItem, markdown: bool) -> Value {
     let data = item.data.as_ref();
-    let symbol = data.and_then(|data| from_data(&snapshot.index, data));
+    let symbol = data.and_then(from_data);
+    let symbol = symbol.and_then(|symbol| declared(&snapshot.index, &symbol));
     if let Some(symbol) = symbol {
-        let line = describe(&snapshot.index, "", Some(&symbol), &Type::Missing);
+        let line = declaration(&snapshot.index, &symbol);
         // クラスの名前は、もう書いてある。
         if item.detail.is_none() || !matches!(symbol, Symbol::Class(_)) {
             item.detail = line.or(item.detail);
@@ -225,7 +264,7 @@ pub fn signature_help(index: &Index, text: &str, offset: usize) -> Option<Value>
         Symbol::Method { class, name } => method_parameters(index, &index.method(class, name)?),
         _ => return None,
     };
-    let declared = describe(index, "", Some(&found.symbol), &Type::Missing)?;
+    let declared = declaration(index, &found.symbol)?;
     let written = parameters.get(found.supplied..)?;
     let label = declared.replacen(&parameters.join(", "), &written.join(", "), 1);
     let parameters = written.iter().cloned().map(|label| ParameterInformation {

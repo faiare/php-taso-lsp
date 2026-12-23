@@ -791,7 +791,10 @@ fn completions_are_edits_and_explained_when_chosen() {
 
     public function __construct(/** Its name. */ public string $name) {}\n}\n";
     let root = project("completion", &[("Post.php", model)]);
-    let mut client = Client::open(&root, &json!({}));
+    let resolves = json!({"textDocument": {"completion": {"completionItem": {
+        "resolveSupport": {"properties": ["documentation", "detail"]},
+    }}}});
+    let mut client = Client::open(&root, &resolves);
     let path = root.join("use.php");
     // 絵文字は、UTF-8 で 4 バイト、UTF-16 で 2 文字。
     let place = |text: &str, needle: &str| {
@@ -873,6 +876,72 @@ fn completions_are_edits_and_explained_when_chosen() {
     params["context"] = json!({"triggerKind": 2, "triggerCharacter": ">"});
     let list = client.request("textDocument/completion", &params);
     assert_eq!(list["items"], json!([]));
+}
+
+#[test]
+fn signatures_come_with_the_items_when_detail_is_not_resolved() {
+    let declared = "<?php\nnamespace App;\n
+        /** Wraps it. */ function wrap(string $text, int $width = 80): string {}
+        class Base {
+            /** Sends it. @return list<string> */ public function send(string $to, int ...$times): array {}
+            public int $size;
+        }
+        class Post extends Base {}\n";
+    let root = project("signatures", &[("declared.php", declared)]);
+    let path = root.join("use.php");
+    let text = "<?php\n(new \\App\\Post)->s;\nwra;\n";
+    let details = |capabilities: Value| {
+        let mut client = Client::open(&root, &capabilities);
+        client.did_open(&path, text);
+        ["s;", "wra;"].map(|needle| {
+            let (line, column) = place(text, needle);
+            let end = column + needle.len() - 1;
+            let list = client.request("textDocument/completion", &at(&path, line, end));
+            let items = list["items"].as_array().unwrap().clone();
+            let shown = items.into_iter().map(|item| {
+                assert!(item.get("documentation").is_none());
+                let resolved = client.request("completionItem/resolve", &item);
+                let detail = |item: &Value| item["detail"].as_str().map(str::to_owned);
+                (item["label"].clone(), detail(&item), detail(&resolved))
+            });
+            shown.collect::<Vec<_>>()
+        })
+    };
+    let send = "App\\Base::send(string $to, int ...$times): array<int,string>";
+    let wrap = "function App\\wrap(string $text, int $width): string";
+    // 説明だけを後から受け取る相手にも、最初から付ける。
+    let documentation = json!({"textDocument": {"completion": {"completionItem": {
+        "resolveSupport": {"properties": ["documentation"]},
+    }}}});
+    for capabilities in [json!({}), documentation] {
+        let [members, functions] = details(capabilities);
+        let method = members.iter().find(|(label, ..)| label == "send").unwrap();
+        assert_eq!(method.1.as_deref(), Some(send));
+        assert_eq!(method.1, method.2);
+        let property = members.iter().find(|(label, ..)| label == "size").unwrap();
+        assert_eq!(property.1, None);
+        let function = functions.iter().find(|(label, ..)| label == "wrap");
+        let function = function.unwrap();
+        assert_eq!(function.1.as_deref(), Some(wrap));
+        assert_eq!(function.1, function.2);
+    }
+}
+
+#[test]
+fn arguments_given_by_the_framework_are_not_shown() {
+    let root = laravel();
+    let path = root.join("app/tried.php");
+    let text = "<?php\nuse App\\Models\\Draft;\nDraft::titled();\n";
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open(&path, text);
+    let (line, column) = place(text, ");");
+    let help = client.request("textDocument/signatureHelp", &at(&path, line, column));
+    let shown = &help["signatures"][0];
+    assert_eq!(
+        shown["label"],
+        "App\\Models\\Draft::scopeTitled(string $words): void"
+    );
+    assert_eq!(shown["parameters"], json!([{"label": "string $words"}]));
 }
 
 #[test]

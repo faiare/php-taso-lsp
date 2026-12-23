@@ -70,6 +70,8 @@ pub struct Client {
     pub encoding: Encoding,
     links: bool,
     markdown: bool,
+    /// 候補の `detail` を、`completionItem/resolve` で受け取る。
+    pub resolves_detail: bool,
     /// `prepareRename` を使う。
     pub prepares_rename: bool,
     /// 編集を `documentChanges` で受け取る。
@@ -91,6 +93,10 @@ impl Client {
         let markdown = document
             .and_then(|document| document.hover.as_ref()?.content_format.as_ref())
             .is_some_and(|formats| formats.contains(&MarkupKind::Markdown));
+        let resolves_detail = document
+            .and_then(|document| document.completion.as_ref()?.completion_item.as_ref())
+            .and_then(|item| item.resolve_support.as_ref())
+            .is_some_and(|support| support.properties.iter().any(|name| name == "detail"));
         let prepares_rename = document
             .and_then(|document| document.rename.as_ref()?.prepare_support)
             .unwrap_or_default();
@@ -106,6 +112,7 @@ impl Client {
             encoding: Encoding::choose(accepted.unwrap_or_default()),
             links,
             markdown,
+            resolves_detail,
             prepares_rename,
             document_changes,
             // 名前の変更は `documentChanges` にしか書けない。
@@ -189,7 +196,7 @@ impl Query {
         // 書きかけの位置は、名前を指さない。
         let index = &snapshot.index;
         if let Kind::Completion { typed } = self.kind {
-            let items = completion::items(index, text, offset, typed, client.encoding);
+            let items = completion::items(index, text, offset, typed, client);
             return Some(Ok(items.into()));
         }
         if matches!(self.kind, Kind::Signature) {
