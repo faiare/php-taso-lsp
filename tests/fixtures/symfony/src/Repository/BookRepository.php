@@ -41,6 +41,13 @@ class BookRepository extends ServiceEntityRepository
         //                         ^^^^^^^^^ def: Doctrine\ORM\AbstractQuery::getResult
     }
 
+    public function newest(): array
+    {
+        return $this->findBy([], ['id' => 'DESC']);
+        //            ^^^^^^ def: Doctrine\Bundle\DoctrineBundle\Repository\ServiceEntityRepository::findBy
+        //                         ^^ def(symfony): App\Entity\Book::$id
+    }
+
     public function titled(string $title): ?Book
     //                            ^^^^^^ mark: title
     //                                      ^^^^ def: App\Entity\Book

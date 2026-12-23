@@ -7,7 +7,8 @@ use std::sync::Arc;
 use mago_syntax::cst::{
     Access, Argument, ArgumentList, ArrayElement, AttributeList, Block, Call,
     ClassLikeConstantSelector, ClassLikeMember, ClassLikeMemberSelector, Expression, ForeachTarget,
-    Literal, Method, MethodBody, Node, Property, PropertyItem, Statement, Variable,
+    Literal, Method, MethodBody, Node, PartialArgument, Property, PropertyItem, Statement,
+    Variable,
 };
 
 use crate::hint::hint_type;
@@ -38,6 +39,18 @@ pub struct ClassFacts {
     pub builder: Option<Arc<str>>,
     /// `#[CollectedBy]` か `$collectionClass`。
     pub collection: Option<Arc<str>>,
+    pub entity: Option<Entity>,
+    /// `ServiceEntityRepository` のコンストラクターに渡す、扱うエンティティ。
+    pub managed: Option<Arc<str>>,
+    /// フォームの `data_class`。クラスの名前が読めないか、null なら `Some(None)`。
+    pub data_class: Option<Option<Arc<str>>>,
+}
+
+/// `#[ORM\Entity]` か `#[ORM\MappedSuperclass]`。
+#[derive(Debug, PartialEq)]
+pub struct Entity {
+    pub repository: Option<Arc<str>>,
+    pub is_superclass: bool,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -77,6 +90,8 @@ pub struct FileFacts {
     pub package_aliases: Vec<Named>,
     /// `config/auth.php` の、利用者を取り出す方法の名前と、そのモデル。
     pub user_models: Vec<Named>,
+    /// Symfony の `security` の設定の、利用者のクラス。エンティティでないものは `None`。
+    pub user_classes: Vec<Option<Arc<str>>>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -105,7 +120,7 @@ const RELATIONS: [&str; 11] = [
 pub fn of_class<'a>(
     class: &str,
     parents: &[Arc<str>],
-    attributes: impl IntoIterator<Item = &'a AttributeList<'a>>,
+    attributes: &'a [AttributeList<'a>],
     members: &[ClassLikeMember],
     names: &NameScope,
 ) -> Option<Box<ClassFacts>> {
@@ -121,10 +136,21 @@ pub fn of_class<'a>(
             _ => {}
         }
     }
+    reader.facts.entity = reader.entity(attributes);
+    let is_repository = parents
+        .iter()
+        .any(|name| name.ends_with("ServiceEntityRepository"));
     let is_provider = parents.iter().any(|name| name.ends_with("ServiceProvider"));
     for member in members {
         match member {
-            ClassLikeMember::Method(method) => reader.method(method, is_provider),
+            ClassLikeMember::Method(method) => {
+                reader.method(method, is_provider);
+                if is_repository && method.name.value.eq_ignore_ascii_case(b"__construct") {
+                    reader.facts.managed = reader.managed(Node::Method(method));
+                } else if method.name.value.eq_ignore_ascii_case(b"configureOptions") {
+                    reader.data_class(Node::Method(method));
+                }
+            }
             ClassLikeMember::Property(Property::Plain(property)) => {
                 for item in &property.items {
                     if let PropertyItem::Concrete(item) = item {
@@ -175,7 +201,113 @@ pub fn of_returned(value: &Expression, names: &NameScope) -> Option<Box<FileFact
             _ => {}
         }
     }
+    let mut security = Vec::new();
+    security_settings(value, &mut security);
+    for settings in security {
+        let providers = user_providers(settings, names).into_iter();
+        let classes = providers.map(|provider| Some(provider?.class));
+        facts.user_classes.extend(classes);
+    }
     (facts != FileFacts::default()).then(|| Box::new(facts))
+}
+
+/// 利用者をエンティティから取り出す設定。
+pub(super) struct UserProvider<'a> {
+    pub class: Arc<str>,
+    /// 利用者を探すプロパティの名前。
+    pub property: Option<&'a Expression<'a>>,
+}
+
+/// Symfony の設定のファイルが返す式のうち、`security` の設定。特定の環境だけのものも含む。
+pub(super) fn security_settings<'a>(
+    value: &'a Expression<'a>,
+    found: &mut Vec<&'a Expression<'a>>,
+) {
+    match value {
+        // `App::config([...])`
+        Expression::Call(Call::StaticMethod(call)) => {
+            if is_named(&call.method, b"config")
+                && let Some(settings) = first(&call.argument_list)
+            {
+                security_settings(settings, found);
+            }
+        }
+        // `function (ContainerConfigurator $container) { ... }`
+        Expression::Closure(closure) => {
+            extended_security(Node::Block(&closure.body), found);
+        }
+        _ => {
+            for (key, value) in entries(value) {
+                if key == "security" {
+                    found.push(value);
+                } else if key.starts_with("when@") {
+                    security_settings(value, found);
+                }
+            }
+        }
+    }
+}
+
+/// `$container->extension('security', [...]);` の設定。
+///
+/// サービスを並べた長い式で深くなりすぎないように、式の中は調べない。
+fn extended_security<'a>(node: Node<'a, 'a>, found: &mut Vec<&'a Expression<'a>>) {
+    match node {
+        Node::ExpressionStatement(statement) => {
+            if let Expression::Call(Call::Method(call)) = statement.expression {
+                found.extend(security_extension(&call.method, &call.argument_list));
+            }
+        }
+        Node::Expression(_) => {}
+        _ => node.visit_children(|child| extended_security(child, found)),
+    }
+}
+
+pub(super) fn security_extension<'a>(
+    method: &ClassLikeMemberSelector,
+    list: &'a ArgumentList<'a>,
+) -> Option<&'a Expression<'a>> {
+    let mut arguments = list.arguments.iter().map(Argument::value);
+    let (name, settings) = (arguments.next()?, arguments.next()?);
+    let is_security = is_named(method, b"extension") && string(name)? == "security";
+    is_security.then_some(settings)
+}
+
+/// `security` の設定の `providers`。エンティティから取り出さないものは `None`。
+pub(super) fn user_providers<'a>(
+    security: &'a Expression<'a>,
+    names: &NameScope,
+) -> Vec<Option<UserProvider<'a>>> {
+    let reader = Reader {
+        class: "",
+        names,
+        facts: ClassFacts::default(),
+    };
+    let providers = entries(security).filter(|(key, _)| key == "providers");
+    let providers = providers.flat_map(|(_, providers)| elements(providers));
+    let settings = providers.map(|provider| {
+        let ArrayElement::KeyValue(provider) = provider else {
+            return Some(None);
+        };
+        let (kind, settings) = entries(provider.value).next()?;
+        Some(match &*kind {
+            // ほかの方法を並べるだけのもの。
+            "chain" => return None,
+            "entity" => {
+                let value = |name: &str| {
+                    let (_, value) = entries(settings).find(|(key, _)| key == name)?;
+                    Some(value)
+                };
+                let class = value("class").and_then(|class| reader.class_or_string(class));
+                class.map(|class| UserProvider {
+                    class,
+                    property: value("property"),
+                })
+            }
+            _ => None,
+        })
+    });
+    settings.flatten().collect()
 }
 
 struct Reader<'a> {
@@ -244,6 +376,70 @@ impl Reader<'_> {
             }
             _ => {}
         }
+    }
+
+    fn entity(&self, attributes: &[AttributeList]) -> Option<Entity> {
+        let mut attributes = attributes.iter().flat_map(|list| list.attributes.iter());
+        attributes.find_map(|attribute| {
+            let is_superclass = match &*self.names.class(&attribute.name) {
+                "Doctrine\\ORM\\Mapping\\Entity" => false,
+                "Doctrine\\ORM\\Mapping\\MappedSuperclass" => true,
+                _ => return None,
+            };
+            let list = attribute.argument_list.as_ref();
+            let arguments = list.into_iter().flat_map(|list| list.arguments.iter());
+            let mut repository = arguments.enumerate().filter_map(|(at, argument)| {
+                let is_repository = match argument {
+                    PartialArgument::Named(named) => named.name.value == b"repositoryClass",
+                    _ => at == 0,
+                };
+                argument.value().filter(|_| is_repository)
+            });
+            Some(Entity {
+                repository: repository
+                    .next()
+                    .and_then(|value| self.class_or_string(value)),
+                is_superclass,
+            })
+        })
+    }
+
+    /// `parent::__construct($registry, Book::class)`。
+    fn managed(&self, node: Node) -> Option<Arc<str>> {
+        if let Node::StaticMethodCall(call) = node
+            && let Expression::Parent(_) = call.class
+            && is_named(&call.method, b"__construct")
+        {
+            let mut arguments = call.argument_list.arguments.iter().map(Argument::value);
+            return arguments.find_map(|value| self.class_constant(value));
+        }
+        let mut found = None;
+        node.visit_children(|child| found = found.take().or_else(|| self.managed(child)));
+        found
+    }
+
+    /// `$resolver->setDefaults(['data_class' => Book::class])` か `setDefault('data_class', ...)`。
+    fn data_class(&mut self, node: Node) {
+        if let Node::MethodCall(call) = node {
+            let mut arguments = call.argument_list.arguments.iter().map(Argument::value);
+            let first = arguments.next();
+            let value = if is_named(&call.method, b"setDefaults") {
+                let mut defaults = first.into_iter().flat_map(entries);
+                defaults
+                    .find(|(key, _)| key == "data_class")
+                    .map(|(_, value)| value)
+            } else if is_named(&call.method, b"setDefault")
+                && first.and_then(string).as_deref() == Some("data_class")
+            {
+                arguments.next()
+            } else {
+                None
+            };
+            if let Some(value) = value {
+                self.facts.data_class = Some(self.class_or_string(value));
+            }
+        }
+        node.visit_children(|child| self.data_class(child));
     }
 
     fn property(&mut self, name: &str, value: &Expression) {
@@ -464,7 +660,14 @@ fn returned<'a>(block: &'a Block<'a>) -> Option<&'a Expression<'a>> {
     }
 }
 
-fn elements<'a>(value: &'a Expression<'a>) -> impl Iterator<Item = &'a ArrayElement<'a>> {
+fn is_named(method: &ClassLikeMemberSelector, name: &[u8]) -> bool {
+    matches!(method, ClassLikeMemberSelector::Identifier(written)
+        if written.value.eq_ignore_ascii_case(name))
+}
+
+pub(super) fn elements<'a>(
+    value: &'a Expression<'a>,
+) -> impl Iterator<Item = &'a ArrayElement<'a>> {
     let elements = match value {
         Expression::Array(array) => Some(&array.elements),
         Expression::LegacyArray(array) => Some(&array.elements),
@@ -474,7 +677,9 @@ fn elements<'a>(value: &'a Expression<'a>) -> impl Iterator<Item = &'a ArrayElem
 }
 
 /// キーが文字列の要素。
-fn entries<'a>(value: &'a Expression<'a>) -> impl Iterator<Item = (String, &'a Expression<'a>)> {
+pub(super) fn entries<'a>(
+    value: &'a Expression<'a>,
+) -> impl Iterator<Item = (String, &'a Expression<'a>)> {
     elements(value).filter_map(|element| match element {
         ArrayElement::KeyValue(element) => Some((string(element.key)?, element.value)),
         _ => None,
