@@ -54,14 +54,19 @@ fn embedded_data_matches_its_source() {
     let source = root.join("tools/stubs/target/phpstorm-stubs");
     assert!(source.exists(), "先に tools/stubs/fetch.sh を実行する");
     let converted = convert::convert(&source);
-    let data = root.join("src/stubs/php.postcard");
-    if env::var_os("UPDATE_STUBS").is_some() {
-        fs::write(&data, &converted).unwrap();
+    for (name, converted) in [
+        ("php.postcard", converted.summary),
+        ("sources.postcard", converted.sources),
+    ] {
+        let data = root.join("src/stubs").join(name);
+        if env::var_os("UPDATE_STUBS").is_some() {
+            fs::write(&data, &converted).unwrap();
+        }
+        assert!(
+            fs::read(&data).unwrap() == converted,
+            "埋め込んだ {name} が古い。tools/stubs/update.sh で作り直す"
+        );
     }
-    assert!(
-        fs::read(&data).unwrap() == converted,
-        "埋め込んだデータが古い。tools/stubs/update.sh で作り直す"
-    );
 }
 
 fn php() -> Index {

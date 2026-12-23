@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::{Item, ItemKind, starts_with, written};
+use super::{Item, ItemKind, closeness, starts_with, written};
 use crate::framework::Framework;
 use crate::index::{Index, Listed, MemberKind, Visibility};
 use crate::infer::Symbol;
@@ -73,11 +73,16 @@ pub fn members(
             }
         }
     }
-    found.sort_by_key(|(rank, _)| *rank);
+    // 打ち始めたら、親のメンバーでも、残りの短いものを先にする。同じなら、近い宣言から順のまま。
+    let is_typed = !prefix.trim_start_matches('$').is_empty();
+    found.sort_by_key(|(rank, item)| {
+        let length = if is_typed { item.label.len() } else { 0 };
+        (closeness(&item.label, prefix), length, *rank)
+    });
     found.into_iter().map(|(_, item)| item).collect()
 }
 
-/// 並べる順。
+/// メンバーの種類の順。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Rank {
     Own,

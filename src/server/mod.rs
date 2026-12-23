@@ -4,6 +4,7 @@
 //! 要求には、その時点の写し（[`Snapshot`]）を渡し、専用のスレッドで答えを作る。
 
 mod completion;
+mod php_files;
 mod pointed;
 mod position;
 mod query;
@@ -603,9 +604,11 @@ impl Server {
             version,
             text: text.into(),
         };
-        let summary = summary(&document);
+        // 標準の宣言は、もう索引にある。
+        if !php_files::contains(&path) {
+            Arc::make_mut(&mut self.snapshot.index).set(path.clone(), summary(&document));
+        }
         Arc::make_mut(&mut self.snapshot.documents).insert(path.clone(), document);
-        Arc::make_mut(&mut self.snapshot.index).set(path.clone(), summary);
         self.content_changed(&path);
     }
 
@@ -652,7 +655,9 @@ impl Server {
 
     fn indexed(&mut self, mut index: Index) {
         for (path, document) in &*self.snapshot.documents {
-            index.set(path.clone(), summary(document));
+            if !php_files::contains(path) {
+                index.set(path.clone(), summary(document));
+            }
         }
         self.snapshot.index = Arc::new(index);
         if self.reporting == Reporting::Begun {

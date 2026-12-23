@@ -19,6 +19,7 @@ use crate::types::{ArrayKey, Type};
 impl Analyzer<'_> {
     pub(super) fn closure(&mut self, closure: &Closure) -> Type {
         let expected = std::mem::take(&mut self.expected);
+        self.attributes(closure.attribute_lists.as_slice());
         let mut scope = Scope::default();
         let used = closure.use_clause.iter().flat_map(|c| c.variables.iter());
         for used in used {
@@ -66,6 +67,7 @@ impl Analyzer<'_> {
 
     pub(super) fn arrow_function(&mut self, function: &ArrowFunction) -> Type {
         let expected = std::mem::take(&mut self.expected);
+        self.attributes(function.attribute_lists.as_slice());
         let mut scope = self.scope.clone();
         // 外側がループなら、回ごとに変わっていることがある。
         scope.fixed.clear();

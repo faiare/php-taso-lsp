@@ -74,8 +74,12 @@ and names that exist only for PhpStorm are removed; types that depend on the PHP
 version are resolved for the latest PHP; only the names, kinds, inheritance and
 types of functions, classes and class members are kept (documentation, function
 bodies, parameters and values are not); and the result is converted to a binary
-format. The conversion is in tools/stubs/. The upstream project has no NOTICE
-file.
+format. src/stubs/sources.postcard, also embedded, is the PHP source of
+the same stubs with the same declarations removed and the same types resolved,
+but with documentation and values, compressed. It is written to a temporary
+directory, with a note of the origin and the modification in each file, when an
+editor asks where a declaration of PHP is. The conversion is in tools/stubs/.
+The upstream project has no NOTICE file.
 ================================================================================
 
                                  Apache License

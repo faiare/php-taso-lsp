@@ -2,6 +2,8 @@
 //!
 //! 名前の前半だけを残し、そこでの候補に、もとの名前があるかを見る。ないものを `unanswered.txt` に並べ、
 //! 増えたら失敗する。`UPDATE_UNANSWERED=1 cargo test --test completion samples` で書き直す。
+//!
+//! 種類ごとの数と、先頭から [`SHOWN`] 番目までに入った割合は、`-- --nocapture` で見る。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -17,6 +19,9 @@ use php_taso_lsp::project::{index_directory, php_files};
 use rayon::prelude::*;
 
 use super::annotations::SAMPLES;
+
+/// 並び順のよさを測る、一覧の先頭からの数。
+const SHOWN: usize = 3;
 
 /// 種類と、名前の場所。
 type Written = (&'static str, TextRange);
@@ -79,8 +84,8 @@ impl Observer for Variables {
     }
 }
 
-/// `name` の前半だけを残したソースで、もとの名前が候補にあるか。
-fn is_offered(index: &mut Index, path: &Path, source: &str, name: TextRange) -> bool {
+/// `name` の前半だけを残したソースでの、もとの名前の候補の順番（0 から）。
+fn order(index: &mut Index, path: &Path, source: &str, name: TextRange) -> Option<usize> {
     let (start, end) = (name.start as usize, name.end as usize);
     let written = &source[start..end];
     let last = written.rfind('\\').map_or(0, |separator| separator + 1);
@@ -96,14 +101,15 @@ fn is_offered(index: &mut Index, path: &Path, source: &str, name: TextRange) -> 
         .items
         .iter()
         .map(|item| item.label.trim_end_matches(':'));
-    labels.any(|label| label == expected)
+    labels.position(|label| label == expected)
 }
 
 #[test]
 fn names_in_the_samples_are_offered() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let mut unanswered = BTreeSet::new();
-    let mut counts: BTreeMap<(&str, &str), (usize, usize)> = BTreeMap::new();
+    // 先頭に近いもの・候補にあるもの・すべて。
+    let mut counts: BTreeMap<(&str, &str), [usize; 3]> = BTreeMap::new();
     for (sample, directories) in SAMPLES {
         let root = tests.join("fixtures").join(sample);
         let index = index_directory(&root).unwrap();
@@ -128,22 +134,22 @@ fn names_in_the_samples_are_offered() {
                 let (start, end) = (range.start as usize, range.end as usize);
                 let line = source[..start].matches('\n').count() + 1;
                 let place = format!("{sample}/{file}:{line} {kind} {}", &source[start..end]);
-                (kind, place, is_offered(&mut index, path, &source, range))
+                (kind, place, order(&mut index, path, &source, range))
             });
             results.collect::<Vec<_>>()
         });
-        for (kind, place, is_offered) in results.collect::<Vec<_>>() {
-            let count = counts.entry((sample, kind)).or_default();
-            count.1 += 1;
-            if is_offered {
-                count.0 += 1;
-            } else {
+        for (kind, place, order) in results.collect::<Vec<_>>() {
+            let [first, offered, all] = counts.entry((sample, kind)).or_default();
+            *all += 1;
+            *offered += usize::from(order.is_some());
+            *first += usize::from(order.is_some_and(|order| order < SHOWN));
+            if order.is_none() {
                 unanswered.insert(place);
             }
         }
     }
-    for ((sample, kind), (offered, all)) in &counts {
-        println!("{sample} {kind}: {offered}/{all}");
+    for ((sample, kind), [first, offered, all]) in &counts {
+        println!("{sample} {kind}: 候補にある {offered}/{all}、{SHOWN} 番目まで {first}/{all}");
     }
     let list = tests.join("completion/unanswered.txt");
     if env::var_os("UPDATE_UNANSWERED").is_some() {

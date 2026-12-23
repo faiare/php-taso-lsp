@@ -62,6 +62,11 @@ fn variables_are_listed_from_the_latest() {
             "<?php foreach ([1, 2] as $key => $value) { $<> }",
             &["$value int", "$key int"],
         ),
+        // 打った文字と同じ名前を先にする。
+        (
+            "<?php $item = 1; $items = 'b'; $itemized = 'c'; $item<>",
+            &["$item int", "$itemized string", "$items string"],
+        ),
         ("<?php $a = 1; echo \"text $<>\";", &["$a int"]),
         ("<?php $a = 1; echo \"text {$<>}\";", &["$a int"]),
     ];
