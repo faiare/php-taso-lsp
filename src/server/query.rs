@@ -291,14 +291,16 @@ fn same(left: &Symbol, right: &Symbol) -> bool {
     }
 }
 
-/// `symbol` を宣言しているかもしれないファイル。
+/// `symbol` を宣言しているかもしれないファイル。PHP の標準の宣言には、示せる場所がない。
 fn declaring_files<'a>(index: &'a Index, symbol: &Symbol) -> Vec<&'a Path> {
     let mut files: Vec<&Path> = match symbol {
-        Symbol::Function(name) => index.functions(name).map(|(path, _)| path).collect(),
+        Symbol::Function(name) => index.functions(name).filter_map(|(path, _)| path).collect(),
         Symbol::Class(class)
         | Symbol::Method { class, .. }
         | Symbol::Property { class, .. }
-        | Symbol::Constant { class, .. } => index.classes(class).map(|(path, _)| path).collect(),
+        | Symbol::Constant { class, .. } => {
+            index.classes(class).filter_map(|(path, _)| path).collect()
+        }
         Symbol::Variable(_) => Vec::new(),
     };
     // 1 つのファイルに複数あれば、続けて並んでいる。

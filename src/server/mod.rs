@@ -533,16 +533,17 @@ impl Server {
     // ディスクの内容。
 
     fn start_indexing(&mut self) {
-        let Some(root) = self.root.clone() else {
-            return;
-        };
+        let root = self.root.clone();
         self.received += 1;
         self.reading = Some(self.received);
         let events = self.events.clone();
         self.background.spawn(move || {
-            let files = php_files(&root).unwrap_or_else(|error| {
-                eprintln!("{} を読めない: {error}", root.display());
-                Vec::new()
+            // 作業フォルダーがなくても、PHP の標準の宣言は要る。
+            let files = root.map_or_else(Vec::new, |root| {
+                php_files(&root).unwrap_or_else(|error| {
+                    eprintln!("{} を読めない: {error}", root.display());
+                    Vec::new()
+                })
             });
             let total = files.len();
             let done = AtomicUsize::new(0);
@@ -655,7 +656,7 @@ impl Server {
     // 索引作りの進み具合。
 
     fn ask_to_report(&mut self) {
-        if !self.shows_progress || self.root.is_none() {
+        if !self.shows_progress {
             return;
         }
         self.reporting = Reporting::Asked;

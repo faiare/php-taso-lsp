@@ -5,18 +5,20 @@
 use std::fmt;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::php_value::{Scalar, float_to_string};
 
 /// 文字列のリテラルを表示するときの、最大のバイト数。
 const MAX_SHOWN_STRING: usize = 255;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ArrayKey {
     Int(i64),
     String(Arc<str>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Type {
     /// 分からない。推測で別の型にしない。
     Missing,

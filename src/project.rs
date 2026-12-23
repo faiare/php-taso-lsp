@@ -9,6 +9,7 @@ use rayon::prelude::*;
 
 use crate::index::{FileSummary, Index, summarize};
 use crate::parse::parse;
+use crate::stubs;
 
 /// `directory` の下の PHP のファイル。シンボリックリンクはたどらない。
 ///
@@ -83,16 +84,16 @@ pub fn summarize_files(files: Vec<PathBuf>, done: impl Fn() + Sync) -> Vec<(Path
         .collect()
 }
 
-/// `files` の索引。`done` は、1 つ終わるごとに呼ぶ。
+/// `files` と、PHP の標準の宣言の索引。`done` は、1 つ終わるごとに呼ぶ。
 pub fn index_files(files: Vec<PathBuf>, done: impl Fn() + Sync) -> Index {
-    let mut index = Index::default();
+    let mut index = Index::with_php(stubs::summary());
     for (path, summary) in summarize_files(files, done) {
         index.set(path, summary);
     }
     index
 }
 
-/// `directory` の下の PHP のファイルすべての索引。
+/// `directory` の下の PHP のファイルすべてと、PHP の標準の宣言の索引。
 ///
 /// # Errors
 ///

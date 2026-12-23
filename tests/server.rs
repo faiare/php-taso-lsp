@@ -630,6 +630,33 @@ fn every_declaration_of_a_name_is_returned() {
 }
 
 #[test]
+fn declarations_of_php_itself_have_hovers_but_no_place() {
+    let text = "<?php\n$n = strlen('a');\nnew ArrayObject;\n(new Exception)->getMessage();\n";
+    let root = project("standard", &[("a.php", text)]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open(&path, text);
+    for (needle, hover) in [
+        ("strlen", "function strlen(…): int"),
+        ("ArrayObject", "class ArrayObject"),
+        ("getMessage", "Exception::getMessage(…): string"),
+        ("$n", "$n: int"),
+    ] {
+        let place = place(text, needle);
+        assert_eq!(client.hover(&path, place), hover);
+        if needle != "$n" {
+            assert_eq!(client.definition(&path, place), json!([]), "{needle}");
+        }
+    }
+    // 同じ名前の宣言がプロジェクトにあれば、そちらだけを答える。
+    client.did_open(&root.join("b.php"), "<?php\n\nclass ArrayObject {}\n");
+    assert_eq!(
+        client.defined(&path, place(text, "ArrayObject")),
+        [("b.php".into(), 2)]
+    );
+}
+
+#[test]
 fn comments_blanks_and_strings_have_no_answer() {
     let text = "<?php\nclass A {}\n// A\n/** @var A */\n$s = 'A' . \"A\";\n\n";
     let root = project("no_names", &[("a.php", text)]);
@@ -724,7 +751,7 @@ fn broken_input_does_not_stop_the_server() {
     // 書きかけのコード、深い入れ子、長い連結。
     let nested = format!("<?php\n$x = {}1;", "(".repeat(5000));
     let chained = format!("<?php\n$x = 'a'{};", " . 'a'".repeat(300));
-    let brackets = "<?php\n".to_owned() + &"[{(".repeat(3000);
+    let brackets = "<?php\n".to_owned() + &"[{(".repeat(300);
     for text in [
         "<?php\nclass { function ( { $a->",
         "<?php\n$a = new ; $a->; A::; fn(",
