@@ -1,5 +1,6 @@
 //! プロジェクトのファイルを読んで、索引を作る。
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -26,7 +27,7 @@ pub fn php_files(directory: &Path) -> io::Result<Vec<PathBuf>> {
             let path = entry.path();
             if kind.is_dir() {
                 pending.push(path);
-            } else if kind.is_file() && path.extension().is_some_and(|name| name == "php") {
+            } else if kind.is_file() && is_php(&path) {
                 files.push(path);
             }
         }
@@ -43,25 +44,59 @@ pub fn php_files(directory: &Path) -> io::Result<Vec<PathBuf>> {
     }
 }
 
+/// `path` が指す PHP のファイル。ディレクトリなら、その下のすべて。なければ空。
+#[must_use]
+pub fn php_files_at(path: &Path) -> Vec<PathBuf> {
+    match fs::symlink_metadata(path) {
+        Ok(found) if found.is_dir() => php_files(path).unwrap_or_default(),
+        Ok(found) if found.is_file() && is_php(path) => vec![path.to_owned()],
+        _ => Vec::new(),
+    }
+}
+
+fn is_php(path: &Path) -> bool {
+    path.extension().is_some_and(|name| name == "php")
+}
+
+/// ソースの宣言。解析が落ちたら `None`（1 つのファイルのために、ほかを巻き込まない）。
+#[must_use]
+pub fn summarize_source(arena: &LocalArena, source: &[u8]) -> Option<FileSummary> {
+    catch_unwind(AssertUnwindSafe(|| summarize(parse(arena, source)))).ok()
+}
+
+/// ファイルを並列に読んで、宣言を集める。読めないファイルは飛ばす。
+///
+/// `done` は、1 つ終わるごとに呼ぶ。
+pub fn summarize_files(files: Vec<PathBuf>, done: impl Fn() + Sync) -> Vec<(PathBuf, FileSummary)> {
+    files
+        .into_par_iter()
+        .map_init(LocalArena::new, |arena, path| {
+            let source = fs::read(&path);
+            let summary = source
+                .ok()
+                .and_then(|source| summarize_source(arena, &source));
+            arena.reset();
+            done();
+            Some((path, summary?))
+        })
+        .flatten()
+        .collect()
+}
+
+/// `files` の索引。`done` は、1 つ終わるごとに呼ぶ。
+pub fn index_files(files: Vec<PathBuf>, done: impl Fn() + Sync) -> Index {
+    let mut index = Index::default();
+    for (path, summary) in summarize_files(files, done) {
+        index.set(path, summary);
+    }
+    index
+}
+
 /// `directory` の下の PHP のファイルすべての索引。
 ///
 /// # Errors
 ///
 /// `directory` を読めないとき。読めないファイルは飛ばす。
 pub fn index_directory(directory: &Path) -> io::Result<Index> {
-    let summaries: Vec<(PathBuf, FileSummary)> = php_files(directory)?
-        .into_par_iter()
-        .map_init(LocalArena::new, |arena, path| {
-            let source = fs::read(&path).ok()?;
-            let summary = summarize(parse(arena, &source));
-            arena.reset();
-            Some((path, summary))
-        })
-        .flatten()
-        .collect();
-    let mut index = Index::default();
-    for (path, summary) in summaries {
-        index.set(path, summary);
-    }
-    Ok(index)
+    Ok(index_files(php_files(directory)?, || {}))
 }

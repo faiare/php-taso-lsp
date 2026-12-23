@@ -7,4 +7,5 @@ pub mod names;
 pub mod parse;
 pub mod php_value;
 pub mod project;
+pub mod server;
 pub mod types;

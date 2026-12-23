@@ -142,6 +142,11 @@ impl Index {
         Some(summary)
     }
 
+    /// 索引にあるファイル。
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.files.iter().flatten().map(|(path, _)| &**path)
+    }
+
     #[must_use]
     pub fn class(&self, name: &str) -> Option<&Class> {
         self.classes(name).next().map(|(_, class)| class)
@@ -223,6 +228,7 @@ mod tests {
         index.remove(Path::new("b.php"));
         assert!(index.class("A").is_none() && index.class("B").is_none());
         assert!(index.file(Path::new("b.php")).is_none());
+        assert_eq!(index.paths().collect::<Vec<_>>(), [Path::new("a.php")]);
 
         index.set("b.php".into(), summary("<?php class B {}"));
         assert_eq!(index.classes("B").count(), 1);
