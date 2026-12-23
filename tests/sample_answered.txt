@@ -70,6 +70,7 @@ app/Services/PostPublisher.php:33 $item def: @item
 app/Services/PostPublisher.php:34 $item type: App\Contracts\Publishable
 app/Services/PostPublisher.php:39 newsletter def: App\Services\PostPublisher::$newsletter
 app/Services/PostPublisher.php:40 publish def: App\Mail\Newsletter::publish
+app/Services/PostPublisher.php:43 $item type: App\Models\Post
 app/Services/PostPublisher.php:47 newsletter def: App\Services\PostPublisher::$newsletter
 app/Services/PostPublisher.php:48 summary def: App\Mail\Newsletter::summary
 app/Services/PostPublisher.php:57 publish maybe: App\Contracts\Publishable::publish

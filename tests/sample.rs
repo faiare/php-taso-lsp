@@ -16,10 +16,7 @@ use php_taso_lsp::project::{index_directory, php_files};
 use php_taso_lsp::types::Type;
 
 /// まだ直していない誤りと、その理由。直したら除く。
-const KNOWN_WRONG: [(&str, &str); 1] = [(
-    "app/Services/PostPublisher.php:43 $item type: App\\Models\\Post",
-    "instanceof で抜けた後の、型の絞り込みがない",
-)];
+const KNOWN_WRONG: [(&str, &str); 0] = [];
 
 struct Annotation<'a> {
     line: usize,
