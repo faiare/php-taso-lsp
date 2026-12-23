@@ -24,6 +24,16 @@ impl TextRange {
         }
     }
 
+    /// `start` から `length` バイトの範囲。
+    #[must_use]
+    pub fn at(start: usize, length: usize) -> Self {
+        let offset = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+        Self {
+            start: offset(start),
+            end: offset(start + length),
+        }
+    }
+
     /// 後ろの `length` バイトだけの範囲。
     #[must_use]
     pub fn last(self, length: usize) -> Self {
