@@ -3,6 +3,7 @@
 //! 状態を変えるのはメインループだけで、入力と裏の仕事の結果を 1 本の列（[`Event`]）で受け取る。
 //! 要求には、その時点の写し（[`Snapshot`]）を渡し、専用のスレッドで答えを作る。
 
+mod completion;
 mod position;
 mod query;
 mod uri;
@@ -23,13 +24,14 @@ use lsp_types::notification::{
     DidOpenTextDocument, Exit, Initialized, Notification as _, Progress,
 };
 use lsp_types::request::{
-    GotoDefinition, HoverRequest, Initialize, Request as _, Shutdown, WorkDoneProgressCreate,
+    Completion, GotoDefinition, HoverRequest, Initialize, Request as _, ResolveCompletionItem,
+    Shutdown, SignatureHelpRequest, WorkDoneProgressCreate,
 };
 use lsp_types::{
-    HoverProviderCapability, InitializeParams, InitializeResult, NumberOrString, OneOf,
-    ProgressParams, ProgressParamsValue, ServerCapabilities, ServerInfo,
-    TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind,
-    TextDocumentSyncOptions, Uri, WorkDoneProgress, WorkDoneProgressBegin,
+    CompletionOptions, HoverProviderCapability, InitializeParams, InitializeResult, NumberOrString,
+    OneOf, Position, ProgressParams, ProgressParamsValue, ServerCapabilities, ServerInfo,
+    SignatureHelpOptions, TextDocumentPositionParams, TextDocumentSyncCapability,
+    TextDocumentSyncKind, TextDocumentSyncOptions, Uri, WorkDoneProgress, WorkDoneProgressBegin,
     WorkDoneProgressCreateParams, WorkDoneProgressEnd, WorkDoneProgressReport,
 };
 use mago_allocator::LocalArena;
@@ -45,6 +47,9 @@ const STACK: usize = 64 << 20;
 
 /// 操作への応答に使うスレッドの数。ホバーと定義を同時に尋ねられても待たせない。
 const RESPONDERS: usize = 2;
+
+/// 打つと補完を始める文字。名前の文字は、相手が自分で始める。
+const COMPLETION_TRIGGERS: [&str; 5] = [">", ":", "$", "\\", "@"];
 
 /// 索引作りの進み具合の印。知らせる前の要求の番号にも使う。
 const INDEXING: &str = "php-taso-lsp/indexing";
@@ -275,6 +280,15 @@ impl Server {
                 )),
                 definition_provider: Some(OneOf::Left(true)),
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
+                completion_provider: Some(CompletionOptions {
+                    resolve_provider: Some(true),
+                    trigger_characters: Some(characters(&COMPLETION_TRIGGERS)),
+                    ..CompletionOptions::default()
+                }),
+                signature_help_provider: Some(SignatureHelpOptions {
+                    trigger_characters: Some(characters(&["(", ","])),
+                    ..SignatureHelpOptions::default()
+                }),
                 ..ServerCapabilities::default()
             },
             server_info: Some(ServerInfo {
@@ -339,6 +353,23 @@ impl Server {
                 .map(|params| (Kind::Definition, params.text_document_position_params)),
             HoverRequest::METHOD => params::<HoverRequest>(request.params)
                 .map(|params| (Kind::Hover, params.text_document_position_params)),
+            Completion::METHOD => params::<Completion>(request.params).map(|params| {
+                let typed = params.context.and_then(|context| context.trigger_character);
+                let typed = typed.and_then(|typed| typed.chars().next());
+                (Kind::Completion { typed }, params.text_document_position)
+            }),
+            SignatureHelpRequest::METHOD => params::<SignatureHelpRequest>(request.params)
+                .map(|params| (Kind::Signature, params.text_document_position_params)),
+            ResolveCompletionItem::METHOD => {
+                match params::<ResolveCompletionItem>(request.params) {
+                    Ok(item) => {
+                        let kind = Kind::Resolve(Box::new(item));
+                        self.start(id, kind, PathBuf::new(), Position::default());
+                    }
+                    Err(error) => self.respond(id, Err(error)),
+                }
+                return;
+            }
             Shutdown::METHOD => {
                 self.shut_down = true;
                 return self.respond(id, Ok(Value::Null));
@@ -359,6 +390,10 @@ impl Server {
             // 保存していないファイルなど。
             return self.respond(id, Ok(Value::Null));
         };
+        self.start(id, kind, path, at.position);
+    }
+
+    fn start(&mut self, id: RequestId, kind: Kind, path: PathBuf, position: Position) {
         let ticket = self.next_ticket;
         self.next_ticket += 1;
         self.requests.insert(
@@ -368,7 +403,7 @@ impl Server {
                 query: Query {
                     kind,
                     path,
-                    position: at.position,
+                    position,
                 },
                 needs: self.received,
                 revision: None,
@@ -731,6 +766,10 @@ fn error(code: ErrorCode, message: &str) -> ResponseError {
 fn params<R: lsp_types::request::Request>(params: Value) -> Result<R::Params, ResponseError> {
     serde_json::from_value(params)
         .map_err(|cause| error(ErrorCode::InvalidParams, &cause.to_string()))
+}
+
+fn characters(characters: &[&str]) -> Vec<String> {
+    characters.iter().map(ToString::to_string).collect()
 }
 
 /// `work` が落ちても、サーバーを続ける。落ちた場所は標準エラーに出る。

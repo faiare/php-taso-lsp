@@ -284,6 +284,11 @@ fn only_what_is_used_is_announced() {
                 "textDocumentSync": {"openClose": true, "change": 2},
                 "definitionProvider": true,
                 "hoverProvider": true,
+                "completionProvider": {
+                    "resolveProvider": true,
+                    "triggerCharacters": [">", ":", "$", "\\", "@"],
+                },
+                "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
             })
         );
         encoding
@@ -727,6 +732,95 @@ class B {}
     ] {
         assert_eq!(client.hover(&path, place(source, needle)), hover);
     }
+}
+
+#[test]
+fn completions_are_edits_and_explained_when_chosen() {
+    let model = "<?php\n\nnamespace App\\Models;\n\n/**\n * A post.\n */\nclass Post\n{
+    /**
+     * Sends it.
+     *
+     * @return bool
+     */
+    public function send(string $to, int ...$times): bool {}
+
+    public function __construct(/** Its name. */ public string $name) {}\n}\n";
+    let root = project("completion", &[("Post.php", model)]);
+    let mut client = Client::open(&root, &json!({}));
+    let path = root.join("use.php");
+    // 絵文字は、UTF-16 で 2 文字。
+    let text = "<?php\n\n/* 😀 */ new Pos;\n$p = new \\App\\Models\\Post('');\n/* 😀 */ $p->se;\n$p->send('a', );\n$p > 1;\n";
+    client.did_open(&path, text);
+    let edit = |line: u32, start: u32, end: u32, text: &str| {
+        json!({
+            "range": {
+                "start": {"line": line, "character": start},
+                "end": {"line": line, "character": end},
+            },
+            "newText": text,
+        })
+    };
+
+    let (line, column) = place(text, "Pos;");
+    let list = client.request("textDocument/completion", &at(&path, line, column + 3));
+    assert_eq!(list["isIncomplete"], false);
+    let items = list["items"].as_array().unwrap();
+    let post = items
+        .iter()
+        .find(|item| item["detail"] == "App\\Models\\Post");
+    let post = post.unwrap();
+    assert_eq!(post["label"], "Post");
+    assert_eq!(post["textEdit"], edit(2, 13, 16, "Post"));
+    assert_eq!(
+        post["additionalTextEdits"],
+        json!([edit(0, 5, 5, "\n\nuse App\\Models\\Post;")])
+    );
+    let resolved = client.request("completionItem/resolve", post);
+    assert_eq!(resolved["detail"], "App\\Models\\Post");
+    assert_eq!(resolved["documentation"]["value"], "A post.");
+
+    let (line, column) = place(text, "se;");
+    let list = client.request("textDocument/completion", &at(&path, line, column + 2));
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["textEdit"], edit(4, 13, 15, "send"));
+    assert!(items[0].get("detail").is_none());
+    let resolved = client.request("completionItem/resolve", &items[0]);
+    assert_eq!(
+        resolved["detail"],
+        "App\\Models\\Post::send(string $to, int ...$times): bool"
+    );
+    assert_eq!(resolved["documentation"]["value"], "Sends it.");
+
+    let list = client.request("textDocument/completion", &at(&path, line, column));
+    let items = list["items"].as_array().unwrap();
+    let name = items.iter().find(|item| item["label"] == "name").unwrap();
+    let resolved = client.request("completionItem/resolve", name);
+    assert_eq!(resolved["detail"], "App\\Models\\Post::$name: string");
+    assert_eq!(resolved["documentation"]["value"], "Its name.");
+
+    let (line, column) = place(text, ", );");
+    let help = client.request("textDocument/signatureHelp", &at(&path, line, column + 2));
+    assert_eq!(
+        help,
+        json!({
+            "signatures": [{
+                "label": "App\\Models\\Post::send(string $to, int ...$times): bool",
+                "parameters": [{"label": "string $to"}, {"label": "int ...$times"}],
+            }],
+            "activeSignature": 0,
+            "activeParameter": 1,
+        })
+    );
+    let help = client.request("textDocument/signatureHelp", &at(&path, 0, 0));
+    assert_eq!(help, Value::Null);
+
+    // 比べる `>` を打っても、候補を開かない。
+    let (line, column) = place(text, " 1;");
+    let mut params = at(&path, line, column);
+    params["context"] = json!({"triggerKind": 2, "triggerCharacter": ">"});
+    let list = client.request("textDocument/completion", &params);
+    assert_eq!(list["items"], json!([]));
 }
 
 #[test]
