@@ -1,0 +1,131 @@
+//! 名前空間と `use` による名前の解決。
+
+use std::collections::HashMap;
+
+use mago_syntax::cst::{Identifier, Use, UseItem, UseItems, UseType};
+
+#[derive(Clone, Debug, Default)]
+pub struct NameScope {
+    namespace: String,
+    classes: HashMap<String, String>,
+    functions: HashMap<String, String>,
+}
+
+impl NameScope {
+    #[must_use]
+    pub fn new(namespace: String) -> Self {
+        Self {
+            namespace,
+            ..Self::default()
+        }
+    }
+
+    pub fn import(&mut self, r#use: &Use) {
+        match &r#use.items {
+            UseItems::Sequence(list) => {
+                for item in &list.items {
+                    self.add(None, None, item);
+                }
+            }
+            UseItems::TypedSequence(list) => {
+                for item in &list.items {
+                    self.add(Some(&list.r#type), None, item);
+                }
+            }
+            UseItems::TypedList(list) => {
+                for item in &list.items {
+                    self.add(Some(&list.r#type), Some(&list.namespace), item);
+                }
+            }
+            UseItems::MixedList(list) => {
+                for item in &list.items {
+                    self.add(item.r#type.as_ref(), Some(&list.namespace), &item.item);
+                }
+            }
+        }
+    }
+
+    fn add(&mut self, kind: Option<&UseType>, prefix: Option<&Identifier>, item: &UseItem) {
+        let mut name = written(&item.name);
+        if let Some(prefix) = prefix {
+            name = format!("{}\\{name}", written(prefix));
+        }
+        let alias = match &item.alias {
+            Some(alias) => text(alias.identifier.value),
+            None => name.rsplit('\\').next().unwrap_or(&name).to_owned(),
+        };
+        let table = match kind {
+            None => &mut self.classes,
+            Some(UseType::Function(_)) => &mut self.functions,
+            Some(UseType::Const(_)) => return,
+        };
+        table.insert(alias.to_lowercase(), name);
+    }
+
+    /// クラスの完全な名前（先頭の `\` は付けない）。
+    #[must_use]
+    pub fn class(&self, name: &Identifier) -> String {
+        let written = written(name);
+        if matches!(name, Identifier::FullyQualified(_)) {
+            return written;
+        }
+        if let Some(rest) = strip_relative(&written) {
+            return self.qualify(rest);
+        }
+        let (first, rest) = match written.split_once('\\') {
+            Some((first, rest)) => (first, Some(rest)),
+            None => (written.as_str(), None),
+        };
+        match (self.classes.get(&first.to_lowercase()), rest) {
+            (Some(import), Some(rest)) => format!("{import}\\{rest}"),
+            (Some(import), None) => import.clone(),
+            (None, _) => self.qualify(&written),
+        }
+    }
+
+    /// 関数の完全な名前の候補。先のものから探す。
+    #[must_use]
+    pub fn function(&self, name: &Identifier) -> Vec<String> {
+        let written = written(name);
+        match name {
+            Identifier::FullyQualified(_) => vec![written],
+            Identifier::Qualified(_) => vec![self.class(name)],
+            Identifier::Local(_) => match self.functions.get(&written.to_lowercase()) {
+                Some(import) => vec![import.clone()],
+                None => vec![self.qualify(&written), written],
+            },
+        }
+    }
+
+    /// この名前空間で宣言した名前の、完全な名前。
+    #[must_use]
+    pub fn qualify(&self, name: &str) -> String {
+        if self.namespace.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{}\\{name}", self.namespace)
+        }
+    }
+}
+
+fn strip_relative(name: &str) -> Option<&str> {
+    const PREFIX: &str = "namespace\\";
+    name.get(..PREFIX.len())
+        .filter(|start| start.eq_ignore_ascii_case(PREFIX))
+        .and_then(|_| name.get(PREFIX.len()..))
+}
+
+pub(crate) fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// 書かれたとおりの名前（先頭の `\` は除く）。
+#[must_use]
+pub fn written(name: &Identifier) -> String {
+    let value = match name {
+        Identifier::Local(name) => name.value,
+        Identifier::Qualified(name) => name.value,
+        Identifier::FullyQualified(name) => name.value,
+    };
+    text(value.strip_prefix(b"\\").unwrap_or(value))
+}

@@ -1,0 +1,141 @@
+//! 変数の型の流れと、Phpactor から変えた規則のテスト。
+
+use mago_allocator::LocalArena;
+use mago_database::file::FileId;
+use mago_syntax::parser::parse_file_content_with_settings;
+use mago_syntax::settings::ParserSettings;
+use php_taso_lsp::infer::analyze;
+
+/// `show(...)` に渡した値の型。
+fn shown(source: &str) -> Vec<String> {
+    let arena = LocalArena::new();
+    let settings = ParserSettings {
+        recover_incomplete: true,
+        ..ParserSettings::default()
+    };
+    let source = format!("<?php {source}");
+    let program = parse_file_content_with_settings(
+        &arena,
+        FileId::new(b"a.php"),
+        source.as_bytes(),
+        settings,
+    );
+    let mut types = Vec::new();
+    analyze(program, &mut |call| {
+        if call.name == "show" {
+            types.extend(call.arguments.iter().map(ToString::to_string));
+        }
+    });
+    types
+}
+
+#[track_caller]
+fn check(source: &str, expected: &[&str]) {
+    assert_eq!(shown(source), expected, "{source}");
+}
+
+/// Phpactor は、クロージャの中を調べた結果をメソッド全体に使い回し、外の変数を見失う。
+#[test]
+fn closures_do_not_affect_the_variables_around_them() {
+    check(
+        "class A { function run(A $outer) {
+            show($outer);
+            array_map(function (int $inner) use ($outer) { show($inner, $outer, $this, $gone); $outer = 1; }, []);
+            show($outer, $inner);
+        } }",
+        &["A", "int", "A", "A", "<missing>", "A", "<missing>"],
+    );
+    check(
+        "$a = 1; $f = fn (string $b) => show($a, $b); show($b);",
+        &["1", "string", "<missing>"],
+    );
+}
+
+#[test]
+fn operators_follow_php() {
+    check(
+        "show(1 + 1.5, 1 / 2, 5 % -3, 'a' . 1);",
+        &["2.5", "0.5", "2", "\"a1\""],
+    );
+    check(
+        "$a = 1; $a += 2; show($a); $a ??= 'x'; show($a);",
+        &["3", "3"],
+    );
+    check(
+        "function f(int $a, float $b) { show($a + $b, $a . $b, $a <=> $b); }",
+        &["float", "string", "int"],
+    );
+    check("show([] ?: 1, null ?? 2, '0' ?: 3);", &["1", "2", "3"]);
+}
+
+#[test]
+fn branches_are_joined() {
+    check("$a = 1; if ($x) { $a = 'b'; } show($a);", &["1|\"b\""]);
+    check(
+        "$a = 1; if ($x) { $a = 'b'; } else { $a = null; } show($a);",
+        &["?\"b\""],
+    );
+    check(
+        "function f(?int $a) { if ($x) { $a = 'b'; return; } show($a); }",
+        &["?int"],
+    );
+    check(
+        "$a = 1; try { $a = 'b'; } catch (E $e) { show($a, $e); $a = null; } show($a);",
+        &["1|\"b\"", "E", "?\"b\""],
+    );
+    check(
+        "switch ($x) { case 1: $a = 1; break; default: $a = 'b'; } show($a);",
+        &["1|\"b\""],
+    );
+}
+
+#[test]
+fn values_changed_in_loops_are_not_literals() {
+    check("$i = 0; while ($x) { $i++; } show($i);", &["0|int"]);
+    check(
+        "for ($i = 0, $s = ''; $i < 3; $i++) { $s .= 'a'; } show($s);",
+        &["\"\"|string"],
+    );
+}
+
+#[test]
+fn arrays_keep_only_what_is_known() {
+    check(
+        "$a = ['x' => 1]; $a['y'] = 'b'; $a[] = null; show($a);",
+        &["array{x:1,y:\"b\",0:null}"],
+    );
+    check(
+        "['k' => $v] = ['k' => 'found', 0 => 'wrong']; show($v);",
+        &["\"found\""],
+    );
+    check(
+        "$a = ['x' => 1, 'y' => 2]; unset($a['x']); show($a);",
+        &["array{y:2}"],
+    );
+    check(
+        "show(['x' => 1, $unknown => 2]);",
+        &["array<<missing>,int>"],
+    );
+    check(
+        "show(['1' => 'a', '01' => 'b']);",
+        &["array{1:\"a\",01:\"b\"}"],
+    );
+}
+
+#[test]
+fn names_follow_the_imports_of_their_namespace() {
+    check(
+        "namespace A { use X\\Y; use X\\{Z as W, function make}; show(new Y, new W\\V, new T, new \\T); }
+         namespace B { show(new Y, Y::class); }",
+        &["X\\Y", "X\\Z\\V", "A\\T", "T", "B\\Y", "class-string<B\\Y>"],
+    );
+}
+
+#[test]
+fn unfinished_code_keeps_what_comes_before_and_after() {
+    check(
+        "class A { function a(int $a) { show($a); if ($a) { $a-> }
+         public function b(string $b) { show($b, $this); } }",
+        &["int", "string", "A"],
+    );
+}

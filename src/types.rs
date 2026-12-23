@@ -1,0 +1,489 @@
+// Ported from Phpactor (MIT, Copyright (c) 2018 Daniel Leech): lib/WorseReflection/Core/Type @ 8244fb37
+
+//! 推論した型。
+
+use std::fmt;
+use std::sync::Arc;
+
+use crate::php_value::{Scalar, float_to_string};
+
+/// 文字列のリテラルを表示するときの、最大のバイト数。
+const MAX_SHOWN_STRING: usize = 255;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ArrayKey {
+    Int(i64),
+    String(Arc<str>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Type {
+    /// 分からない。推測で別の型にしない。
+    Missing,
+    Mixed,
+    Null,
+    Void,
+    Never,
+    Bool,
+    BoolLiteral(bool),
+    Int,
+    /// `written` は、10 進数でない書き方（`0xFF` など）。
+    IntLiteral {
+        value: i64,
+        written: Option<Arc<str>>,
+    },
+    Float,
+    FloatLiteral(f64),
+    String,
+    StringLiteral(Arc<str>),
+    ClassString(Option<Arc<str>>),
+    Object,
+    Callable,
+    Iterable,
+    Array {
+        key: Option<Box<Type>>,
+        value: Box<Type>,
+    },
+    ArrayLiteral(Arc<[(ArrayKey, Type)]>),
+    Class(Arc<str>),
+    Nullable(Box<Type>),
+    Union(Vec<Type>),
+    Intersection(Vec<Type>),
+}
+
+/// 空（`empty()`）かどうか。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trinary {
+    True,
+    False,
+    Maybe,
+}
+
+impl Type {
+    #[must_use]
+    pub fn int(value: i64) -> Self {
+        Self::IntLiteral {
+            value,
+            written: None,
+        }
+    }
+
+    #[must_use]
+    pub fn string(value: &str) -> Self {
+        Self::StringLiteral(value.into())
+    }
+
+    #[must_use]
+    pub fn class(name: &str) -> Self {
+        Self::Class(name.into())
+    }
+
+    /// 要素の型だけが分かる配列。
+    #[must_use]
+    pub fn array_of(value: Self) -> Self {
+        Self::Array {
+            key: None,
+            value: Box::new(value),
+        }
+    }
+
+    #[must_use]
+    pub fn from_scalar(value: Scalar) -> Self {
+        match value {
+            Scalar::Null => Self::Null,
+            Scalar::Bool(value) => Self::BoolLiteral(value),
+            Scalar::Int(value) => Self::int(value),
+            Scalar::Float(value) => Self::FloatLiteral(value),
+            Scalar::String(value) => Self::string(&value),
+        }
+    }
+
+    /// リテラルの値。
+    #[must_use]
+    pub fn scalar(&self) -> Option<Scalar> {
+        Some(match self {
+            Self::Null => Scalar::Null,
+            Self::BoolLiteral(value) => Scalar::Bool(*value),
+            Self::IntLiteral { value, .. } => Scalar::Int(*value),
+            Self::FloatLiteral(value) => Scalar::Float(*value),
+            Self::StringLiteral(value) => Scalar::String(value.to_string()),
+            Self::ClassString(Some(name)) => Scalar::String(name.to_string()),
+            _ => return None,
+        })
+    }
+
+    #[must_use]
+    pub fn is_defined(&self) -> bool {
+        !matches!(self, Self::Missing)
+    }
+
+    #[must_use]
+    pub fn is_array(&self) -> bool {
+        matches!(self, Self::Array { .. } | Self::ArrayLiteral(_))
+    }
+
+    /// 重複を除き、入れ子の合併と null を平らにした合併。1 つだけでも `Union` のまま返す。
+    #[must_use]
+    pub fn union(types: impl IntoIterator<Item = Self>) -> Self {
+        let mut unique = Vec::new();
+        for r#type in types {
+            match r#type {
+                Self::Union(types) => types.into_iter().for_each(|t| push_unique(&mut unique, t)),
+                Self::Nullable(inner) => {
+                    push_unique(&mut unique, Self::Null);
+                    push_unique(&mut unique, *inner);
+                }
+                other => push_unique(&mut unique, other),
+            }
+        }
+        Self::Union(unique)
+    }
+
+    #[must_use]
+    pub fn intersection(types: impl IntoIterator<Item = Self>) -> Self {
+        let mut unique = Vec::new();
+        for r#type in types {
+            match r#type {
+                Self::Intersection(types) => {
+                    types.into_iter().for_each(|t| push_unique(&mut unique, t));
+                }
+                other => push_unique(&mut unique, other),
+            }
+        }
+        Self::Intersection(unique)
+    }
+
+    /// 分かっている型だけを合わせて、最も簡単な形にする。
+    #[must_use]
+    pub fn join(types: impl IntoIterator<Item = Self>) -> Self {
+        match Self::union(types) {
+            Self::Union(types) => {
+                Self::Union(types.into_iter().filter(Self::is_defined).collect()).reduce()
+            }
+            other => other,
+        }
+    }
+
+    #[must_use]
+    pub fn reduce(self) -> Self {
+        let (mut types, is_union) = match self {
+            Self::Union(types) => (types, true),
+            Self::Intersection(types) => (types, false),
+            other => return other,
+        };
+        if is_union {
+            // 中身の分かった配列があれば、空の配列はその初期値とみなす。
+            let empty = |t: &Self| matches!(t, Self::ArrayLiteral(items) if items.is_empty());
+            if types.iter().any(|t| t.is_array() && !empty(t)) {
+                types.retain(|t| !empty(t));
+            }
+        }
+        match types.len() {
+            0 => Self::Missing,
+            1 => types.remove(0),
+            2 if is_union && types.contains(&Self::Null) => {
+                types.retain(|t| *t != Self::Null);
+                Self::Nullable(Box::new(types.remove(0)))
+            }
+            _ if is_union => Self::Union(types),
+            _ => Self::Intersection(types),
+        }
+    }
+
+    #[must_use]
+    pub fn is_nullable(&self) -> bool {
+        match self {
+            Self::Nullable(_) => true,
+            Self::Union(types) => types.contains(&Self::Null),
+            _ => false,
+        }
+    }
+
+    #[must_use]
+    pub fn strip_null(self) -> Self {
+        match self {
+            Self::Nullable(inner) => *inner,
+            Self::Union(types) => {
+                Self::Union(types.into_iter().filter(|t| *t != Self::Null).collect()).reduce()
+            }
+            other => other,
+        }
+    }
+
+    /// リテラルを、その値の属する型にする。
+    #[must_use]
+    pub fn generalize(&self) -> Self {
+        match self {
+            Self::BoolLiteral(_) => Self::Bool,
+            Self::IntLiteral { .. } => Self::Int,
+            Self::FloatLiteral(_) => Self::Float,
+            Self::StringLiteral(_) => Self::String,
+            Self::ArrayLiteral(_) => Self::Array {
+                key: Some(Box::new(self.key_type())),
+                value: Box::new(self.value_type()),
+            },
+            Self::Nullable(inner) => Self::Nullable(Box::new(inner.generalize())),
+            Self::Union(types) => Self::union(types.iter().map(Self::generalize)).reduce(),
+            other => other.clone(),
+        }
+    }
+
+    /// 反復したときの要素の型。
+    #[must_use]
+    pub fn value_type(&self) -> Self {
+        match self {
+            Self::Array { value, .. } => (**value).clone(),
+            Self::ArrayLiteral(items) => general_type(items.iter().map(|(_, value)| value.clone())),
+            Self::Union(types) => Self::join(types.iter().map(Self::value_type)),
+            Self::Nullable(inner) => inner.value_type(),
+            _ => Self::Missing,
+        }
+    }
+
+    /// 反復したときのキーの型。
+    #[must_use]
+    pub fn key_type(&self) -> Self {
+        match self {
+            Self::Array { key: Some(key), .. } => (**key).clone(),
+            Self::ArrayLiteral(items) => general_type(items.iter().map(|(key, _)| key.r#type())),
+            Self::Union(types) => Self::join(types.iter().map(Self::key_type)),
+            Self::Nullable(inner) => inner.key_type(),
+            _ => Self::Missing,
+        }
+    }
+
+    /// `$array[$key]` の型。
+    #[must_use]
+    pub fn at(&self, key: &ArrayKey) -> Self {
+        match self {
+            Self::ArrayLiteral(items) => items
+                .iter()
+                .find(|(candidate, _)| candidate == key)
+                .map_or(Self::Missing, |(_, value)| value.clone()),
+            Self::Array { value, .. } => (**value).clone(),
+            Self::String | Self::StringLiteral(_) => Self::String,
+            Self::Nullable(inner) => inner.at(key),
+            Self::Union(types) => Self::join(types.iter().map(|t| t.at(key))),
+            _ => Self::Missing,
+        }
+    }
+
+    /// `$array[$key] = $value` の後の配列の型。
+    #[must_use]
+    pub fn with_item(&self, key: Option<ArrayKey>, value: Self) -> Self {
+        match (self, key) {
+            (Self::ArrayLiteral(items), Some(key)) => {
+                let mut items = items.to_vec();
+                match items.iter_mut().find(|(candidate, _)| *candidate == key) {
+                    Some(item) => item.1 = value,
+                    None => items.push((key, value)),
+                }
+                Self::ArrayLiteral(items.into())
+            }
+            (Self::ArrayLiteral(items), None) if items.is_empty() => Self::Array {
+                key: Some(Box::new(Self::Missing)),
+                value: Box::new(value),
+            },
+            _ => {
+                let before = self.generalize();
+                let key = match before {
+                    Self::Array { ref key, .. } => key.clone(),
+                    _ => None,
+                };
+                let value = Self::join([before.value_type(), value.generalize()]);
+                Self::Array {
+                    key,
+                    value: Box::new(value),
+                }
+            }
+        }
+    }
+
+    /// `$array[] = $value` の後の配列の型。
+    #[must_use]
+    pub fn with_pushed(&self, value: Self) -> Self {
+        match self {
+            Self::ArrayLiteral(items) if value.scalar().is_some() || value.is_array() => {
+                let next = next_index(items);
+                self.with_item(Some(ArrayKey::Int(next)), value)
+            }
+            Self::ArrayLiteral(items) if items.is_empty() => Self::array_of(value),
+            _ => self.with_item(None, value),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty_value(&self) -> Trinary {
+        if let Some(value) = self.scalar() {
+            return if value.truthy() {
+                Trinary::False
+            } else {
+                Trinary::True
+            };
+        }
+        match self {
+            Self::ArrayLiteral(items) if items.is_empty() => Trinary::True,
+            Self::ArrayLiteral(_) | Self::Class(_) | Self::Object => Trinary::False,
+            _ => Trinary::Maybe,
+        }
+    }
+
+    /// 真偽値にした型。
+    #[must_use]
+    pub fn to_bool(&self) -> Self {
+        match self.is_empty_value() {
+            Trinary::True => Self::BoolLiteral(false),
+            Trinary::False => Self::BoolLiteral(true),
+            Trinary::Maybe => Self::Bool,
+        }
+    }
+}
+
+impl ArrayKey {
+    /// PHP が配列のキーとして使う値。キーにできなければ `None`。
+    #[must_use]
+    pub fn from_type(r#type: &Type) -> Option<Self> {
+        #[allow(clippy::cast_possible_truncation)]
+        Some(match r#type.scalar()? {
+            Scalar::Null => Self::String("".into()),
+            Scalar::Bool(value) => Self::Int(i64::from(value)),
+            Scalar::Int(value) => Self::Int(value),
+            Scalar::Float(value) => Self::Int(value as i64),
+            Scalar::String(value) => match value.parse::<i64>() {
+                // `"01"` や `"+1"` は文字列のまま。
+                Ok(number) if number.to_string() == value => Self::Int(number),
+                _ => Self::String(value.into()),
+            },
+        })
+    }
+
+    fn r#type(&self) -> Type {
+        match self {
+            Self::Int(value) => Type::int(*value),
+            Self::String(value) => Type::StringLiteral(value.clone()),
+        }
+    }
+}
+
+/// キーを省いて足した要素のキー。
+fn next_index(items: &[(ArrayKey, Type)]) -> i64 {
+    items
+        .iter()
+        .filter_map(|(key, _)| match key {
+            ArrayKey::Int(value) => Some(value.saturating_add(1)),
+            ArrayKey::String(_) => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn push_unique(types: &mut Vec<Type>, r#type: Type) {
+    if !types.contains(&r#type) {
+        types.push(r#type);
+    }
+}
+
+/// すべて同じ型に一般化できればその型。できなければ `mixed`。
+fn general_type(types: impl IntoIterator<Item = Type>) -> Type {
+    let mut general: Option<Type> = None;
+    for r#type in types {
+        let r#type = r#type.generalize();
+        match &general {
+            None => general = Some(r#type),
+            Some(first) if *first == r#type => {}
+            Some(_) => return Type::Mixed,
+        }
+    }
+    general.unwrap_or(Type::Missing)
+}
+
+impl fmt::Display for ArrayKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Int(value) => value.fmt(f),
+            Self::String(value) => f.write_str(value),
+        }
+    }
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => f.write_str("<missing>"),
+            Self::Mixed => f.write_str("mixed"),
+            Self::Null => f.write_str("null"),
+            Self::Void => f.write_str("void"),
+            Self::Never => f.write_str("never"),
+            Self::Bool => f.write_str("bool"),
+            Self::BoolLiteral(value) => value.fmt(f),
+            Self::Int => f.write_str("int"),
+            Self::IntLiteral {
+                written: Some(written),
+                ..
+            } => f.write_str(written),
+            Self::IntLiteral { value, .. } => value.fmt(f),
+            Self::Float => f.write_str("float"),
+            Self::FloatLiteral(value) => f.write_str(&float_to_string(*value)),
+            Self::String => f.write_str("string"),
+            Self::StringLiteral(value) if value.len() > MAX_SHOWN_STRING => {
+                write!(
+                    f,
+                    "\"{}...\"",
+                    &value[..value.floor_char_boundary(MAX_SHOWN_STRING - 3)]
+                )
+            }
+            Self::StringLiteral(value) => write!(f, "\"{value}\""),
+            Self::ClassString(None) => f.write_str("class-string"),
+            Self::ClassString(Some(name)) => write!(f, "class-string<{name}>"),
+            Self::Object => f.write_str("object"),
+            Self::Callable => f.write_str("callable"),
+            Self::Iterable => f.write_str("iterable"),
+            Self::Array { value, .. } if **value == Self::Missing => f.write_str("array"),
+            Self::Array { key: None, value } => match **value {
+                Self::Union(_) | Self::Intersection(_) | Self::Nullable(_) => {
+                    write!(f, "({value})[]")
+                }
+                _ => write!(f, "{value}[]"),
+            },
+            Self::Array {
+                key: Some(key),
+                value,
+            } => write!(f, "array<{key},{value}>"),
+            Self::ArrayLiteral(items) => {
+                let is_list = (0..)
+                    .zip(items.iter())
+                    .all(|(i, (key, _))| *key == ArrayKey::Int(i));
+                f.write_str("array{")?;
+                for (index, (key, value)) in items.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(",")?;
+                    }
+                    if !is_list {
+                        write!(f, "{key}:")?;
+                    }
+                    value.fmt(f)?;
+                }
+                f.write_str("}")
+            }
+            Self::Class(name) => f.write_str(name),
+            Self::Nullable(inner) => write!(f, "?{inner}"),
+            Self::Union(types) => write_joined(f, types, "|"),
+            Self::Intersection(types) => write_joined(f, types, "&"),
+        }
+    }
+}
+
+fn write_joined(f: &mut fmt::Formatter<'_>, types: &[Type], separator: &str) -> fmt::Result {
+    for (index, r#type) in types.iter().enumerate() {
+        if index > 0 {
+            f.write_str(separator)?;
+        }
+        match r#type {
+            Type::Union(inner) | Type::Intersection(inner) if inner.len() > 1 => {
+                write!(f, "({type})")?;
+            }
+            _ => write!(f, "{type}")?,
+        }
+    }
+    Ok(())
+}

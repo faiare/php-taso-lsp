@@ -2,5 +2,31 @@
 name = "php-taso-lsp"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+description = "PHP language server for Taso Code"
+publish = false
+
+[workspace]
+members = ["vendor/mago-syntax"]
+default-members = ["."]
+exclude = ["tools/parser-bench"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
 
 [dependencies]
+# 書きかけのブロックの回復を足した版（`vendor/mago-syntax/PATCHES.md`）。
+mago-syntax = { path = "vendor/mago-syntax" }
+mago-allocator = "=1.68.0"
+mago-database = "=1.68.0"
+mago-span = "=1.68.0"
+
+[profile.release]
+lto = "thin"
