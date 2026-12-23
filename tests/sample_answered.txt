@@ -89,6 +89,7 @@ app/Services/PostReport.php:43 Comment def: App\Models\Comment
 app/Services/PostReport.php:48 $post def: @post
 app/Services/PostReport.php:51 Comment def: App\Models\Comment
 app/Services/PostReport.php:53 $minimum def: @minimum
+app/Services/PostReport.php:55 $length type: int
 app/Services/PostReport.php:56 $comment def: @comment
 app/Services/PostReport.php:57 $comment type: App\Models\Comment
 app/Services/PostReport.php:6 PostStatus def: App\Enums\PostStatus
