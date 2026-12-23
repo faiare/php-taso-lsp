@@ -2,8 +2,9 @@
 
 //! 継承をたどるメンバーの検索。
 
-use std::collections::HashSet;
 use std::sync::Arc;
+
+use foldhash::HashSet;
 
 use super::narrow::{can_be_narrowed, covers, is_vague, narrow, settle};
 use super::{Class, ClassDocs, ClassKind, Constant, Function, Index, Parameter, Property};
@@ -76,7 +77,7 @@ trait Member: Sized {
 
 impl Member for Function {
     fn find<'a>(index: &'a Index, class: &'a Class, name: &str) -> Option<Found<'a, Self>> {
-        index.method_from(class, &class.name, name, &mut HashSet::new())
+        index.method_from(class, &class.name, name, &mut HashSet::default())
     }
 
     fn documented(docs: &ClassDocs) -> &[Self] {

@@ -4,10 +4,11 @@
 //! [`super::facts`] を使う。
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use foldhash::HashMap;
 use mago_syntax::cst::{
     Access, Argument, ArrayElement, Call, ClassLikeConstantSelector, ClassLikeMemberSelector,
     Expression, Literal, LiteralString, Node,
@@ -120,6 +121,8 @@ pub(super) struct Laravel<'a> {
     /// サービスプロバイダーの決めた、容器の名前。違うクラスを作るものが複数あれば `None`。
     bindings: OnceCell<HashMap<Arc<str>, Option<Arc<str>>>>,
     user: OnceCell<Option<Type>>,
+    /// モデルと、その独自の Builder。
+    builders: RefCell<HashMap<String, Option<Arc<str>>>>,
 }
 
 impl<'a> Laravel<'a> {
@@ -132,6 +135,7 @@ impl<'a> Laravel<'a> {
             core_bindings: OnceCell::new(),
             bindings: OnceCell::new(),
             user: OnceCell::new(),
+            builders: RefCell::default(),
         })
     }
 
@@ -201,7 +205,7 @@ impl<'a> Laravel<'a> {
             return None;
         }
         let aliases = self.aliases.get_or_init(|| {
-            let mut aliases = HashMap::new();
+            let mut aliases = HashMap::default();
             let mut add = |entries: &[(Arc<str>, Arc<str>)]| {
                 let entries = entries.iter();
                 aliases.extend(entries.map(|(name, class)| (name.to_lowercase(), class.clone())));
@@ -252,7 +256,7 @@ impl<'a> Laravel<'a> {
             return Some(class.clone());
         }
         let bindings = self.bindings.get_or_init(|| {
-            let mut bindings: HashMap<Arc<str>, Option<Arc<str>>> = HashMap::new();
+            let mut bindings: HashMap<Arc<str>, Option<Arc<str>>> = HashMap::default();
             let providers = self.index.descendants(PROVIDER).into_iter();
             let facts = providers.filter_map(|(_, class)| class.framework.as_ref());
             for (id, class) in facts.flat_map(|facts| &facts.bindings) {
@@ -431,6 +435,17 @@ impl<'a> Laravel<'a> {
 
     /// モデルの決めた、独自の Builder。
     fn custom_builder(&self, model: &str) -> Option<&'a Arc<str>> {
+        if let Some(builder) = self.builders.borrow().get(model) {
+            return Some(&self.index.class(builder.as_ref()?)?.name);
+        }
+        let builder = self.find_custom_builder(model);
+        self.builders
+            .borrow_mut()
+            .insert(model.to_owned(), builder.cloned());
+        builder
+    }
+
+    fn find_custom_builder(&self, model: &str) -> Option<&'a Arc<str>> {
         let class = |name: &str| Some(&self.index.class(name)?.name);
         let written = self.facts(model).find_map(|facts| facts.builder.as_ref());
         if let Some(written) = written.filter(|name| ***name != *BUILDER) {
@@ -824,6 +839,7 @@ impl<'a> Laravel<'a> {
         (class, object): (&str, &Type),
         through_instance: bool,
         from: Option<&str>,
+        wanted: &dyn Fn(&str) -> bool,
     ) -> Vec<String> {
         let mut names = Vec::new();
         match self.kind(class) {
@@ -844,8 +860,8 @@ impl<'a> Laravel<'a> {
         }
         // 宣言のとおりに呼べるものを除く。
         names.retain(|name| {
-            self.declared(class, name)
-                .is_none_or(|own| !is_public(&own) && !self.is_inside(from, &own))
+            let is_written = |own: Found<Function>| is_public(&own) || self.is_inside(from, &own);
+            wanted(name) && !self.declared(class, name).is_some_and(is_written)
         });
         names
     }

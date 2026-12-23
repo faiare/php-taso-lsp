@@ -121,10 +121,10 @@ impl<'a> Framework<'a> {
     ) -> Vec<(String, Method<'a>)> {
         let laravel = self.laravel.as_ref();
         let mut names = laravel.map_or_else(Vec::new, |laravel| {
-            laravel.method_names((class, object), through_instance, from)
+            laravel.method_names((class, object), through_instance, from, wanted)
         });
         let mut seen = HashSet::new();
-        names.retain(|name| wanted(name) && seen.insert(name.to_lowercase()));
+        names.retain(|name| seen.insert(name.to_lowercase()));
         let methods = names.into_iter().filter_map(|name| {
             let found = self.index.method(class, &name);
             let is_documented = found.is_some();
