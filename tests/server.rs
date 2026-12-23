@@ -2339,3 +2339,114 @@ fn names_are_not_reported_without_the_dependencies() {
     let found = client.diagnostics(&root.join("src/A.php"));
     assert_eq!(found, ["unused-import 1:0-1:13"]);
 }
+
+const REFRESH: &str = "workspace/diagnostic/refresh";
+
+impl Client {
+    /// 索引の変更が済むまで待ち、それまでに届いた、診断を尋ね直す頼みの番号をすべて取り出す。
+    fn refreshes(&mut self, path: &Path) -> Vec<Value> {
+        self.diagnostics(path);
+        let asked = self.others.extract_if(.., |m| m["method"] == REFRESH);
+        asked
+            .map(|message| {
+                assert!(message.get("params").is_none(), "{message}");
+                message["id"].clone()
+            })
+            .collect()
+    }
+
+    fn accept(&mut self, id: &Value) {
+        self.write(&json!({"jsonrpc": "2.0", "id": id, "result": null}).to_string());
+    }
+}
+
+#[test]
+fn diagnostics_are_refreshed_when_the_index_changes() {
+    let root = project("refreshed", &[("a.php", "<?php\n"), ("b.php", "<?php\n")]);
+    let (open, other) = (root.join("a.php"), root.join("b.php"));
+    let capabilities = json!({"workspace": {"diagnostics": {"refreshSupport": true}}});
+    let mut client = Client::open(&root, &capabilities);
+    // 索引ができたとき。
+    let first = client.refreshes(&open);
+    assert_eq!(first.len(), 1);
+
+    // 答えを待つ間の変更は、答えの後に 1 度だけ頼む。
+    for class in ["A", "B", "C"] {
+        write_file(&other, &format!("<?php\nclass {class} {{}}\n"));
+        client.file_changed(&other, 2);
+        assert!(client.refreshes(&open).is_empty(), "{class}");
+    }
+    client.accept(&first[0]);
+    let second = client.refreshes(&open);
+    assert_eq!(second.len(), 1);
+    client.accept(&second[0]);
+    assert!(client.refreshes(&open).is_empty());
+
+    // 索引に入るものが変わらない知らせ。
+    client.file_changed(&other, 2);
+    client.file_changed(&root, 1);
+    client.file_changed(&root.join("none.php"), 3);
+    write_file(&root.join("note.txt"), "class D {}");
+    client.file_changed(&root.join("note.txt"), 1);
+    assert!(client.refreshes(&open).is_empty());
+
+    // 開いたファイルの編集と、その保存。
+    let text = "<?php\nclass E {}\n";
+    client.did_open(&open, "<?php\n");
+    client.did_change(&open, &json!([{ "text": text }]));
+    write_file(&open, text);
+    client.file_changed(&open, 2);
+    client.did_close(&open);
+    assert!(client.refreshes(&open).is_empty());
+
+    // 断られても、次の変更でまた頼む。
+    for (kind, change) in [(3, None), (1, Some("<?php\nclass F {}\n"))] {
+        match change {
+            Some(text) => write_file(&other, text),
+            None => fs::remove_file(&other).unwrap(),
+        }
+        client.file_changed(&other, kind);
+        let asked = client.refreshes(&open);
+        assert_eq!(asked.len(), 1, "{kind}");
+        let refused = json!({"code": -32603, "message": "no"});
+        client.write(&json!({"jsonrpc": "2.0", "id": asked[0], "error": refused}).to_string());
+    }
+}
+
+#[test]
+fn clients_that_do_not_refresh_are_not_asked() {
+    for (name, workspace) in [
+        ("none", json!({})),
+        ("refused", json!({"diagnostics": {"refreshSupport": false}})),
+    ] {
+        let root = project(&format!("unrefreshed_{name}"), &[("a.php", "<?php\n")]);
+        let path = root.join("a.php");
+        let mut client = Client::open(&root, &json!({"workspace": workspace}));
+        assert!(client.refreshes(&path).is_empty(), "{name}");
+        write_file(&path, "<?php\nclass A {}\n");
+        client.file_changed(&path, 2);
+        assert!(client.refreshes(&path).is_empty(), "{name}");
+    }
+}
+
+/// 診断は位置を尋ねないので、途中で編集されたら、いまの内容で答える。
+#[test]
+fn diagnostics_asked_before_an_edit_are_those_of_the_edited_text() {
+    let root = laravel();
+    let path = root.join("app/Edited.php");
+    let mut client = Client::open(&root, &json!({}));
+    let params = json!({"textDocument": {"uri": uri(&path)}});
+    // 索引ができるまでの間に、続けて送る。
+    client.did_open(&path, "<?php\nuse A;\n");
+    let asked = client.send("textDocument/diagnostic", &params);
+    let cancelled = client.send("textDocument/diagnostic", &params);
+    client.notify("$/cancelRequest", &json!({"id": cancelled}));
+    client.did_change(&path, &json!([{"text": "<?php\n\n\nuse A;\n"}]));
+
+    let report = client.response(asked);
+    let items = report["result"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{report}");
+    assert_eq!(items[0]["range"]["start"]["line"], 3);
+    let error = client.response(cancelled);
+    assert_eq!(error["error"]["code"], REQUEST_CANCELLED);
+}
