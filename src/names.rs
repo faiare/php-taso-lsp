@@ -137,7 +137,7 @@ pub enum ImportKind {
 }
 
 /// `use` で取り込んだ名前 1 つ。
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Import {
     pub kind: ImportKind,
     /// このファイルでの名前。
