@@ -1,0 +1,432 @@
+//! 診断のテスト。サンプルのアプリに誤検出がないことと、誤りを書き足したときに出ることを確かめる。
+
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::{env, fs};
+
+use mago_allocator::LocalArena;
+use php_taso_lsp::diagnostics::{Kind, diagnose, is_checked, is_complete};
+use php_taso_lsp::index::{Index, summarize};
+use php_taso_lsp::parse::parse;
+use php_taso_lsp::project::{index_directory, php_files};
+use php_taso_lsp::stubs;
+
+static PHP: LazyLock<Index> = LazyLock::new(|| Index::with_php(stubs::summary()));
+static LARAVEL: LazyLock<Index> = LazyLock::new(|| sample("laravel"));
+static SYMFONY: LazyLock<Index> = LazyLock::new(|| sample("symfony"));
+
+fn root(sample: &str) -> PathBuf {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    fixtures.join(sample)
+}
+
+fn sample(name: &str) -> Index {
+    assert!(
+        root(name).join("vendor/autoload.php").exists(),
+        "先に composer install --working-dir=tests/fixtures/{name} を実行する"
+    );
+    index_directory(&root(name)).unwrap()
+}
+
+/// `source` の誤りの、種類と、その範囲のソース。
+fn found(index: &Index, source: &str) -> Vec<(Kind, String)> {
+    let arena = LocalArena::new();
+    let found = diagnose(parse(&arena, source.as_bytes()), index, &|| true);
+    let found = found.into_iter().map(|diagnostic| {
+        let range = diagnostic.range.start as usize..diagnostic.range.end as usize;
+        (diagnostic.kind, source[range].to_owned())
+    });
+    found.collect()
+}
+
+/// `files` を索引に入れて、最初のものを調べる。
+#[track_caller]
+fn check_in(index: &Index, files: &[(&str, &str)], expected: &[(Kind, &str)]) {
+    let mut index = index.clone();
+    for (path, source) in files {
+        let source = format!("<?php {source}");
+        let summary = summarize(parse(&LocalArena::new(), source.as_bytes()));
+        index.set((*path).into(), summary);
+    }
+    let source = format!("<?php {}", files[0].1);
+    let found = found(&index, &source);
+    let found: Vec<_> = found.iter().map(|(k, text)| (*k, text.as_str())).collect();
+    assert_eq!(found, expected, "{source}");
+}
+
+#[track_caller]
+fn check(source: &str, expected: &[(Kind, &str)]) {
+    check_in(&PHP, &[("a.php", source)], expected);
+}
+
+/// 何も出ない。
+#[track_caller]
+fn silent(source: &str) {
+    check(source, &[]);
+}
+
+#[track_caller]
+fn message(source: &str, expected: &str) {
+    let arena = LocalArena::new();
+    let source = format!("<?php {source}");
+    let program = parse(&arena, source.as_bytes());
+    let mut index = PHP.clone();
+    index.set("a.php".into(), summarize(program));
+    let found = diagnose(program, &index, &|| true);
+    let found: Vec<_> = found.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(found, [expected], "{source}");
+}
+
+#[test]
+fn only_the_first_syntax_error_is_reported() {
+    use Kind::Syntax;
+    check("$a = 1", &[(Syntax, "1")]);
+    check("$a = 'é' // x\n; $b = 'é' // x\n", &[(Syntax, "'")]);
+    check(
+        "function f( { } class { $x = new Gone; use Foo;",
+        &[(Syntax, "{")],
+    );
+    message("f(1;", "`)` がありません");
+    message(
+        "class A { function f() {",
+        "`}` がないまま、ファイルが終わっています",
+    );
+    message("$a = 'x", "文字列が閉じられていません");
+}
+
+#[test]
+fn undefined_names_are_reported() {
+    use Kind::{UndefinedClass, UndefinedConstant, UndefinedFunction};
+    check(
+        "namespace App; use Lib\\Gone; use Lib\\Other as Alias;
+        function f(Gone $a): ?Alias { return new Exception(gone(), GONE, \\strlen(''), E_ALL); }
+        class A extends Missing implements \\Countable { const X = self::class; }",
+        &[
+            (UndefinedClass, "Gone"),
+            (UndefinedClass, "Alias"),
+            (UndefinedClass, "Exception"),
+            (UndefinedFunction, "gone"),
+            (UndefinedConstant, "GONE"),
+            (UndefinedClass, "Missing"),
+        ],
+    );
+    message("new Gone;", "クラス `Gone` が見つかりません");
+    message("namespace A; gone();", "関数 `gone` が見つかりません");
+    message("echo GONE;", "定数 `GONE` が見つかりません");
+}
+
+#[test]
+fn names_that_may_exist_are_left_alone() {
+    // 使うかどうかを確かめている。
+    silent("if (class_exists(Gone::class)) { new Gone; }");
+    silent("if (class_exists('Lib\\\\Gone')) { new Lib\\Gone; }");
+    silent("$c = 'Gone'; if (class_exists($c)) { new Gone; }");
+    silent("if (function_exists('gone')) { gone(); }");
+    silent("if (extension_loaded('gone')) { gone(GONE); }");
+    silent("defined('GONE') || define('GONE', 1); echo GONE;");
+    // 入れていない拡張と、古い版の PHP のもの。
+    silent("new Redis; new Swoole\\Coroutine; apcu_fetch('a'); each($a);");
+    // 関数の中の宣言は、索引にない。
+    silent("function f() { class Inner {} function inner() {} } new Inner; inner();");
+    // 属性と docblock は、読まれるまで要らない。
+    silent("#[Gone] class A { /** @var Gone */ public $a; }");
+    // なくても動く所では、パッケージを入れていないだけかもしれない。
+    silent("use Lib\\Gone; try {} catch (Gone $e) {} $a instanceof Gone; $a = Gone::class;");
+    check(
+        "namespace App; try {} catch (Exception $e) {} $a instanceof Closure;",
+        &[
+            (Kind::UndefinedClass, "Exception"),
+            (Kind::UndefinedClass, "Closure"),
+        ],
+    );
+    // 宣言がすべて索引にあると言えない。
+    let source = "<?php new Gone; gone(); echo GONE;";
+    let arena = LocalArena::new();
+    assert_eq!(
+        diagnose(parse(&arena, source.as_bytes()), &PHP, &|| false),
+        []
+    );
+}
+
+#[test]
+fn names_made_in_other_files_are_left_alone() {
+    let used = ("a.php", "new Short; echo LATER; new Phar\\Inside;");
+    check_in(
+        &PHP,
+        &[
+            used,
+            ("b.php", "class Long {} class_alias('Long', 'Short');"),
+            ("c.php", "function boot() { define('LATER', 1); }"),
+            (
+                "d.php",
+                "spl_autoload_register(fn ($c) => str_starts_with($c, 'Phar\\\\') && require 'phar://x');",
+            ),
+        ],
+        &[],
+    );
+    check_in(
+        &PHP,
+        &[used],
+        &[
+            (Kind::UndefinedClass, "Short"),
+            (Kind::UndefinedConstant, "LATER"),
+            (Kind::UndefinedClass, "Inside"),
+        ],
+    );
+}
+
+#[test]
+fn undefined_members_are_reported() {
+    use Kind::{UndefinedClassConstant, UndefinedMethod, UndefinedProperty};
+    check(
+        "final class A { const X = 1; public $p; static $s; function f(?B $b) {
+            $this->f(null); $this->gone(); $this->p; $this->lost; self::X; self::Y; self::$s; self::$t;
+            static::away(); $b?->nope(); $b->f();
+        } }
+        class B extends A { }
+        (new DateTime)->gone();
+        enum E { case One; } E::One; E::Two; E::cases();",
+        &[
+            (UndefinedMethod, "gone"),
+            (UndefinedProperty, "lost"),
+            (UndefinedClassConstant, "Y"),
+            (UndefinedProperty, "t"),
+            (UndefinedMethod, "away"),
+            (UndefinedMethod, "nope"),
+            (UndefinedMethod, "gone"),
+            (UndefinedClassConstant, "Two"),
+        ],
+    );
+    message(
+        "namespace N; class A {} (new A)->gone();",
+        "`N\\A` にメソッド `gone` はありません",
+    );
+    message(
+        "class A {} (new A)->gone;",
+        "`A` にプロパティ `$gone` はありません",
+    );
+    message("class A {} A::GONE;", "`A` に定数 `GONE` はありません");
+}
+
+#[test]
+fn members_that_may_exist_are_left_alone() {
+    for source in [
+        // 宣言のないものを受け取るクラス。
+        "class A { function __call($n, $a) {} } (new A)->gone(); A::gone();",
+        "class A { static function __callStatic($n, $a) {} } A::gone();",
+        "class A { function __get($n) {} } (new A)->gone;",
+        "/** @mixin Gone */ class A {} (new A)->gone();",
+        "/** @method gone() @property $lost */ class A {} (new A)->gone(); (new A)->lost;",
+        "$a = new stdClass; $a->gone; class B extends ArrayObject {} (new B)->gone;",
+        "#[AllowDynamicProperties] class A {} (new A)->gone;",
+        "class A { function f() { $this->made = 1; return $this->made; } }",
+        "class A { function f($k) { $this->$k = 1; return $this->made; } }",
+        "class A { function f() { [$this->a, [$this->b]] = g(); $this->a . $this->b; } } function g() {}",
+        "class A { function f() { preg_match('/a/', 'a', $this->made); $this->made[0]; } }",
+        "(new IteratorIterator(new ArrayIterator))->gone();",
+        // 値が、索引にないクラスのものかもしれない。
+        "trait T { function f() { $this->gone(); static::GONE; } }",
+        "abstract class A { function f() { $this->gone(); } }",
+        "function f(Iterator $i, Throwable $t) { $i->gone(); $t->gone(); }",
+        "function f(A|B $x) { $x->gone(); } class A {} class B {}",
+        // 子クラスにはある。
+        "class A { function f() { $this->gone(); } } class B extends A { function gone() {} }",
+        "function f(DOMNode $n) { $n->getAttribute('a'); }",
+        // 確かめている。
+        "class A { function f() { if (method_exists($this, 'gone')) { $this->gone(); } } }",
+        "class A {} $a = new A; if (isset($a->gone)) { $a->gone; } $a->lost ?? null; empty($a->no);",
+        // クロージャは、別のオブジェクトに結び付けられる。
+        "class A { function f() { B::macro('x', function () { $this->gone(); self::gone(); }); } }",
+        // 2 周目では、別の型になる。
+        "class A {} class B { function go() {} } $x = new A;
+         foreach ([1] as $i) { if ($i) { $x->go(); } $x = new B; }",
+        // 型の分からないもの。
+        "$gone->a(); $gone->b; function f($x) { $x->a(); $x::B; }",
+    ] {
+        let found = check_kinds(&PHP, source);
+        assert_eq!(found, [], "{source}");
+    }
+}
+
+/// `use` 以外の誤り。
+fn check_kinds(index: &Index, source: &str) -> Vec<(Kind, String)> {
+    let source = format!("<?php {source}");
+    let mut index = index.clone();
+    let summary = summarize(parse(&LocalArena::new(), source.as_bytes()));
+    index.set("a.php".into(), summary);
+    let mut found = found(&index, &source);
+    found.retain(|(kind, _)| !matches!(kind, Kind::UndefinedClass | Kind::UnusedImport));
+    found
+}
+
+/// ほかのファイルで代入しているプロパティは、宣言がなくてもある。
+#[test]
+fn properties_created_in_other_files_are_left_alone() {
+    let directory = env::temp_dir().join(format!("taso-created-{}", std::process::id()));
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("b.php");
+    let path = path.to_str().unwrap();
+    let used = ("a.php", "function f(A $a) { return $a->made; }");
+    for (declared, expected) in [
+        ("class A {}", &[(Kind::UndefinedProperty, "made")][..]),
+        ("class A {} function g(A $a) { $a->made = 1; }", &[]),
+        ("class A { function g($k) { $this->$k = 1; } }", &[]),
+    ] {
+        fs::write(path, format!("<?php {declared}")).unwrap();
+        check_in(&PHP, &[used, (path, declared)], expected);
+    }
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// PHPUnit の代役は、元のクラスにないメソッドも持つ。
+#[test]
+fn test_doubles_are_left_alone() {
+    let double =
+        "namespace PHPUnit\\Framework\\MockObject; interface MockObject { function method(); }";
+    let used = "class A { private Repo $r; function f() { $this->r->method(); $this->r->gone(); } }
+        class Repo {}";
+    check_in(
+        &PHP,
+        &[("a.php", used), ("b.php", double)],
+        &[(Kind::UndefinedMethod, "gone")],
+    );
+}
+
+#[test]
+fn members_of_classes_with_unknown_parents_are_left_alone() {
+    let found = check_kinds(
+        &PHP,
+        "class A extends Gone {} (new A)->gone(); A::GONE;
+         class B {} class C extends B { use Lost; } (new B)->gone();",
+    );
+    assert_eq!(found, []);
+}
+
+#[test]
+fn unused_imports_are_reported() {
+    use Kind::UnusedImport;
+    check(
+        "namespace A; use B\\Gone; use B\\{One, Two as Deux}; use function B\\f; use const B\\C;
+        class X { }",
+        &[
+            (UnusedImport, "use B\\Gone;"),
+            (UnusedImport, "One"),
+            (UnusedImport, "Two as Deux"),
+            (UnusedImport, "use function B\\f;"),
+            (UnusedImport, "use const B\\C;"),
+        ],
+    );
+    // 名前空間ごとに数える。
+    check(
+        "namespace A { use DateTime; } namespace B { use DateTime; new DateTime; }",
+        &[(UnusedImport, "use DateTime;")],
+    );
+    message("use DateTime;", "`DateTime` は使われていません");
+}
+
+#[test]
+fn imports_used_anywhere_are_left_alone() {
+    silent("namespace A; use DateTime; function f(datetime $a) {}");
+    silent("namespace A; use Countable; /** @param Countable&\\Iterator $a */ function f($a) {}");
+    silent("namespace A; use Countable; /* @see Countable */");
+    silent("namespace A; use Attribute as Route; #[Route] class X {}");
+    silent("namespace A; use Gone\\Deep; #[X(Deep\\One::class)] class X {}");
+    silent("namespace A; use function strlen; strlen(...); use const E_ALL; echo E_ALL;");
+    silent(
+        "namespace A; use Countable; class X { use T { T::f as g; } } trait T { function f(Countable $c) {} }",
+    );
+}
+
+/// 直していないアプリには、誤りがない。
+#[test]
+fn samples_have_no_errors() {
+    for (name, index) in [("laravel", &*LARAVEL), ("symfony", &*SYMFONY)] {
+        let root = root(name);
+        let mut checked = 0;
+        for path in php_files(&root).unwrap() {
+            if !is_checked(Some(&root), &path) {
+                continue;
+            }
+            checked += 1;
+            let source = fs::read(&path).unwrap();
+            let arena = LocalArena::new();
+            let found = diagnose(parse(&arena, &source), index, &|| true);
+            assert_eq!(found, [], "{path:?}");
+        }
+        assert!(checked > 20, "{name}: {checked}");
+    }
+}
+
+/// アプリのクラスを使うコードに誤りを書くと、その所にだけ出る。
+#[test]
+fn mistakes_in_the_samples_are_found() {
+    check_in(
+        &LARAVEL,
+        &[(
+            "app/Tried.php",
+            "namespace App; use Illuminate\\Http\\Request; use Illuminate\\Support\\Str;
+            use Illuminate\\Support\\Collecton; use Illuminate\\Support\\Facades\\DB;
+            use Illuminate\\Http\\JsonResponse; use DB as Alias;
+            class Tried { function f(Request $r, Collecton $c) {
+                Str::slugg('a'); $r->anything(); DB::table('a')->where('a', 1); Alias::table('b');
+                collect([1])->whatever; (new JsonResponse)->gone(); rout('a'); route('a');
+            } }",
+        )],
+        &[
+            (Kind::UndefinedClass, "Collecton"),
+            (Kind::UndefinedFunction, "rout"),
+        ],
+    );
+    check_in(
+        &SYMFONY,
+        &[(
+            "src/Tried.php",
+            "namespace App; use Symfony\\Component\\HttpFoundation\\Request;
+            use Symfony\\Component\\HttpFoundation\\Response;
+            final class Tried { function f(Request $r): Respons {
+                $r->getSesion(); $r->getSession(); return new Response('', Response::HTTP_OKAY);
+            } }",
+        )],
+        &[
+            (Kind::UndefinedClass, "Respons"),
+            (Kind::UndefinedMethod, "getSesion"),
+            (Kind::UndefinedClassConstant, "HTTP_OKAY"),
+        ],
+    );
+}
+
+#[test]
+fn templates_and_dependencies_are_not_checked() {
+    let root = Path::new("/vendor/app");
+    let is_checked = |path: &str| is_checked(Some(root), &root.join(path));
+    assert!(is_checked("app/A.php"));
+    assert!(!is_checked("vendor/a/b/C.php"));
+    assert!(!is_checked("resources/views/a.blade.php"));
+}
+
+#[test]
+fn projects_are_complete_only_with_their_dependencies() {
+    for name in ["laravel", "symfony"] {
+        let root = root(name);
+        assert!(is_complete(&root, &root.join("src/A.php")), "{name}");
+        // 道具の設定は、その道具の宣言を使う。
+        assert!(!is_complete(&root, &root.join(".php-cs-fixer.php")));
+    }
+    let root = env::temp_dir().join(format!("taso-complete-{}", std::process::id()));
+    let vendor = root.join("vendor/one");
+    fs::create_dir_all(&vendor).unwrap();
+    let is_complete = |composer: &str| {
+        fs::write(root.join("composer.json"), composer).unwrap();
+        is_complete(&root, &root.join("src/A.php"))
+    };
+    let installed = r#"{"autoload": {"psr-4": {"A\\": ["src/"]}}}"#;
+    assert!(!is_complete(installed), "vendor/autoload.php がない");
+    fs::write(root.join("vendor/autoload.php"), "").unwrap();
+    assert!(is_complete(installed));
+    assert!(!is_complete(r#"{"type": "wordpress-plugin"}"#));
+    assert!(!is_complete(r#"{"autoload": {"files": ["../lib/a.php"]}}"#));
+    assert!(!is_complete("{"));
+    std::os::unix::fs::symlink("/", vendor.join("linked")).unwrap();
+    assert!(!is_complete(installed), "ほかの場所のパッケージ");
+    fs::remove_dir_all(&root).unwrap();
+}

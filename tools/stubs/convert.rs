@@ -2,7 +2,7 @@
 //!
 //! 版による違いをソースの上で解いてから、プロジェクトのファイルと同じ `summarize` に渡す。
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
@@ -19,6 +19,7 @@ use php_taso_lsp::infer::{Observer, analyze};
 use php_taso_lsp::names::NameScope;
 use php_taso_lsp::parse::{TextRange, parse};
 use php_taso_lsp::project::php_files;
+use php_taso_lsp::stubs::name_hash;
 use php_taso_lsp::types::Type;
 
 /// 最新の PHP の版。
@@ -138,6 +139,51 @@ pub fn convert(root: &Path) -> Vec<u8> {
         .retain(|constant| seen.insert(constant.name.to_string()));
     evaluate_constants(&mut merged);
     postcard::to_allocvec(&merged).unwrap()
+}
+
+/// `php`（[`convert`] の結果）にない宣言の名前の表（`stubs::is_known_elsewhere`）。
+///
+/// 入れていない拡張と、最新の版で消えたもの。拡張の名前空間は、`Swoole\\` のように、それだけでも入れる。
+pub fn elsewhere(root: &Path, php: &[u8]) -> Vec<u8> {
+    let index = Index::with_php(postcard::from_bytes(php).unwrap());
+    let mut names = BTreeSet::new();
+    for path in php_files(root).unwrap() {
+        let source = fs::read(&path).unwrap();
+        let arena = LocalArena::new();
+        let summary = summarize(parse(&arena, &source));
+        let extension = path.strip_prefix(root).unwrap().iter().next().unwrap();
+        let is_included = EXTENSIONS.iter().any(|included| *included == extension);
+        let mut add = |name: &str| {
+            names.insert(name_hash(name));
+            if let Some(end) = name.find('\\').filter(|_| !is_included) {
+                names.insert(name_hash(&name[..=end]));
+            }
+        };
+        for class in &summary.classes {
+            if index.class(&class.name).is_none() {
+                add(&class.name);
+                continue;
+            }
+            let methods = class.methods.iter().map(|method| &method.name);
+            let methods = methods.filter(|name| index.method(&class.name, name).is_none());
+            let properties = class.properties.iter().map(|property| &property.name);
+            let properties = properties.filter(|name| index.property(&class.name, name).is_none());
+            let constants = class.constants.iter().map(|constant| &constant.name);
+            let constants = constants.filter(|name| index.constant(&class.name, name).is_none());
+            for name in methods.chain(properties).chain(constants) {
+                add(&format!("{}::{name}", class.name));
+            }
+        }
+        let functions = summary.functions.iter().map(|function| &function.name);
+        functions
+            .filter(|name| index.function(name).is_none())
+            .for_each(|name| add(name));
+        let constants = summary.constants.iter().map(|constant| &constant.name);
+        constants
+            .filter(|name| index.constants(name).next().is_none())
+            .for_each(|name| add(name));
+    }
+    names.into_iter().flat_map(u32::to_le_bytes).collect()
 }
 
 /// 定数の値の式を、その型に置き換える。

@@ -1,6 +1,7 @@
 //! Taso Code の PHP 言語サーバー。
 
 pub mod completion;
+pub mod diagnostics;
 pub mod docblock;
 pub mod documented;
 mod framework;
