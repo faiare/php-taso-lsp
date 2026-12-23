@@ -18,10 +18,11 @@ use serde_json::{Value, json};
 use super::pointed::{Pointed, declarations};
 use super::position::Encoding;
 use super::search::Search;
-use super::{completion, diagnostics, php_files, uri};
+use super::{completion, diagnostics, moved, php_files, uri};
 use crate::index::{ClassKind, Found, Function, Index, summarize};
 use crate::infer::Symbol;
 use crate::parse::parse;
+use crate::references::Project;
 use crate::types::Type;
 
 /// 開いているファイル。
@@ -54,6 +55,21 @@ impl Snapshot {
     /// 開いていれば、その版。
     pub fn version(&self, path: &Path) -> Option<i32> {
         Some(self.documents.get(path)?.version)
+    }
+
+    /// 参照を探す対象。
+    pub fn project<'a>(
+        &'a self,
+        read: &'a (dyn Fn(&Path) -> Option<Vec<u8>> + Sync),
+        cancelled: &'a AtomicBool,
+    ) -> Project<'a> {
+        Project {
+            index: &self.index,
+            // 作業フォルダーがなければ、索引には開いたファイルしかない。どれも変えてよい。
+            root: self.root.as_deref().unwrap_or(Path::new("/")),
+            read,
+            cancelled,
+        }
     }
 
     pub fn uri(&self, path: &Path) -> Option<Uri> {
@@ -141,12 +157,17 @@ pub enum Kind {
     Diagnostics,
     /// 候補に説明を足す。位置は使わない。
     Resolve(Box<CompletionItem>),
+    /// 移すファイルの、前と後のパス。位置は使わない。
+    WillRename(Vec<(PathBuf, PathBuf)>),
 }
 
 impl Kind {
     /// ほかのファイルも調べるので、時間がかかることがあるか。
     pub fn is_slow(&self) -> bool {
-        matches!(self, Self::References { .. } | Self::Rename(_))
+        matches!(
+            self,
+            Self::References { .. } | Self::Rename(_) | Self::WillRename(_)
+        )
     }
 }
 
@@ -193,6 +214,10 @@ impl Query {
             let report = diagnostics::report(snapshot, &self.path, client.encoding);
             return Some(Ok(report.into()));
         }
+        let read = |path: &Path| snapshot.source(path).map(Cow::into_owned);
+        if let Kind::WillRename(moves) = &self.kind {
+            return moved::will_rename(snapshot, client, &read, cancelled, moves);
+        }
         let source = snapshot.source(&self.path);
         let text = source
             .as_deref()
@@ -214,7 +239,6 @@ impl Query {
         let offset = u32::try_from(offset).unwrap_or(u32::MAX);
         let pointed = Pointed::at(program, index, offset);
         proceed()?;
-        let read = |path: &Path| snapshot.source(path).map(Cow::into_owned);
         let search = |pointed| Search {
             snapshot,
             client,
@@ -235,9 +259,11 @@ impl Query {
             } => return into_answer(search(pointed).references(*include_declaration)),
             Kind::PrepareRename => return into_answer(search(pointed).prepare_rename()),
             Kind::Rename(new_name) => return search(pointed).rename(new_name),
-            Kind::Completion { .. } | Kind::Signature | Kind::Diagnostics | Kind::Resolve(_) => {
-                Value::Null
-            }
+            Kind::Completion { .. }
+            | Kind::Signature
+            | Kind::Diagnostics
+            | Kind::Resolve(_)
+            | Kind::WillRename(_) => Value::Null,
         };
         Some(Ok(value.into()))
     }

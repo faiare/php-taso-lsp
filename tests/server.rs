@@ -320,6 +320,10 @@ fn only_what_is_used_is_announced() {
                 },
                 "referencesProvider": true,
                 "renameProvider": true,
+                "workspace": {"fileOperations": {"willRename": {"filters": [
+                    {"scheme": "file", "pattern": {"glob": "**/*.php", "matches": "file"}},
+                    {"scheme": "file", "pattern": {"glob": "**", "matches": "folder"}},
+                ]}}},
             })
         );
         encoding
@@ -1409,6 +1413,173 @@ fn renaming_a_class_renames_its_file() {
             "{warning}\nファイルの名前は変えていません: src/Foo.php → Bar.php"
         )]
     );
+}
+
+const COMPOSER: &str = r#"{"autoload": {"psr-4": {"App\\": "app/"}}}"#;
+
+impl Client {
+    /// `workspace/willRenameFiles` の応答。
+    fn will_rename(&mut self, moves: &[(&Path, &Path)]) -> Value {
+        let files: Vec<Value> = moves
+            .iter()
+            .map(|(from, to)| json!({"oldUri": uri(from), "newUri": uri(to)}))
+            .collect();
+        let id = self.send("workspace/willRenameFiles", &json!({"files": files}));
+        self.response(id)
+    }
+}
+
+#[test]
+fn moving_files_rewrites_their_references() {
+    let foo = "<?php\nnamespace App;\nclass Foo extends Near {}\n";
+    let user = "<?php\nuse App\\Foo;\n/* 😀 */ new Foo; '\\App\\Foo';\n";
+    let root = project(
+        "move_files",
+        &[
+            ("composer.json", COMPOSER),
+            ("app/Foo.php", foo),
+            ("app/Near.php", "<?php\nnamespace App;\nclass Near {}\n"),
+            ("use.php", ""),
+        ],
+    );
+    let (from, to) = (root.join("app/Foo.php"), root.join("app/Models/Bar.php"));
+    let using = root.join("use.php");
+    let edit = |[line, start, end]: [u32; 3], text: &str| {
+        json!({
+            "range": {
+                "start": {"line": line, "character": start},
+                "end": {"line": line, "character": end},
+            },
+            "newText": text,
+        })
+    };
+    let mut client = Client::open(&root, &renames());
+    // 保存していない内容から、移す前のパスで答える。
+    client.did_open(&using, user);
+    let answer = client.will_rename(&[(&from, &to)]);
+    assert_eq!(
+        answer["result"],
+        json!({"documentChanges": [
+            {
+                "textDocument": {"uri": uri(&from), "version": null},
+                "edits": [
+                    edit([1, 10, 13], "App\\Models"),
+                    edit([1, 14, 14], "\n\nuse App\\Near;\n"),
+                    edit([2, 6, 9], "Bar"),
+                ],
+            },
+            {
+                "textDocument": {"uri": uri(&using), "version": 1},
+                "edits": [
+                    edit([1, 4, 11], "App\\Models\\Bar"),
+                    edit([2, 13, 16], "Bar"),
+                ],
+            },
+        ]})
+    );
+    assert_eq!(
+        client.shown(),
+        ["同じ名前で、指すものが分からない 1 か所は変えていません: use.php:3"]
+    );
+    // ディレクトリ。名前が決まらない所へ移すなら、知らせるだけ。
+    let answer = client.will_rename(&[(&root.join("app"), &root.join("old"))]);
+    assert_eq!(answer["result"], json!({"documentChanges": []}));
+    assert_eq!(
+        client.shown(),
+        ["クラスの名前と参照を変えていないファイルがあります: \
+          app/Foo.php（移した先が composer.json の psr-4 にない）、\
+          app/Near.php（移した先が composer.json の psr-4 にない）"]
+    );
+    // PHP に関わらないものと、ファイルでないもの。
+    let answer = client.will_rename(&[(&root.join("a.txt"), &root.join("b.txt"))]);
+    assert_eq!(answer["result"], json!({"documentChanges": []}));
+    let files = json!({"files": [{"oldUri": "untitled:a", "newUri": "untitled:b"}]});
+    let answer = client.request("workspace/willRenameFiles", &files);
+    assert_eq!(answer, json!({"documentChanges": []}));
+    assert_eq!(client.shown(), [""; 0]);
+}
+
+/// 移した後に尋ねられたら、一部だけの編集を答えずに、答えられないことを知らせる。
+#[test]
+fn files_already_moved_are_not_rewritten() {
+    let root = project(
+        "moved_already",
+        &[
+            ("composer.json", COMPOSER),
+            ("app/Foo.php", "<?php\nnamespace App;\nclass Foo {}\n"),
+            ("use.php", "<?php\nnew App\\Foo;\n"),
+        ],
+    );
+    let (from, to) = (root.join("app/Foo.php"), root.join("app/Bar.php"));
+    let mut client = Client::open(&root, &renames());
+    client.hover(&root.join("use.php"), (1, 9));
+    fs::rename(&from, &to).unwrap();
+    // 変更をまだ知らせていない。
+    let answer = client.will_rename(&[(&from, &to)]);
+    assert_eq!(answer["error"]["code"], REQUEST_FAILED, "{answer}");
+    client.file_changed(&from, 3);
+    client.file_changed(&to, 1);
+    let answer = client.will_rename(&[(&from, &to)]);
+    assert_eq!(answer["result"], json!({"documentChanges": []}));
+    assert_eq!(
+        client.shown(),
+        ["クラスの名前と参照を変えていないファイルがあります: \
+          app/Foo.php（移す前のファイルが索引にない）"]
+    );
+}
+
+/// 編集を当てて移し、変更を知らせた後も、続けて移せること。
+#[test]
+fn files_can_be_moved_again() {
+    let class = "<?php\nnamespace App;\nclass Foo {}\n";
+    let root = project(
+        "move_again",
+        &[
+            ("composer.json", COMPOSER),
+            ("app/Foo.php", class),
+            ("use.php", "<?php\nnew App\\Foo;\n"),
+        ],
+    );
+    let using = root.join("use.php");
+    let mut client = Client::open(&root, &renames());
+    let mut from = root.join("app/Foo.php");
+    for (to, used) in [
+        ("app/A/Foo.php", "A\\Foo"),
+        ("app/B/Foo.php", "B\\Foo"),
+        ("app/Foo.php", "Foo"),
+    ] {
+        let to = root.join(to);
+        let answer = client.will_rename(&[(&from, &to)]);
+        for change in answer["result"]["documentChanges"].as_array().unwrap() {
+            let path = [&from, &using]
+                .into_iter()
+                .find(|p| uri(p) == change["textDocument"]["uri"]);
+            let path = path.unwrap();
+            let mut text = fs::read_to_string(path).unwrap();
+            for edit in change["edits"].as_array().unwrap().iter().rev() {
+                let offset = |place: &Value| {
+                    let line = usize::try_from(place["line"].as_u64().unwrap()).unwrap();
+                    let before: usize = text.split_inclusive('\n').take(line).map(str::len).sum();
+                    before + usize::try_from(place["character"].as_u64().unwrap()).unwrap()
+                };
+                let range = offset(&edit["range"]["start"])..offset(&edit["range"]["end"]);
+                text.replace_range(range, edit["newText"].as_str().unwrap());
+            }
+            fs::write(path, text).unwrap();
+        }
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::rename(&from, &to).unwrap();
+        for (path, kind) in [(&from, 3), (&to, 1), (&using, 2)] {
+            client.file_changed(path, kind);
+        }
+        assert_eq!(
+            fs::read_to_string(&using).unwrap(),
+            format!("<?php\nnew App\\{used};\n")
+        );
+        from = to;
+    }
+    assert_eq!(fs::read_to_string(&from).unwrap(), class);
+    assert_eq!(client.shown(), [""; 0]);
 }
 
 #[test]

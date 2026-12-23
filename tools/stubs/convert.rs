@@ -10,9 +10,9 @@ use std::path::Path;
 use mago_allocator::LocalArena;
 use mago_span::HasSpan;
 use mago_syntax::cst::{
-    ArrayElement, Attribute, AttributeList, ClassLikeMember, Expression, FunctionLikeParameterList,
-    FunctionLikeReturnTypeHint, Literal, NamespaceBody, PartialArgument, Program, Property,
-    Statement, TriviaKind,
+    ArrayElement, Attribute, AttributeList, ClassLikeMember, Expression, FunctionLikeParameter,
+    FunctionLikeParameterList, FunctionLikeReturnTypeHint, Literal, NamespaceBody, PartialArgument,
+    Program, Property, Statement, TriviaKind,
 };
 use miniz_oxide::deflate::compress_to_vec;
 use php_taso_lsp::index::{Constant, FileSummary, Index, summarize};
@@ -305,6 +305,7 @@ impl Rewriter<'_> {
                 if !self.removed(statement, attributes, names) {
                     let (parameters, hint) = (&function.parameter_list, &function.return_type_hint);
                     self.returned(attributes, parameters, hint.as_ref(), names);
+                    self.parameters(parameters, names);
                     self.resolved(attributes, names);
                 }
                 return;
@@ -350,6 +351,7 @@ impl Rewriter<'_> {
                 }
                 let (parameters, hint) = (&method.parameter_list, &method.return_type_hint);
                 self.returned(attributes, parameters, hint.as_ref(), names);
+                self.parameters(parameters, names);
             }
             ClassLikeMember::Property(property) => {
                 let Some(r#type) = latest_type(attributes, names) else {
@@ -425,6 +427,51 @@ impl Rewriter<'_> {
             end = range.start;
         }
         None
+    }
+
+    /// 最新の版にない引数を消し、残りの型を最新の版のものにする。
+    fn parameters(&mut self, list: &FunctionLikeParameterList, names: &NameScope) {
+        let mut parameters = list.parameters.iter().peekable();
+        // 残した引数の終わり。
+        let mut end = None;
+        while let Some(parameter) = parameters.next() {
+            let attributes = parameter.attribute_lists.as_slice();
+            if available(attributes, names) {
+                end = Some(range(parameter).end);
+                self.parameter(parameter, names);
+                continue;
+            }
+            // 続けて消すものは、1 つの範囲にまとめる。
+            let start = range(parameter).start;
+            let is_removed =
+                |next: &&FunctionLikeParameter| !available(next.attribute_lists.as_slice(), names);
+            let mut last = parameter;
+            while let Some(next) = parameters.next_if(is_removed) {
+                last = next;
+            }
+            let removed = match parameters.peek() {
+                Some(next) => start..range(*next).start,
+                // 前の引数の後の `,` も消す。
+                None => end.unwrap_or(start)..range(last).end,
+            };
+            self.edits.push((removed, String::new()));
+        }
+    }
+
+    fn parameter(&mut self, parameter: &FunctionLikeParameter, names: &NameScope) {
+        let attributes = parameter.attribute_lists.as_slice();
+        self.resolved(attributes, names);
+        let Some(r#type) = latest_type(attributes, names) else {
+            return;
+        };
+        if let Some(hint) = &parameter.hint {
+            self.edits.push((range(hint), r#type));
+        } else {
+            let marks = [parameter.ampersand, parameter.ellipsis];
+            let marks = marks.iter().flatten().map(|mark| range(mark).start);
+            let start = marks.fold(range(&parameter.variable).start, usize::min);
+            self.edits.push((start..start, format!("{type} ")));
+        }
     }
 
     fn returned(

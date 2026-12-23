@@ -4,7 +4,7 @@ use std::path::Path;
 use std::{env, fs};
 
 use mago_allocator::LocalArena;
-use php_taso_lsp::index::{Index, summarize};
+use php_taso_lsp::index::{Index, Parameter, summarize};
 use php_taso_lsp::infer::{Observer, analyze};
 use php_taso_lsp::parse::{TextRange, parse};
 use php_taso_lsp::stubs;
@@ -151,6 +151,39 @@ fn declarations_are_those_of_the_latest_php() {
     assert_eq!(index.constants("MCRYPT_ENCRYPT").count(), 0);
     let line = index.property("Exception", "line").unwrap();
     assert_eq!(line.member.r#type, Type::Int);
+}
+
+/// 引数を、今の版のものだけにする。すべての関数は、`tools/stubs/check.sh` で PHP と照合する。
+#[test]
+fn parameters_are_those_of_the_latest_php() {
+    let index = php();
+    let written = |parameters: &[Parameter]| {
+        let parameters = parameters.iter().map(|parameter| {
+            let dots = if parameter.variadic { "..." } else { "" };
+            let default = parameter.default.as_ref().map_or("", |_| " =");
+            format!("{} {dots}{}{default}", parameter.r#type, parameter.name)
+        });
+        parameters.collect::<Vec<_>>()
+    };
+    for (name, expected) in [
+        // 途中の引数がなくなった。
+        (
+            "array_map",
+            &["?callable callback", "array array", "array ...arrays"][..],
+        ),
+        // 先頭から続けてなくなった。
+        ("array_merge", &["array ...arrays"]),
+        // 途中の続きがなくなり、最後のものが増えた。
+        ("array_diff_ukey", &["array array", "array ...rest"]),
+        // 型は、版ごとの属性にしか書かれていない。
+        (
+            "pg_query",
+            &["PgSql\\Connection connection", "string query"],
+        ),
+    ] {
+        let found = written(&index.function(name).unwrap().parameters);
+        assert_eq!(found, expected, "{name}");
+    }
 }
 
 struct Shown(Vec<String>);

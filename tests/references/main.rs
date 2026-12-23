@@ -18,6 +18,7 @@ use symbol::{constant, method, parse_symbol, property};
 #[path = "../annotations/mod.rs"]
 mod annotations;
 mod marked;
+mod moved;
 mod rename;
 #[path = "../annotations/symbol.rs"]
 mod symbol;
