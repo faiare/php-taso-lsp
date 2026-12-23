@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::pointed::{Pointed, declarations};
 use super::position::Encoding;
 use super::search::Search;
-use super::{completion, moved, php_files, uri};
+use super::{completion, diagnostics, moved, php_files, uri};
 use crate::index::{ClassKind, Found, Function, Index, summarize};
 use crate::infer::Symbol;
 use crate::parse::parse;
@@ -153,6 +153,8 @@ pub enum Kind {
         typed: Option<char>,
     },
     Signature,
+    /// ファイル全体の誤り。位置は使わない。
+    Diagnostics,
     /// 候補に説明を足す。位置は使わない。
     Resolve(Box<CompletionItem>),
     /// 移すファイルの、前と後のパス。位置は使わない。
@@ -208,6 +210,10 @@ impl Query {
             let value = completion::resolve(snapshot, item, client.markdown);
             return Some(Ok(value.into()));
         }
+        if matches!(self.kind, Kind::Diagnostics) {
+            let report = diagnostics::report(snapshot, &self.path, client.encoding);
+            return Some(Ok(report.into()));
+        }
         let read = |path: &Path| snapshot.source(path).map(Cow::into_owned);
         if let Kind::WillRename(moves) = &self.kind {
             return moved::will_rename(snapshot, client, &read, cancelled, moves);
@@ -253,9 +259,11 @@ impl Query {
             } => return into_answer(search(pointed).references(*include_declaration)),
             Kind::PrepareRename => return into_answer(search(pointed).prepare_rename()),
             Kind::Rename(new_name) => return search(pointed).rename(new_name),
-            Kind::Completion { .. } | Kind::Signature | Kind::Resolve(_) | Kind::WillRename(_) => {
-                Value::Null
-            }
+            Kind::Completion { .. }
+            | Kind::Signature
+            | Kind::Diagnostics
+            | Kind::Resolve(_)
+            | Kind::WillRename(_) => Value::Null,
         };
         Some(Ok(value.into()))
     }

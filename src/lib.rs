@@ -2,6 +2,7 @@
 
 pub mod completion;
 mod composer;
+pub mod diagnostics;
 pub mod docblock;
 pub mod documented;
 mod framework;

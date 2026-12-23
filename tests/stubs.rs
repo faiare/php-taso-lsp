@@ -57,6 +57,7 @@ fn embedded_data_matches_its_source() {
     for (name, converted) in [
         ("php.postcard", converted.summary),
         ("sources.postcard", converted.sources),
+        ("elsewhere.hashes", converted.elsewhere),
     ] {
         let data = root.join("src/stubs").join(name);
         if env::var_os("UPDATE_STUBS").is_some() {
@@ -66,6 +67,26 @@ fn embedded_data_matches_its_source() {
             fs::read(&data).unwrap() == converted,
             "埋め込んだ {name} が古い。tools/stubs/update.sh で作り直す"
         );
+    }
+}
+
+/// 入れていない拡張と、消えた宣言の名前だけは分かる。
+#[test]
+fn names_outside_the_data_are_known() {
+    for name in [
+        "Redis",
+        "imagick",
+        "Swoole\\Coroutine",
+        // 元のデータより新しい版で増えたもの。
+        "Swoole\\Newer\\Thing",
+        "apcu_fetch",
+        "AMQP_DURABLE",
+        "each",
+    ] {
+        assert!(stubs::is_known_elsewhere(name), "{name}");
+    }
+    for name in ["strlen", "Redos", "App\\Models\\Redis", "DateTime"] {
+        assert!(!stubs::is_known_elsewhere(name), "{name}");
     }
 }
 

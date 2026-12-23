@@ -1739,6 +1739,25 @@ fn many_values_are_widened() {
     assert_eq!(after(20_000), "string");
 }
 
+/// 書き誤った型引数より、`foreach` の呼ぶ `current` の戻り値の型を信じる。
+#[test]
+fn elements_are_what_current_returns() {
+    check(
+        "interface Iterator {} class Node {} class Wrapper {} class Leaf extends Node {}
+        /** @template-implements Iterator<int, Node> */
+        abstract class All implements Iterator { abstract public function current(); }
+        class Wrappers extends All { public function current(): Wrapper {} }
+        class Nodes extends All { public function current(): object {} }
+        class Leaves extends All { public function current(): Leaf {} }
+        function f(Wrappers $a, Nodes $b, Leaves $c) {
+            foreach ($a as $k => $v) { show($k, $v); }
+            foreach ($b as $v) { show($v); }
+            foreach ($c as $v) { show($v); }
+        }",
+        &["int", "Wrapper", "Node", "Node"],
+    );
+}
+
 /// 知らせてきた名前と、その指すもの。
 struct Referred<'a> {
     source: &'a str,

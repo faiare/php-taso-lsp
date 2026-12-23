@@ -9,7 +9,7 @@ use mago_syntax::cst::{
     UseItem, UseItems, UseType,
 };
 
-use super::{Observer, Symbol};
+use super::{Absent, Observer, Symbol};
 use crate::framework::Framework;
 use crate::index::Index;
 use crate::names::{NameScope, text, written};
@@ -76,7 +76,11 @@ impl Visitor<'_> {
             }
             Node::Identifier(name) => {
                 let class = self.names.class(name);
-                self.report(last(name), Some(&class));
+                let symbol = self.class(&class);
+                self.observer.reference(last(name), symbol.as_ref());
+                if symbol.is_none() {
+                    self.observer.absent(last(name), Absent::Class(&class));
+                }
             }
             Node::Class(class) => {
                 let name = self.names.qualify(&text(class.name.value));

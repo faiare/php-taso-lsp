@@ -314,6 +314,10 @@ fn only_what_is_used_is_announced() {
                     "triggerCharacters": [">", ":", "$", "\\", "@"],
                 },
                 "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
+                "diagnosticProvider": {
+                    "interFileDependencies": true,
+                    "workspaceDiagnostics": false,
+                },
                 "referencesProvider": true,
                 "renameProvider": true,
                 "workspace": {"fileOperations": {"willRename": {"filters": [
@@ -658,6 +662,33 @@ fn files_changed_on_the_disk_are_read_again() {
     fs::remove_dir_all(&directory).unwrap();
     client.file_changed(&directory, 3);
     assert_eq!(client.defined(&user, place), []);
+}
+
+#[test]
+fn changes_of_files_are_asked_for_when_the_client_registers_them() {
+    let root = project("registered", &[]);
+    let watching = |supported: bool| {
+        let capabilities =
+            json!({"workspace": {"didChangeWatchedFiles": {"dynamicRegistration": supported}}});
+        let mut client = Client::open(&root, &capabilities);
+        // 索引ができるまで待たされる。
+        client.hover(&root.join("a.php"), (0, 0));
+        let mut asked = std::mem::take(&mut client.others);
+        asked.retain(|message| message["method"] == "client/registerCapability");
+        asked
+    };
+    assert_eq!(watching(false), [Value::Null; 0]);
+    let asked = watching(true);
+    assert_eq!(asked.len(), 1);
+    let registrations = &asked[0]["params"]["registrations"];
+    assert_eq!(
+        registrations[0]["method"],
+        "workspace/didChangeWatchedFiles"
+    );
+    assert_eq!(
+        registrations[0]["registerOptions"]["watchers"],
+        json!([{"globPattern": "**/*.php"}, {"globPattern": "**", "kind": 4}])
+    );
 }
 
 #[test]
@@ -2184,4 +2215,127 @@ fn memory_of_large_files_is_returned() {
     let resident = String::from_utf8(resident.stdout).unwrap();
     let megabytes = resident.trim().parse::<u64>().unwrap() / 1024;
     assert!(megabytes < 150, "{megabytes} MB");
+}
+
+impl Client {
+    /// 誤りの `code` と、始まりと終わり（`行:列`）。
+    fn diagnostics(&mut self, path: &Path) -> Vec<String> {
+        let params = json!({"textDocument": {"uri": uri(path)}});
+        let report = self.request("textDocument/diagnostic", &params);
+        assert_eq!(report["kind"], "full");
+        let items = report["items"].as_array().unwrap();
+        let shown = items.iter().map(|item| {
+            let place = |end: &str| {
+                let at = &item["range"][end];
+                format!("{}:{}", at["line"], at["character"])
+            };
+            let code = item["code"].as_str().unwrap();
+            format!("{code} {}-{}", place("start"), place("end"))
+        });
+        shown.collect()
+    }
+}
+
+#[test]
+fn diagnostics_follow_edits() {
+    let text = "<?php\nnamespace App;\nuse DateTime;\n/* あ */ new Gone; (new Known)->gone();\n";
+    let known = "<?php\nnamespace App;\nclass Known {}\n";
+    let root = project(
+        "diagnostics",
+        &[
+            ("composer.json", "{}"),
+            ("vendor/autoload.php", "<?php"),
+            ("vendor/a/b/C.php", "<?php new Gone;"),
+            ("src/A.php", text),
+            ("src/Known.php", known),
+            ("src/a.blade.php", "<?php new Gone;"),
+        ],
+    );
+    let mut client = Client::open(&root, &json!({}));
+    let path = root.join("src/A.php");
+    client.did_open(&path, text);
+    let gone = "undefined-class 3:12-3:16";
+    let unused = "unused-import 2:0-2:13";
+    let method = "undefined-method 3:31-3:35";
+    assert_eq!(client.diagnostics(&path), [unused, gone, method]);
+
+    // 保存していなくても、ほかのファイルの宣言を使う。
+    let other = root.join("src/Known.php");
+    client.did_open(&other, known);
+    let whole = |text: &str| json!([{ "text": text }]);
+    client.did_change(
+        &other,
+        &whole("<?php\nnamespace App;\nclass Known { function gone() {} }\nclass Gone {}"),
+    );
+    assert_eq!(client.diagnostics(&path), [unused]);
+    client.did_change(&path, &whole("<?php\nnew Gone(;\nuse A;"));
+    assert_eq!(client.diagnostics(&path).len(), 1);
+
+    let params = json!({"textDocument": {"uri": uri(&other)}});
+    let report = client.request("textDocument/diagnostic", &params);
+    assert_eq!(report, json!({"kind": "full", "items": []}));
+    for silent in ["vendor/a/b/C.php", "src/a.blade.php", "src/none.php"] {
+        assert!(
+            client.diagnostics(&root.join(silent)).is_empty(),
+            "{silent}"
+        );
+    }
+    let unsaved = json!({"textDocument": {"uri": "untitled:1"}});
+    let report = client.request("textDocument/diagnostic", &unsaved);
+    assert_eq!(report, json!({"kind": "full", "items": []}));
+}
+
+#[test]
+fn diagnostics_are_described() {
+    let text = "<?php use DateTime; (new Gone)->a;";
+    let root = project(
+        "described",
+        &[
+            ("composer.json", "{}"),
+            ("vendor/autoload.php", "<?php"),
+            ("src/A.php", text),
+        ],
+    );
+    let mut client = Client::open(&root, &json!({}));
+    let params = json!({"textDocument": {"uri": uri(&root.join("src/A.php"))}});
+    let report = client.request("textDocument/diagnostic", &params);
+    let range = |start: usize, end: usize| {
+        json!({
+            "start": {"line": 0, "character": start},
+            "end": {"line": 0, "character": end},
+        })
+    };
+    assert_eq!(
+        report["items"],
+        json!([
+            {
+                "range": range(6, 19),
+                "severity": 4,
+                "code": "unused-import",
+                "source": "php-taso-lsp",
+                "message": "`DateTime` は使われていません",
+                "tags": [1],
+            },
+            {
+                "range": range(25, 29),
+                "severity": 1,
+                "code": "undefined-class",
+                "source": "php-taso-lsp",
+                "message": "クラス `Gone` が見つかりません",
+            },
+        ])
+    );
+}
+
+/// 依存を入れていなければ、名前がないとは言えない。構文と `use` の誤りは分かる。
+#[test]
+fn names_are_not_reported_without_the_dependencies() {
+    let text = "<?php\nuse DateTime;\nnew Gone;\n";
+    let root = project(
+        "not_installed",
+        &[("composer.json", "{}"), ("src/A.php", text)],
+    );
+    let mut client = Client::open(&root, &json!({}));
+    let found = client.diagnostics(&root.join("src/A.php"));
+    assert_eq!(found, ["unused-import 1:0-1:13"]);
 }
