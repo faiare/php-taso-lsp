@@ -307,6 +307,11 @@ fn only_what_is_used_is_announced() {
                 "definitionProvider": true,
                 "documentHighlightProvider": true,
                 "hoverProvider": true,
+                "completionProvider": {
+                    "resolveProvider": true,
+                    "triggerCharacters": [">", ":", "$", "\\", "@"],
+                },
+                "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
                 "referencesProvider": true,
                 "renameProvider": true,
             })
@@ -775,6 +780,171 @@ class B {}
 }
 
 #[test]
+fn completions_are_edits_and_explained_when_chosen() {
+    let model = "<?php\n\nnamespace App\\Models;\n\n/**\n * A post.\n */\nclass Post\n{
+    /**
+     * Sends it.
+     *
+     * @return bool
+     */
+    public function send(string $to, int ...$times): bool {}
+
+    public function __construct(/** Its name. */ public string $name) {}\n}\n";
+    let root = project("completion", &[("Post.php", model)]);
+    let resolves = json!({"textDocument": {"completion": {"completionItem": {
+        "resolveSupport": {"properties": ["documentation", "detail"]},
+    }}}});
+    let mut client = Client::open(&root, &resolves);
+    let path = root.join("use.php");
+    // 絵文字は、UTF-8 で 4 バイト、UTF-16 で 2 文字。
+    let place = |text: &str, needle: &str| {
+        let (line, column) = place(text, needle);
+        let shift = 2 * text.lines().nth(line).unwrap()[..column]
+            .matches('😀')
+            .count();
+        (line, column - shift)
+    };
+    let text = "<?php\n\n/* 😀 */ new Pos;\n$p = new \\App\\Models\\Post('');\n/* 😀 */ $p->se;\n$p->send('a', );\n$p > 1;\n";
+    client.did_open(&path, text);
+    let edit = |line: u32, start: u32, end: u32, text: &str| {
+        json!({
+            "range": {
+                "start": {"line": line, "character": start},
+                "end": {"line": line, "character": end},
+            },
+            "newText": text,
+        })
+    };
+
+    let (line, column) = place(text, "Pos;");
+    let list = client.request("textDocument/completion", &at(&path, line, column + 3));
+    assert_eq!(list["isIncomplete"], false, "{list}");
+    let items = list["items"].as_array().unwrap();
+    let post = items
+        .iter()
+        .find(|item| item["detail"] == "App\\Models\\Post");
+    let post = post.unwrap();
+    assert_eq!(post["label"], "Post");
+    assert_eq!(post["textEdit"], edit(2, 13, 16, "Post"));
+    assert_eq!(
+        post["additionalTextEdits"],
+        json!([edit(0, 5, 5, "\n\nuse App\\Models\\Post;")])
+    );
+    let resolved = client.request("completionItem/resolve", post);
+    assert_eq!(resolved["detail"], "App\\Models\\Post");
+    assert_eq!(resolved["documentation"]["value"], "A post.");
+
+    let (line, column) = place(text, "se;");
+    let list = client.request("textDocument/completion", &at(&path, line, column + 2));
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["textEdit"], edit(4, 13, 15, "send"));
+    assert!(items[0].get("detail").is_none());
+    let resolved = client.request("completionItem/resolve", &items[0]);
+    assert_eq!(
+        resolved["detail"],
+        "App\\Models\\Post::send(string $to, int ...$times): bool"
+    );
+    assert_eq!(resolved["documentation"]["value"], "Sends it.");
+
+    let list = client.request("textDocument/completion", &at(&path, line, column));
+    let items = list["items"].as_array().unwrap();
+    let name = items.iter().find(|item| item["label"] == "name").unwrap();
+    let resolved = client.request("completionItem/resolve", name);
+    assert_eq!(resolved["detail"], "App\\Models\\Post::$name: string");
+    assert_eq!(resolved["documentation"]["value"], "Its name.");
+
+    let (line, column) = place(text, ", );");
+    let help = client.request("textDocument/signatureHelp", &at(&path, line, column + 2));
+    assert_eq!(
+        help,
+        json!({
+            "signatures": [{
+                "label": "App\\Models\\Post::send(string $to, int ...$times): bool",
+                "parameters": [{"label": "string $to"}, {"label": "int ...$times"}],
+            }],
+            "activeSignature": 0,
+            "activeParameter": 1,
+        })
+    );
+    let help = client.request("textDocument/signatureHelp", &at(&path, 0, 0));
+    assert_eq!(help, Value::Null);
+
+    // 比べる `>` を打っても、候補を開かない。
+    let (line, column) = place(text, " 1;");
+    let mut params = at(&path, line, column);
+    params["context"] = json!({"triggerKind": 2, "triggerCharacter": ">"});
+    let list = client.request("textDocument/completion", &params);
+    assert_eq!(list["items"], json!([]));
+}
+
+#[test]
+fn signatures_come_with_the_items_when_detail_is_not_resolved() {
+    let declared = "<?php\nnamespace App;\n
+        /** Wraps it. */ function wrap(string $text, int $width = 80): string {}
+        class Base {
+            /** Sends it. @return list<string> */ public function send(string $to, int ...$times): array {}
+            public int $size;
+        }
+        class Post extends Base {}\n";
+    let root = project("signatures", &[("declared.php", declared)]);
+    let path = root.join("use.php");
+    let text = "<?php\n(new \\App\\Post)->s;\nwra;\n";
+    let details = |capabilities: Value| {
+        let mut client = Client::open(&root, &capabilities);
+        client.did_open(&path, text);
+        ["s;", "wra;"].map(|needle| {
+            let (line, column) = place(text, needle);
+            let end = column + needle.len() - 1;
+            let list = client.request("textDocument/completion", &at(&path, line, end));
+            let items = list["items"].as_array().unwrap().clone();
+            let shown = items.into_iter().map(|item| {
+                assert!(item.get("documentation").is_none());
+                let resolved = client.request("completionItem/resolve", &item);
+                let detail = |item: &Value| item["detail"].as_str().map(str::to_owned);
+                (item["label"].clone(), detail(&item), detail(&resolved))
+            });
+            shown.collect::<Vec<_>>()
+        })
+    };
+    let send = "App\\Base::send(string $to, int ...$times): array<int,string>";
+    let wrap = "function App\\wrap(string $text, int $width): string";
+    // 説明だけを後から受け取る相手にも、最初から付ける。
+    let documentation = json!({"textDocument": {"completion": {"completionItem": {
+        "resolveSupport": {"properties": ["documentation"]},
+    }}}});
+    for capabilities in [json!({}), documentation] {
+        let [members, functions] = details(capabilities);
+        let method = members.iter().find(|(label, ..)| label == "send").unwrap();
+        assert_eq!(method.1.as_deref(), Some(send));
+        assert_eq!(method.1, method.2);
+        let property = members.iter().find(|(label, ..)| label == "size").unwrap();
+        assert_eq!(property.1, None);
+        let function = functions.iter().find(|(label, ..)| label == "wrap");
+        let function = function.unwrap();
+        assert_eq!(function.1.as_deref(), Some(wrap));
+        assert_eq!(function.1, function.2);
+    }
+}
+
+#[test]
+fn arguments_given_by_the_framework_are_not_shown() {
+    let root = laravel();
+    let path = root.join("app/tried.php");
+    let text = "<?php\nuse App\\Models\\Draft;\nDraft::titled();\n";
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open(&path, text);
+    let (line, column) = place(text, ");");
+    let help = client.request("textDocument/signatureHelp", &at(&path, line, column));
+    let shown = &help["signatures"][0];
+    assert_eq!(
+        shown["label"],
+        "App\\Models\\Draft::scopeTitled(string $words): void"
+    );
+    assert_eq!(shown["parameters"], json!([{"label": "string $words"}]));
+}
+
+#[test]
 fn comments_blanks_and_strings_have_no_answer() {
     let text = "<?php\nclass A {}\n// A\n/** about A */\n$s = 'A' . \"A\";\n\n";
     let root = project("no_names", &[("a.php", text)]);
@@ -860,7 +1030,8 @@ fn broken_input_does_not_stop_the_server() {
     client.notify("no/such/notification", &json!(null));
     for (method, params, code) in [
         ("textDocument/hover", json!({"position": "x"}), -32602),
-        ("textDocument/completion", json!({}), -32601),
+        ("textDocument/completion", json!({}), -32602),
+        ("textDocument/formatting", json!({}), -32601),
     ] {
         let id = client.send(method, &params);
         assert_eq!(client.response(id)["error"]["code"], code, "{method}");
@@ -894,6 +1065,9 @@ fn broken_input_does_not_stop_the_server() {
         for column in [0, 1, 6, 21, 26] {
             client.definition(&path, (1, column));
             client.hover(&path, (1, column));
+            let here = at(&path, 1, column);
+            client.request("textDocument/completion", &here);
+            client.request("textDocument/signatureHelp", &here);
         }
         client.references(&path, (1, 1), true);
     }

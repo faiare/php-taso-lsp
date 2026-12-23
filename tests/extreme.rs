@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use mago_allocator::LocalArena;
+use php_taso_lsp::completion::{complete, signature};
 use php_taso_lsp::index::Index;
 use php_taso_lsp::infer::{Observer, Symbol, analyze};
 use php_taso_lsp::parse::{TextRange, parse};
@@ -76,6 +77,16 @@ fn visit_source(source: &str) -> Option<Type> {
         find(&project, path, &symbol).unwrap();
     }
     end.0
+}
+
+/// `code` の終わりを書いているときの、補完と引数の案内。
+fn write(code: &str) {
+    let source = format!("<?php class A {{ public $b; }} function f($a) {{ {code}");
+    let mut index = Index::default();
+    let summary = summarize_source(&LocalArena::new(), source.as_bytes()).unwrap();
+    index.set("/a.php".into(), summary);
+    let _ = complete(&index, &source, source.len());
+    let _ = signature(&index, &source, source.len());
 }
 
 #[test]
@@ -191,6 +202,32 @@ fn long_bindings_in_a_service_provider_do_not_overflow() {
                     public $b;
                     public function register($a) {{ {body}"
             ));
+        }
+    });
+}
+
+#[test]
+fn writing_after_extreme_code_does_not_overflow() {
+    with_stack(|| {
+        for link in [" && $a", " . $a", "->b", "->b($a)", "[1]", " ? 1 : $a"] {
+            let chain = link.repeat(NESTED);
+            for end in ["->", "::", "->b(", "; $", "; A::b("] {
+                write(&format!("$a{chain}{end}"));
+            }
+        }
+        for opening in [
+            "(",
+            "[",
+            "{",
+            "[{(",
+            "f(",
+            "fn() => ",
+            "new class { function g() { ",
+        ] {
+            let nested = opening.repeat(NESTED);
+            for end in ["$a->", "$", "f("] {
+                write(&format!("{nested}{end}"));
+            }
         }
     });
 }

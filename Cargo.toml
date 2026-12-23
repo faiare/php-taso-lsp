@@ -27,6 +27,7 @@ mago-syntax = { path = "vendor/mago-syntax" }
 mago-allocator = "=1.68.0"
 mago-database = "=1.68.0"
 mago-span = "=1.68.0"
+mago-syntax-core = "=1.68.0"
 rayon = "1.12"
 # 標準のハッシュより速い。ほかの依存がすでに使っている。
 foldhash = "0.2"
