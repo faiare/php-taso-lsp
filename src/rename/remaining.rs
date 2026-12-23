@@ -198,7 +198,7 @@ fn comments(program: &Program) -> Vec<TextRange> {
 }
 
 fn is_blade(path: &Path) -> bool {
-    Syntax::of(path) == Syntax::Blade
+    Syntax::of(path).is_blade()
 }
 
 fn proceed(project: &Project) -> Result<(), Stopped> {

@@ -15,6 +15,7 @@ mod narrow;
 mod observer;
 mod operator;
 mod outcome;
+mod views;
 
 use foldhash::HashMap;
 use std::cmp::Reverse;
@@ -37,7 +38,7 @@ use crate::framework::Framework;
 use crate::hint::{hint_type, parameter_type};
 use crate::index::{self, Class, Index, Template};
 use crate::names::{NameScope, namespace_body, text, variable_name};
-use crate::parse::TextRange;
+use crate::parse::{Syntax, TextRange};
 use crate::types::Type;
 
 use deferred::Deferred;
@@ -45,6 +46,7 @@ pub use expression::SUPERGLOBALS;
 use narrow::{is_property, known};
 pub use observer::{Absent, Mention, Observer, Received, Role, Symbol};
 use outcome::Outcome;
+use views::Rendering;
 
 /// 変数の名前（`$` は付けない）から型。`$this` のプロパティの、分かっている型も入れる（[`narrow`]）。
 type Env = HashMap<Arc<str>, Type>;
@@ -118,19 +120,32 @@ impl Scope {
 ///
 /// `index` には、このファイルの宣言も入れておく。
 pub fn analyze(program: &Program, index: &Index, observer: &mut dyn Observer) {
-    evaluate(program, index, observer, false);
+    evaluate(program, index, observer, false, &Rendering::default());
 }
 
 /// [`analyze`] と同じ。型は、値の書き方と、PHP が守らせる型宣言だけから決める。
 ///
 /// docblock とフレームワークの規則は、実際の値と違うことがあるので使わない。
 pub fn analyze_checked(program: &Program, index: &Index, observer: &mut dyn Observer) {
-    evaluate(program, index, observer, true);
+    evaluate(program, index, observer, true, &Rendering::default());
 }
 
-fn evaluate(program: &Program, index: &Index, observer: &mut dyn Observer, checked: bool) {
+fn evaluate(
+    program: &Program,
+    index: &Index,
+    observer: &mut dyn Observer,
+    checked: bool,
+    rendering: &Rendering,
+) {
     let framework = Framework::of(index);
     class_names::visit(program, index, &framework, observer);
+    let mut scope = Scope::default();
+    if let Syntax::Blade(view) = Syntax::written(program)
+        && !checked
+    {
+        let given = views::given(view, index, &framework, rendering);
+        (scope.types, scope.has_unknown_names) = given;
+    }
     let deferred = Deferred::new(program);
     let mut analyzer = Analyzer {
         index,
@@ -144,7 +159,7 @@ fn evaluate(program: &Program, index: &Index, observer: &mut dyn Observer, check
         documented: Vec::new(),
         expected: Vec::new(),
         class: None,
-        scope: Scope::default(),
+        scope,
         loops: 0,
         outcome: Outcome::default(),
         exits: Vec::new(),

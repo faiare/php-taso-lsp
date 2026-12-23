@@ -8,6 +8,7 @@ mod laravel;
 pub(crate) mod passed;
 mod phpunit;
 mod symfony;
+pub(crate) mod views;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -50,6 +51,32 @@ pub(crate) struct Property {
     /// 宣言がなければ（データベースの列など）`None`。
     pub symbol: Option<Symbol>,
     pub r#type: Type,
+}
+
+/// テンプレートと、渡す変数。
+pub(crate) struct Rendered {
+    /// ビューの名前。
+    pub view: Arc<str>,
+    pub given: Vec<(Arc<str>, Type)>,
+    /// ほかにも、名前の分からない変数を渡す。
+    pub is_open: bool,
+    /// 書いた所で見える変数も渡す。
+    pub inherits: bool,
+}
+
+/// 呼び出しの、テンプレートの使い方。
+#[derive(Clone, Copy)]
+pub(crate) enum Renders {
+    /// この位置の引数がビューの名前で、次が渡す値。
+    At(usize),
+    /// [`Self::At`] と同じ。書いた所で見える変数も渡す。
+    Inheriting(usize),
+    /// ビューを選んだ後に、値を足す。
+    With,
+    /// 一覧の要素ごとに使う。
+    Each,
+    /// メールの本文。
+    Content,
 }
 
 /// 文字列に書かれた、メンバーの名前とその場所。
@@ -183,6 +210,35 @@ impl<'a> Framework<'a> {
     /// メンバーをほかの値に渡すクラス `class` の、渡す先のクラス。先が決まらなければ `Some(None)`。
     pub(crate) fn wrapped(&self, class: &str) -> Option<Option<Arc<str>>> {
         self.laravel.as_ref()?.wrapped(class)
+    }
+
+    /// `called` の、テンプレートの使い方。使わなければ `None`。
+    pub(crate) fn renders(&self, called: &Symbol) -> Option<Renders> {
+        self.laravel.as_ref()?.renders(called)
+    }
+
+    /// Blade のディレクティブ `name`（`@` を含む）の、テンプレートの使い方。
+    pub(crate) fn included(&self, name: &[u8]) -> Option<Renders> {
+        self.laravel.as_ref()?;
+        laravel::included(name)
+    }
+
+    /// どのテンプレートでも使える変数。
+    pub(crate) fn shared(&self) -> Vec<(&'static str, Type)> {
+        let laravel = self.laravel.as_ref();
+        laravel.map_or_else(Vec::new, Laravel::shared)
+    }
+
+    /// クラス `class` の `public` のプロパティが、使うテンプレートの変数になるか。
+    pub(crate) fn exposes_properties(&self, class: &str) -> bool {
+        let laravel = self.laravel.as_ref();
+        laravel.is_some_and(|laravel| laravel.exposes_properties(class))
+    }
+
+    /// クラス `class` の使うテンプレートで、`$this` が使えるか。
+    pub(crate) fn exposes_itself(&self, class: &str) -> bool {
+        let laravel = self.laravel.as_ref();
+        laravel.is_some_and(|laravel| laravel.exposes_itself(class))
     }
 
     /// Blade の `directive` のブロックの中だけで使える変数。

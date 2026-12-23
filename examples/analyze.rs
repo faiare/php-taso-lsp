@@ -8,7 +8,7 @@ use std::{env, fs, io, thread};
 
 use mago_allocator::LocalArena;
 use php_taso_lsp::infer::{Observer, Symbol, analyze};
-use php_taso_lsp::parse::{TextRange, parse};
+use php_taso_lsp::parse::{Syntax, TextRange};
 use php_taso_lsp::project::{index_directory, php_files};
 use php_taso_lsp::types::Type;
 
@@ -54,7 +54,8 @@ fn run() -> io::Result<()> {
         let mut arena = LocalArena::new();
         for (position, source) in sources.iter().enumerate() {
             let began = Instant::now();
-            analyze(parse(&arena, source), &index, &mut known);
+            let program = Syntax::of(&files[position]).parse(&arena, source);
+            analyze(program, &index, &mut known);
             arena.reset();
             let took = milliseconds(began);
             if took > slowest.0 {

@@ -17,7 +17,7 @@ const STANDALONE: [&str; 3] = ["project", "library", "symfony-bundle"];
 pub fn is_checked(root: Option<&Path>, path: &Path) -> bool {
     let inner = root.and_then(|root| path.strip_prefix(root).ok());
     let mut names = inner.unwrap_or(path).iter();
-    Syntax::of(path) != Syntax::Blade
+    !Syntax::of(path).is_blade()
         && !names.any(|name| name == "vendor" || name == ".phpstorm.meta.php")
 }
 

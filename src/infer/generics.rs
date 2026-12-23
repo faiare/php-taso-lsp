@@ -353,14 +353,19 @@ impl<'a> Analyzer<'a> {
         };
         if let Some(found) = self.index.method(name, "__construct") {
             let list = new.argument_list.as_ref();
+            let called = Symbol::Method {
+                class: found.owner.name.clone(),
+                name: found.member.name.clone(),
+            };
+            if let Some(list) = list {
+                let renders = self.framework.renders(&called);
+                self.render(renders, None, (list, types), &found.member.parameters);
+            }
             self.observer.received(Received {
                 range: TextRange::of(new.class),
                 arguments: list.map_or(&[], |list| list.arguments.as_slice()),
                 types,
-                called: &Symbol::Method {
-                    class: found.owner.name.clone(),
-                    name: found.member.name.clone(),
-                },
+                called: &called,
                 parameters: &found.member.parameters,
                 is_exact: is_named(new.class),
             });

@@ -37,7 +37,11 @@ fn template() -> PathBuf {
 /// サンプルのアプリに、テンプレートを足した索引。
 fn index(source: &str) -> Index {
     let mut index = SAMPLE.clone();
-    let summary = summarize_source(&LocalArena::new(), source.as_bytes(), Syntax::Blade);
+    let summary = summarize_source(
+        &LocalArena::new(),
+        source.as_bytes(),
+        Syntax::of(&template()),
+    );
     index.set(template(), summary.unwrap());
     index
 }
@@ -63,7 +67,7 @@ impl Observer for Shown {
 
 fn tried(source: &str) -> Shown {
     let arena = LocalArena::new();
-    let program = Syntax::Blade.parse(&arena, source.as_bytes());
+    let program = Syntax::of(&template()).parse(&arena, source.as_bytes());
     let mut shown = Shown::default();
     analyze(program, &index(source), &mut shown);
     shown
@@ -73,6 +77,32 @@ fn tried(source: &str) -> Shown {
 #[track_caller]
 fn types(source: &str, expected: &[&str]) {
     assert_eq!(tried(source).types, expected, "{source}");
+}
+
+/// ほかのファイル `others` があるとき、テンプレート `source` の `show(...)` に渡した値の型。
+#[track_caller]
+fn given(others: &[(&str, &str)], source: &str, expected: &[&str]) {
+    let mut index = index(source);
+    for (path, other) in others {
+        let path = root().join(path);
+        let arena = LocalArena::new();
+        let summary = summarize_source(&arena, other.as_bytes(), Syntax::of(&path));
+        index.set(path, summary.unwrap());
+    }
+    let arena = LocalArena::new();
+    let program = Syntax::of(&template()).parse(&arena, source.as_bytes());
+    let mut shown = Shown::default();
+    analyze(program, &index, &mut shown);
+    assert_eq!(shown.types, expected, "{others:?}");
+}
+
+/// テンプレートに値を渡す、コントローラーのメソッドの中身。
+fn controller(body: &str) -> String {
+    format!(
+        "<?php\nnamespace App\\Http\\Controllers;\nuse App\\Models\\{{Post, User}};\n\
+         use Illuminate\\Support\\Facades\\{{Route, View}};\n\
+         class Tried {{ function show(Post $post, User $user, array $data, string $name) {{ {body} }} }}"
+    )
 }
 
 /// 印 `‹名前›` を除いたソースと、名前の範囲。
@@ -125,7 +155,7 @@ fn apply(source: &str, mut edits: Vec<(Location, String)>) -> String {
 fn completed(marked: &str) -> (String, Completion) {
     let at = marked.find("<>").unwrap();
     let source = marked.replacen("<>", "", 1);
-    let found = complete(&index(&source), Syntax::Blade, &source, at);
+    let found = complete(&index(&source), Syntax::of(&template()), &source, at);
     (source, found)
 }
 
@@ -358,10 +388,188 @@ fn calls_have_signatures() {
         r"@if(App\Models\Post::query()->where()) @endif",
     ] {
         let at = source.find("where(").unwrap() + "where(".len();
-        let found = signature(&index(source), Syntax::Blade, source, at).expect(source);
+        let found = signature(&index(source), Syntax::of(&template()), source, at).expect(source);
         assert_eq!(
             found.symbol.to_string(),
             r"Illuminate\Database\Eloquent\Builder::where"
         );
     }
+}
+
+#[test]
+fn templates_know_the_variables_given_to_them() {
+    let post = "App\\Models\\Post";
+    for body in [
+        "return view('tried', ['post' => $post]);",
+        "return view('tried', compact('post'));",
+        "return view('tried', data: ['post' => $post]);",
+        "return view(data: compact('post'), view: 'tried');",
+        "return view('tried')->with('post', $post);",
+        "return view('tried', ['a' => 1])->with('b', 2)->with(['post' => $post]);",
+        "return view()->make('tried', ['post' => $post]);",
+        "return View::make('tried', ['post' => $post]);",
+        "return app(\\Illuminate\\Contracts\\View\\Factory::class)->make('tried', ['post' => $post]);",
+        "return response()->view('tried', ['post' => $post]);",
+        "Route::view('/tried', 'tried', ['post' => $post]);",
+        "$data = ['post' => $post]; return view('tried', $data);",
+        "$data = []; $data['post'] = $post; return view('tried', $data);",
+    ] {
+        let other = controller(body);
+        given(
+            &[("app/Http/Controllers/Tried.php", &other)],
+            "{{ show($post) }}",
+            &[post],
+        );
+    }
+    let route = "<?php use App\\Models\\Post; use Illuminate\\Support\\Facades\\Route;\n\
+                 Route::get('/', fn () => view('tried', ['post' => Post::first(), 'title' => 'a']));";
+    given(
+        &[("routes/tried.php", route)],
+        "{{ show($post, $title) }}",
+        &["?App\\Models\\Post", "string"],
+    );
+}
+
+#[test]
+fn variables_have_no_type_unless_every_place_is_known() {
+    let path = "app/Http/Controllers/Tried.php";
+    for (body, expected) in [
+        // 何か所かで違うものを渡す。
+        (
+            "view('tried', ['post' => $post]); view('tried', ['post' => $user]);",
+            "App\\Models\\Post|App\\Models\\User",
+        ),
+        (
+            "view('tried', ['post' => $post]); view('tried', ['post' => $unknown]);",
+            "<missing>",
+        ),
+        // 何を渡すか分からない所がある。
+        (
+            "view('tried', ['post' => $post]); view('tried', $data);",
+            "<missing>",
+        ),
+        (
+            "view('tried', ['post' => $post]); view('tried')->with($name, $user);",
+            "<missing>",
+        ),
+        // 別のビュー。
+        ("view('tried2', ['post' => $post]);", "<missing>"),
+        ("view($name, ['post' => $post]);", "<missing>"),
+        // ビューを使わない、同じ名前のメソッド。
+        ("$post->view('tried', ['post' => $post]);", "<missing>"),
+    ] {
+        given(
+            &[(path, &controller(body))],
+            "{{ show($post) }}",
+            &[expected],
+        );
+    }
+    // テンプレートで入れ直せば、その型になる。
+    let other = controller("view('tried', ['post' => $post]);");
+    given(
+        &[(path, &other)],
+        "@php($post = 1) {{ show($post) }}",
+        &["1"],
+    );
+}
+
+#[test]
+fn included_templates_receive_the_variables_of_their_users() {
+    let other = controller("view('posts.page', ['post' => $post, 'title' => 'a']);");
+    let page = "resources/views/posts/page.blade.php";
+    let controller = ("app/Http/Controllers/Tried.php", &*other);
+    for (template, expected) in [
+        ("@include('tried')", ["App\\Models\\Post", "string"]),
+        ("@extends('tried')", ["App\\Models\\Post", "string"]),
+        (
+            "@includeIf('tried', ['title' => 1])",
+            ["App\\Models\\Post", "int"],
+        ),
+        (
+            "@includeWhen($title, 'tried')",
+            ["App\\Models\\Post", "string"],
+        ),
+        (
+            "@includeIsolated('tried', ['post' => $title])",
+            ["string", "<missing>"],
+        ),
+        ("@each('tried', [1, 2], 'post')", ["int", "<missing>"]),
+        (
+            "@foreach([1] as $post) @include('tried') @endforeach",
+            ["int", "string"],
+        ),
+    ] {
+        given(
+            &[controller, (page, template)],
+            "{{ show($post, $title) }}",
+            &expected,
+        );
+    }
+    // 使う側の変数が分からなければ、使われる側でも分からない。
+    given(
+        &[
+            (page, "@include('tried')"),
+            ("routes/tried.php", "<?php view('tried', ['post' => 1]);"),
+        ],
+        "{{ show($post) }}",
+        &["<missing>"],
+    );
+}
+
+#[test]
+fn templates_using_themselves_are_read_once() {
+    let page = "resources/views/posts/page.blade.php";
+    let other = controller("view('tried', ['post' => $post, 'title' => 'a']);");
+    given(
+        &[
+            ("app/Http/Controllers/Tried.php", &other),
+            (page, "@include('tried')"),
+        ],
+        "@include('tried') @include('posts.page') {{ show($post, $title) }}",
+        &["App\\Models\\Post", "string"],
+    );
+}
+
+#[test]
+fn classes_expose_their_public_properties_to_their_templates() {
+    let component = "<?php namespace App\\View\\Components;\n\
+        class Tried extends \\Illuminate\\View\\Component {\n\
+        public function __construct(public \\App\\Models\\Post $post, protected int $hidden) {}\n\
+        public function render() { return view('tried', ['title' => 'a']); } }";
+    given(
+        &[("app/View/Components/Tried.php", component)],
+        "{{ show($post, $title, $hidden) }}",
+        &["App\\Models\\Post", "string", "<missing>"],
+    );
+    let pdf = "<?php namespace Barryvdh\\DomPDF;\n\
+        class PDF { public function loadView(string $view, array $data = []): self {} }\n\
+        (new PDF)->loadView('tried', ['post' => new \\App\\Models\\Post]);";
+    given(
+        &[("vendor/pdf.php", pdf)],
+        "{{ show($post) }}",
+        &["App\\Models\\Post"],
+    );
+    let mail = "<?php namespace App\\Mail;\nuse Illuminate\\Mail\\Mailables\\Content;\n\
+        class Tried extends \\Illuminate\\Mail\\Mailable {\n\
+        public function __construct(public \\App\\Models\\Post $post) {}\n\
+        public function content(): Content {\n\
+        return new Content(markdown: 'tried', with: ['title' => 'a']); } }";
+    given(
+        &[("app/Mail/Tried.php", mail)],
+        "{{ show($post, $title) }}",
+        &["App\\Models\\Post", "string"],
+    );
+}
+
+#[test]
+fn every_template_has_shared_variables() {
+    types(
+        "{{ show($errors, $app, $__env) }}",
+        &[
+            "Illuminate\\Support\\ViewErrorBag",
+            "Illuminate\\Foundation\\Application",
+            "Illuminate\\View\\Factory",
+        ],
+    );
+    offers("{{ $err<> }}", &["$errors"]);
 }

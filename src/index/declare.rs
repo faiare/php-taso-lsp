@@ -22,10 +22,10 @@ use super::{
 };
 use crate::docblock::{Name, Tag, TagKind, TypeSyntax, tags};
 use crate::documented::{DocScope, LocalNames};
-use crate::framework::{facts, passed};
+use crate::framework::{facts, passed, views};
 use crate::hint::{hint_type, parameter_type, with_default};
 use crate::names::{NameScope, text, variable_name, written};
-use crate::parse::TextRange;
+use crate::parse::{Syntax, TextRange};
 use crate::types::Type;
 
 /// ファイルの宣言を集める。
@@ -47,6 +47,13 @@ pub fn summarize(program: &Program) -> FileSummary {
         if !passed.is_empty() {
             summary.framework.get_or_insert_default().passed = passed;
         }
+    }
+    let may_render = Syntax::written(program).is_blade()
+        || ["view", "markdown", "loadView"]
+            .iter()
+            .any(|word| summary.words.contains(word));
+    if may_render && let Some(renderer) = views::collect(program) {
+        summary.framework.get_or_insert_default().renderer = Some(renderer);
     }
     summary
 }

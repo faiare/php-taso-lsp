@@ -5,6 +5,7 @@
 
 mod resource;
 mod strings;
+mod views;
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
@@ -24,6 +25,7 @@ use crate::infer::Symbol;
 use crate::names::{NameScope, text};
 use crate::parse::TextRange;
 use crate::types::Type;
+pub(super) use views::included;
 
 const APPLICATION: &str = "Illuminate\\Foundation\\Application";
 const FACADE: &str = "Illuminate\\Support\\Facades\\Facade";

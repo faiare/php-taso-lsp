@@ -12,6 +12,7 @@ use mago_syntax::cst::{
 };
 
 use super::passed::Passed;
+use super::views::Renderer;
 use crate::hint::hint_type;
 use crate::names::{NameScope, text, variable_name, written};
 
@@ -82,7 +83,7 @@ pub struct Relation {
     pub has_default: bool,
 }
 
-/// 1 つのファイルに書かれたこと。[`Self::passed`] のほかは、設定のファイル（配列を返すだけのファイル）のもの。
+/// 1 つのファイルに書かれたこと。[`Self::passed`] と [`Self::renderer`] のほかは、設定のファイル（配列を返すだけのファイル）のもの。
 #[derive(Debug, Default, PartialEq)]
 pub struct FileFacts {
     /// `config/app.php` の `aliases`。
@@ -95,6 +96,7 @@ pub struct FileFacts {
     pub user_classes: Vec<Option<Arc<str>>>,
     /// API リソースに渡した値。
     pub passed: Vec<Passed>,
+    pub renderer: Option<Renderer>,
 }
 
 #[derive(Debug, Default, PartialEq)]

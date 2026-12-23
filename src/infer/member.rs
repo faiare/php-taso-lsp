@@ -73,6 +73,10 @@ impl<'a> Analyzer<'a> {
                 if let Some(made) = self.framework.returned(member.symbol.as_ref(), &arguments) {
                     returned = self.unchecked(made);
                 }
+                let symbol = member.symbol.as_ref();
+                let renders = self.framework.included(name.value());
+                let renders = renders.or_else(|| self.framework.renders(symbol?));
+                self.render(renders, None, (list, &arguments), member.parameters());
                 if let Some((name, made)) = self.framework.injected(name.value(), &arguments) {
                     self.scope.types.insert(name, made);
                 }
@@ -112,6 +116,12 @@ impl<'a> Analyzer<'a> {
             .names_in(call, called, &receiver, from, &self.names)
             .report(self.observer);
         let (arguments, returned) = self.apply(list, &member);
+        let renders = called.and_then(|called| self.framework.renders(called));
+        let object = match call {
+            Call::Method(call) => Some(call.object),
+            _ => None,
+        };
+        self.render(renders, object, (list, &arguments), member.parameters());
         let made = self.framework.returned(called, &arguments);
         let returned = made.map_or(returned, |made| self.unchecked(made));
         let (selector, is_exact) = match call {
@@ -131,10 +141,6 @@ impl<'a> Analyzer<'a> {
             // 呼ばれないことがあるので、何も確かめたことにならない。
             return (null_safe(&object, returned), Vec::new());
         }
-        let object = match call {
-            Call::Method(call) => Some(call.object),
-            _ => None,
-        };
         let assertions = self.asserted(&member, object, list, &arguments);
         (returned, assertions)
     }

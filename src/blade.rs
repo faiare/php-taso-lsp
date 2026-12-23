@@ -8,6 +8,7 @@
 //! PHP の名前に `@` は使えないので、本物の関数と取り違えない。
 
 use std::collections::{HashSet, VecDeque};
+use std::path::Path;
 
 use mago_database::file::FileId;
 use mago_span::Position;
@@ -94,6 +95,21 @@ const COMPONENTS: [&[u8]; 4] = [b"<x-", b"<x:", b"<livewire:", b"<flux:"];
 /// 読んでから捨ててよい字句の数。閉じていない引数と、PHP でなかった引数で捨てる。同じ所を何度も読んで、
 /// 時間がかかり続けないようにする。
 const MAX_WASTED: usize = 100_000;
+
+/// ビューの名前 `name`（`posts.index`）の番号。`/` で区切っても同じ。
+pub(crate) fn view(name: &str) -> FileId {
+    FileId::new(name.replace('/', ".").as_bytes())
+}
+
+/// `path` が Blade のテンプレートなら、そのビューの番号。`resources/views` の外のものは、名前では指せない。
+pub(crate) fn view_at(path: &Path) -> Option<FileId> {
+    let path = path.to_string_lossy();
+    let name = path.strip_suffix(".blade.php")?;
+    let inner = name
+        .rsplit_once("/resources/views/")
+        .map(|(_, inner)| inner);
+    Some(view(inner.unwrap_or(name)))
+}
 
 /// `source` の PHP の字句。書きかけの所は、行の終わりまでとみなす。
 pub(crate) fn tokens(source: &[u8]) -> VecDeque<Token<'_>> {
@@ -755,7 +771,7 @@ mod tests {
         for (source, expected) in cases {
             assert_eq!(read(source), *expected, "{source}");
             let arena = LocalArena::new();
-            let program = Syntax::Blade.parse(&arena, source.as_bytes());
+            let program = Syntax::Blade(view("a")).parse(&arena, source.as_bytes());
             assert!(program.errors.is_empty(), "{source}: {:?}", program.errors);
         }
     }

@@ -308,7 +308,7 @@ fn unfinished_templates_are_read_once() {
             for line in ["", "\n"] {
                 let source = [part, line].concat().repeat(REPEATED / 2);
                 visit_source("/a.blade.php", &format!("{{{{ $a }}}} {source}"));
-                write_source(Syntax::Blade, &source);
+                write_source(Syntax::of(Path::new("/a.blade.php")), &source);
             }
         }
     });

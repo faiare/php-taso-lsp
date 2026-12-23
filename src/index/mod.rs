@@ -9,6 +9,7 @@ mod members;
 mod narrow;
 mod passed;
 mod templates;
+mod views;
 mod words;
 
 use foldhash::HashMap;
@@ -313,6 +314,7 @@ pub struct Index {
     functions: HashMap<Box<str>, Vec<Location>>,
     children: hierarchy::Children,
     makers: passed::Makers,
+    views: views::Views,
     constants: HashMap<Box<str>, Vec<Location>>,
     php: Arc<Php>,
 }
@@ -374,6 +376,7 @@ impl Index {
         }
         self.children.add(file, &summary);
         self.makers.add(file, &summary);
+        self.views.add(file, &summary);
         self.files[file] = Some((path, Arc::new(summary)));
     }
 
@@ -403,6 +406,7 @@ impl Index {
         }
         self.children.forget(file, &summary);
         self.makers.forget(file, &summary);
+        self.views.forget(file, &summary);
     }
 
     #[must_use]

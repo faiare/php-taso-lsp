@@ -55,17 +55,28 @@ impl TextRange {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Syntax {
     Php,
-    Blade,
+    /// 値は、どのビューか（[`blade::view`]）。
+    Blade(FileId),
 }
 
 impl Syntax {
     #[must_use]
     pub fn of(path: &Path) -> Self {
-        if path.as_os_str().as_encoded_bytes().ends_with(b".blade.php") {
-            Self::Blade
-        } else {
+        blade::view_at(path).map_or(Self::Php, Self::Blade)
+    }
+
+    /// `program` の書き方。
+    pub(crate) fn written(program: &Program) -> Self {
+        if program.file_id == PHP {
             Self::Php
+        } else {
+            Self::Blade(program.file_id)
         }
+    }
+
+    #[must_use]
+    pub fn is_blade(self) -> bool {
+        matches!(self, Self::Blade(_))
     }
 
     /// `source` の構文木。位置は、どの書き方でも `source` のもの。
@@ -80,11 +91,11 @@ impl Syntax {
             ..ParserSettings::default()
         };
         match self {
-            Self::Php => parse_file_content_with_settings(arena, FILE, source, settings),
-            Self::Blade => {
+            Self::Php => parse_file_content_with_settings(arena, PHP, source, settings),
+            Self::Blade(view) => {
                 let source = arena.alloc_slice_copy(source);
                 let tokens = blade::tokens(source);
-                parse_tokens_with_settings(arena, FILE, source, tokens, settings)
+                parse_tokens_with_settings(arena, view, source, tokens, settings)
             }
         }
     }
@@ -92,14 +103,14 @@ impl Syntax {
     /// `source` の字句。
     pub(crate) fn lexer(self, source: &[u8]) -> Lexer<'_> {
         match self {
-            Self::Php => Lexer::new(Input::new(FILE, source), LexerSettings::default()),
-            Self::Blade => Lexer::replay(FILE, blade::tokens(source)),
+            Self::Php => Lexer::new(Input::new(PHP, source), LexerSettings::default()),
+            Self::Blade(view) => Lexer::replay(view, blade::tokens(source)),
         }
     }
 }
 
-/// 1 つの木は 1 つのファイルだけを指すので、番号で見分ける必要はない。
-const FILE: FileId = FileId::zero();
+/// PHP の木の番号。1 つの木は 1 つのファイルだけを指すので、どのファイルかは見分けない。
+const PHP: FileId = FileId::zero();
 
 /// PHP のソースの構文木。
 #[must_use]

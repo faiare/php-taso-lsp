@@ -143,6 +143,9 @@ pub trait Observer {
     /// 引数を受け取る宣言が、1 つに決まる呼び出し。
     fn received(&mut self, _received: Received) {}
 
+    /// テンプレート `view` に、`variables` を渡して使う。`is_open` なら、ほかの変数も渡すことがある。
+    fn rendered(&mut self, _view: &str, _variables: &[(Arc<str>, Type)], _is_open: bool) {}
+
     /// 関数の呼び出し。`name` は書かれたとおりの名前（先頭の `\` は除く）。
     fn call(&mut self, _range: TextRange, _name: &str, _arguments: &[Type]) {}
 }
