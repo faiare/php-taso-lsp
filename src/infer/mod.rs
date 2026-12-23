@@ -14,7 +14,7 @@ mod observer;
 mod operator;
 mod outcome;
 
-use std::collections::HashMap;
+use foldhash::HashMap;
 use std::sync::Arc;
 
 use mago_span::HasSpan;

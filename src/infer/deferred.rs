@@ -4,8 +4,8 @@
 //!   できないものだけ。1 つの中身は、ファイルを評価する間に 1 回しか評価しない。
 //! - 定数の値。
 
+use foldhash::HashMap;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use mago_allocator::LocalArena;
@@ -56,7 +56,7 @@ impl Observer for Silent {}
 impl<'a> Deferred<'a> {
     pub(super) fn new(program: &'a Program<'a>) -> Self {
         let mut deferred = Self {
-            bodies: HashMap::new(),
+            bodies: HashMap::default(),
             known: RefCell::default(),
             depth: Cell::default(),
             evaluations: Cell::new(MIN_EVALUATIONS + program.source_text.len() * 8),

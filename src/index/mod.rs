@@ -8,7 +8,7 @@ mod members;
 mod narrow;
 mod words;
 
-use std::collections::HashMap;
+use foldhash::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

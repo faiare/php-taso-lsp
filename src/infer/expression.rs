@@ -498,7 +498,7 @@ impl Analyzer<'_> {
         // `default` は、どこに書かれていても、ほかのすべてに当てはまらなかったときに選ばれる。
         let (defaults, arms): (Vec<_>, Vec<_>) = r#match.arms.iter().partition(|a| a.is_default());
         for arm in arms.into_iter().chain(defaults) {
-            let mut skipped = Env::new();
+            let mut skipped = Env::default();
             let value = match arm {
                 MatchArm::Expression(arm) => {
                     let mut entered = None;

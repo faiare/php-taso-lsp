@@ -2,7 +2,7 @@
 
 //! 配列の作成、要素への代入、分割代入。
 
-use std::collections::HashMap;
+use foldhash::HashMap;
 use std::collections::hash_map::Entry;
 
 use mago_syntax::cst::{ArrayElement, Expression, ForeachTarget, Variable};

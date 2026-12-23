@@ -1,6 +1,6 @@
 //! 名前空間と `use` による名前の解決。
 
-use std::collections::HashMap;
+use foldhash::HashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -172,7 +172,11 @@ pub(crate) fn variable_name(variable: &DirectVariable) -> String {
 }
 
 pub(crate) fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+    // ほとんどは正しい UTF-8 なので、まとめて確かめる方が速い。
+    match str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
 }
 
 /// 書かれたとおりの名前（先頭の `\` は除く）。
