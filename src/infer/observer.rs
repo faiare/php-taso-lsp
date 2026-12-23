@@ -48,6 +48,31 @@ impl fmt::Display for Symbol {
     }
 }
 
+/// 文字列に書かれたメンバーの名前の、使われ方。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// モデルの関係。
+    Relation,
+    /// 表の列。同じ名前のアクセサーのことがある。
+    Column,
+    /// 値から読む、プロパティ・関係・アクセサー。
+    Key,
+    /// フォームや検索の条件にする、プロパティ。
+    Field,
+    /// ポリシーのメソッド。
+    Ability,
+    /// コントローラーのメソッド。
+    Action,
+}
+
+/// 文字列に書かれたメンバーの名前のうち、指すものが決まらないもの。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mention {
+    pub role: Role,
+    /// 持ち主のクラス。分からなければ `None`。
+    pub class: Option<Arc<str>>,
+}
+
 /// 書かれた名前で探して、宣言がどこにも見つからなかったもの。
 #[derive(Clone, Copy, Debug)]
 pub enum Absent<'a> {
@@ -75,6 +100,9 @@ pub trait Observer {
 
     /// 名前の指すもの。指すものが分からなければ `None`。
     fn reference(&mut self, _range: TextRange, _symbol: Option<&Symbol>) {}
+
+    /// フレームワークがメンバーの名前として読むが、指すものが決まらない文字列。
+    fn mention(&mut self, _range: TextRange, _mention: &Mention) {}
 
     /// 名前の宣言が見つからない。[`Self::reference`] の `None` のうち、何を探したかが分かるもの。
     fn absent(&mut self, _range: TextRange, _absent: Absent) {}

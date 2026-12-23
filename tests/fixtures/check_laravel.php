@@ -61,6 +61,7 @@ $sample = new class('laravel', ['app', 'bootstrap', 'database', 'routes']) exten
             public function publish(): void {}
         };
         $this->drafts($id);
+        $this->resources($id);
 
         $publisher = app(PostPublisher::class);
         // 外部キーの制約がないので、書いた人のいない記事もある。
@@ -69,6 +70,20 @@ $sample = new class('laravel', ['app', 'bootstrap', 'database', 'routes']) exten
         expect('News: Weekly by ', $publisher->run($orphan->fresh()));
         expect(null, $publisher->run($other));
         expect(3, $publisher->runAll([$other, Newsletter::make('x'), Post::factory()->published()->create()]));
+    }
+
+    private function resources(int $id): void
+    {
+        $post = $this->send('GET', "/resources/posts/$id")['data'];
+        expect(['Hello world', 'Aiko', true, 3, true], [$post['heading'], $post['writer'], $post['same'], $post['count'], $post['open']]);
+        expect(['body' => 'Hi'], $post['replies'][0]);
+        expect(['heading' => 'First', 'length' => 10], $this->send('GET', "/resources/drafts/$id")['data']);
+        expect(['count' => 3], $this->send('GET', "/resources/summaries/$id")['data']);
+
+        $orphan = Post::factory()->create();
+        $orphan->author->delete();
+        expect(null, $this->send('GET', "/resources/posts/$orphan->id")['data']['writer']);
+        $orphan->delete();
     }
 
     private function drafts(int $id): void

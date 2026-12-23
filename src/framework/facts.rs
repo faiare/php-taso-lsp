@@ -11,6 +11,7 @@ use mago_syntax::cst::{
     Variable,
 };
 
+use super::passed::Passed;
 use crate::hint::hint_type;
 use crate::names::{NameScope, text, variable_name, written};
 
@@ -81,7 +82,7 @@ pub struct Relation {
     pub has_default: bool,
 }
 
-/// 設定のファイル（配列を返すだけのファイル）に書かれたこと。
+/// 1 つのファイルに書かれたこと。[`Self::passed`] のほかは、設定のファイル（配列を返すだけのファイル）のもの。
 #[derive(Debug, Default, PartialEq)]
 pub struct FileFacts {
     /// `config/app.php` の `aliases`。
@@ -92,6 +93,8 @@ pub struct FileFacts {
     pub user_models: Vec<Named>,
     /// Symfony の `security` の設定の、利用者のクラス。エンティティでないものは `None`。
     pub user_classes: Vec<Option<Arc<str>>>,
+    /// API リソースに渡した値。
+    pub passed: Vec<Passed>,
 }
 
 #[derive(Debug, Default, PartialEq)]

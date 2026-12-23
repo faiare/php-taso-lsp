@@ -8,17 +8,18 @@ use std::collections::HashMap;
 use mago_span::HasSpan;
 use mago_syntax::cst::{
     AnonymousClass, Argument, ArgumentList, ClassLikeConstantSelector, ClassLikeMember,
-    ClassLikeMemberSelector, Expression, FullyQualifiedIdentifier, Identifier, LiteralString,
-    LocalIdentifier, Method, Node, PartialArgument, PartialArgumentList, Program, Property,
-    TraitUse, TraitUseAdaptation, TraitUseMethodReference, TraitUseSpecification, TriviaKind, Use,
-    UseItem, UseItems, UseType, Variable,
+    ClassLikeMemberSelector, Expression, FullyQualifiedIdentifier, Identifier, LocalIdentifier,
+    Method, Node, PartialArgument, PartialArgumentList, Program, Property, TraitUse,
+    TraitUseAdaptation, TraitUseMethodReference, TraitUseSpecification, TriviaKind, Use, UseItem,
+    UseItems, UseType, Variable,
 };
 
 use super::documented::{Documented, Named, documented};
 use super::target::{Member, MemberKind, Reach, Target, receivers, short};
-use super::variables::{braced_name, string_content};
+use super::variables::braced_name;
+use crate::framework::Framework;
 use crate::index::{Index, is_word_byte};
-use crate::infer::{Observer, Symbol, analyze};
+use crate::infer::{Mention, Observer, Symbol, analyze};
 use crate::names::{NameScope, text, variable_name, written};
 use crate::parse::TextRange;
 use crate::types::Type;
@@ -45,9 +46,10 @@ pub(crate) struct Hits {
 
 /// 推論の答え。
 #[derive(Default)]
-struct Answers {
+pub(super) struct Answers {
     types: HashMap<TextRange, Type>,
-    symbols: HashMap<TextRange, Symbol>,
+    pub symbols: HashMap<TextRange, Symbol>,
+    pub mentions: Vec<(TextRange, Mention)>,
 }
 
 impl Observer for Answers {
@@ -59,6 +61,10 @@ impl Observer for Answers {
         if let Some(symbol) = symbol {
             self.symbols.insert(range, symbol.clone());
         }
+    }
+
+    fn mention(&mut self, range: TextRange, mention: &Mention) {
+        self.mentions.push((range, mention.clone()));
     }
 }
 
@@ -74,6 +80,7 @@ pub(crate) fn scan(
     let mut scanner = Scanner {
         source: program.source_text,
         index,
+        framework: Framework::of(index),
         answers: &answers,
         target,
         new_name,
@@ -92,27 +99,28 @@ pub(crate) fn scan(
 
 /// 名前空間 1 つの中の、名前の解決。
 #[derive(Default)]
-struct Block {
+pub(super) struct Block {
     start: u32,
-    names: NameScope,
+    pub names: NameScope,
     /// 探す記号に `as` で付けた別名。
     aliases: Vec<String>,
 }
 
-struct Scanner<'a> {
-    source: &'a [u8],
-    index: &'a Index,
-    answers: &'a Answers,
-    target: &'a Target,
+pub(super) struct Scanner<'a> {
+    pub source: &'a [u8],
+    pub index: &'a Index,
+    pub framework: Framework<'a>,
+    pub answers: &'a Answers,
+    pub target: &'a Target,
     new_name: Option<&'a str>,
-    block: Block,
+    pub block: Block,
     /// 読み終えた名前空間。
     blocks: Vec<Block>,
     /// 囲んでいる無名クラスの、直接の祖先の名前。
     anonymous: Vec<Vec<String>>,
     /// 探す名前を含む文字列の、中身の範囲。ソースの順。
-    strings: Vec<TextRange>,
-    hits: Hits,
+    pub strings: Vec<TextRange>,
+    pub hits: Hits,
 }
 
 /// メンバーの使い方。
@@ -152,6 +160,8 @@ impl Scanner<'_> {
             // 定数の名前は、クラスの名前ではない。
             Node::ConstantAccess(constant) => return self.constant(&constant.name),
             Node::LiteralString(string) => self.string(string),
+            Node::Array(array) => self.callable(array.elements.as_slice()),
+            Node::LegacyArray(array) => self.callable(array.elements.as_slice()),
             // `"${name}"` の名前は、クラスの名前ではない。
             Node::IndirectVariable(variable) if braced_name(variable).is_some() => {
                 if let Expression::ArrayAccess(access) = variable.expression {
@@ -167,6 +177,7 @@ impl Scanner<'_> {
                 });
             }
             Node::Instantiation(new) => {
+                self.reflected(new);
                 let names = new.argument_list.iter().flat_map(named);
                 self.passed(names, CONSTRUCTOR, |this, member| match new.class {
                     // 推論が評価しない場所でも、書かれたクラスの名前は分かる。
@@ -179,6 +190,7 @@ impl Scanner<'_> {
             }
             Node::FunctionCall(call) => {
                 self.function(call.function, named(&call.argument_list));
+                self.named_in_call(call);
                 self.visit(Node::ArgumentList(&call.argument_list));
                 return;
             }
@@ -196,7 +208,7 @@ impl Scanner<'_> {
         self.blocks.push(std::mem::take(&mut self.block));
     }
 
-    fn found(&mut self, range: TextRange, reach: Reach) {
+    pub fn found(&mut self, range: TextRange, reach: Reach) {
         match reach {
             Reach::Certain => self.hits.references.push(range),
             Reach::Maybe => self.hits.maybe.push(range),
@@ -662,14 +674,14 @@ impl Scanner<'_> {
         }
     }
 
-    fn reach_type(&self, member: &Member, value: TextRange, kind: MemberKind) -> Reach {
+    pub fn reach_type(&self, member: &Member, value: TextRange, kind: MemberKind) -> Reach {
         let classes = self.answers.types.get(&value).and_then(receivers);
         classes.map_or(Reach::Maybe, |classes| {
             Reach::any(classes.iter().map(|class| self.reach(member, class, kind)))
         })
     }
 
-    fn reach(&self, member: &Member, class: &str, kind: MemberKind) -> Reach {
+    pub fn reach(&self, member: &Member, class: &str, kind: MemberKind) -> Reach {
         match self.anonymous.last() {
             Some(ancestors) if class == ANONYMOUS => {
                 let each = ancestors
@@ -677,7 +689,17 @@ impl Scanner<'_> {
                     .map(|class| self.reach(member, class, kind));
                 strongest(each)
             }
-            _ => member.reach(self.index, class, kind),
+            _ => match member.reach(self.index, class, kind) {
+                // 宣言のない名前は、包んだものに渡される。
+                Reach::Not if kind.owner(self.index, class, &member.name).is_none() => {
+                    match self.framework.wrapped(class) {
+                        Some(Some(wrapped)) => member.reach(self.index, &wrapped, kind),
+                        Some(None) => Reach::Maybe,
+                        None => Reach::Not,
+                    }
+                }
+                reach => reach,
+            },
         }
     }
 
@@ -790,75 +812,10 @@ impl Scanner<'_> {
             }
         }
     }
-
-    // 文字列。
-
-    /// 推論がメソッドの名前と分かった文字列は、確かな参照か、別のもの。
-    fn known_strings(&mut self) {
-        let Target::Member(member) = self.target else {
-            return;
-        };
-        if self.strings.is_empty() {
-            return;
-        }
-        for (range, symbol) in &self.answers.symbols {
-            let after = self.strings.partition_point(|s| s.start <= range.start);
-            let string = after.checked_sub(1).map(|at| self.strings[at]);
-            let length = (range.end - range.start) as usize;
-            if length != member.name.len() || string.is_none_or(|s| range.end > s.end) {
-                continue;
-            }
-            self.hits.maybe.retain(|maybe| maybe != range);
-            if member.is(symbol) {
-                self.hits.references.push(*range);
-            }
-        }
-    }
-
-    /// 文字列は、名前として使われるか分からないので、確かな参照とはしない。
-    fn string(&mut self, string: &LiteralString) {
-        let Some((content, range)) = string_content(string) else {
-            return;
-        };
-        let value = text(string.value.unwrap_or(content));
-        if mentions(value.as_bytes(), self.target.name()) {
-            self.strings.push(range);
-        }
-        // `Foo::bar` と `Foo@bar`。
-        let split = value.split_once("::").or_else(|| value.split_once('@'));
-        let class = split.map_or(&*value, |(class, _)| class);
-        let class = class.trim_start_matches('\\');
-        let name = self.target.name();
-        let end = match self.target {
-            Target::Class(full) if full.eq_ignore_ascii_case(class) => {
-                let member = split.map_or(0, |(class, _)| value.len() - class.len());
-                content.len().checked_sub(member)
-            }
-            Target::Function(_) | Target::GlobalConstant(_)
-                if self.target.is_named(class) && split.is_none() =>
-            {
-                Some(content.len())
-            }
-            Target::Member(member) => {
-                let written = split.map_or(&*value, |(_, name)| name.trim_start_matches('$'));
-                let unrelated =
-                    split.is_some_and(|_| self.reach(member, class, member.kind) == Reach::Not);
-                // 定数の名前だけを書いた文字列は、定数を指さない。
-                let alone = member.kind == MemberKind::Constant && split.is_none();
-                (member.kind.same_name(&member.name, written) && !unrelated && !alone)
-                    .then_some(content.len())
-            }
-            _ => None,
-        };
-        if let Some(start) = end.and_then(|end| end.checked_sub(name.len())) {
-            let start = range.start as usize + start;
-            self.hits.maybe.push(TextRange::at(start, name.len()));
-        }
-    }
 }
 
 /// `text` に `word` があるか。大文字と小文字は区別しない。
-fn mentions(text: &[u8], word: &str) -> bool {
+pub(super) fn mentions(text: &[u8], word: &str) -> bool {
     let mut windows = text.windows(word.len());
     windows.any(|window| window.eq_ignore_ascii_case(word.as_bytes()))
 }

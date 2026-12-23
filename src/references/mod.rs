@@ -7,6 +7,7 @@
 
 mod documented;
 mod scan;
+mod strings;
 mod target;
 mod variables;
 

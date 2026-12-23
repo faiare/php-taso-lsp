@@ -3,6 +3,7 @@
 use App\Http\Controllers\DraftController;
 use App\Http\Controllers\PostController;
 //                       ^^^^^^^^^^^^^^ def: App\Http\Controllers\PostController
+use App\Http\Controllers\ResourceController;
 use Illuminate\Support\Facades\Route;
 
 Route::get('/posts', [PostController::class, 'index']);
@@ -23,4 +24,9 @@ Route::controller(DraftController::class)->prefix('drafts')->group(function () {
     //               ^^^^^^ def(laravel): App\Http\Controllers\DraftController::latest
     Route::middleware('api')->get('/{words}', 'titled');
     //                                         ^^^^^^ def(laravel): App\Http\Controllers\DraftController::titled
+});
+Route::controller(ResourceController::class)->prefix('resources')->group(function () {
+    Route::get('/posts/{post}', 'post');
+    Route::get('/drafts/{draft}', 'draft');
+    Route::get('/summaries/{id}', 'digest');
 });

@@ -594,13 +594,13 @@ fn strings_are_found_and_renamed() {
     let tag = find(&project, &path, &name("Tag")).unwrap();
     assert_eq!(order(&tag.declarations), [2]);
     assert_eq!(order(&tag.references), [1, 5, 7]);
-    // 値の `'name'` と、相手の分からないもの。
-    assert_eq!(order(&tag.maybe), [6, 8]);
+    // 相手の分からないもの。値の `'name'`（6）は、名前ではない。
+    assert_eq!(order(&tag.maybe), [8]);
     let item = find(&project, &path, &name("Item")).unwrap();
     assert_eq!(order(&item.references), [3]);
-    assert_eq!(order(&item.maybe), [6, 8]);
+    assert_eq!(order(&item.maybe), [8]);
 
     let renamed = rename(&project, &path, &name("Tag"), "title").unwrap();
     assert_eq!(order(&renamed.edits), [1, 2, 5, 7]);
-    assert_eq!(order(&renamed.maybe), [6, 8]);
+    assert_eq!(order(&renamed.maybe), [8]);
 }

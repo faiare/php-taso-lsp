@@ -131,9 +131,9 @@ impl Visitor<'_> {
     /// フレームワークが名前として読む、クラス `name` の属性などの文字列。
     fn strings(&mut self, name: &str, attributes: &[AttributeList], members: &[ClassLikeMember]) {
         let framework = self.framework;
-        for (range, symbol) in framework.names_in_class(name, attributes, members, &self.names) {
-            self.observer.reference(range, Some(&symbol));
-        }
+        framework
+            .names_in_class(name, attributes, members, &self.names)
+            .report(self.observer);
     }
 
     /// クラスの中。`name` と `extends` は、そのクラスのもの。

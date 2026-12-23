@@ -289,3 +289,26 @@ fn answered(index: &Index, receiver: &str, item: &Item) -> Result<(), String> {
         _ => Ok(()),
     }
 }
+
+#[test]
+fn resources_offer_the_members_of_what_they_wrap() {
+    let mut index = index();
+    let resource = |code: &str| {
+        format!(
+            "class R extends \\Illuminate\\Http\\Resources\\Json\\JsonResource {{ function own() {{ {code} }} }}
+            function f(\\App\\Models\\Draft $draft) {{ return new R($draft); }}"
+        )
+    };
+    for object in ["$this", "$this->resource", "(new R(1))"] {
+        let items = offered(&mut index, &resource(&format!("{object}-><>")));
+        let properties = labels(&items, ItemKind::Property);
+        for name in ["notes", "short_title", "body_length", "status"] {
+            assert!(properties.contains(&name), "{object}->{name}");
+        }
+        let methods = labels(&items, ItemKind::Method);
+        for name in ["notes", "titled", "save"] {
+            assert!(methods.contains(&name), "{object}->{name}()");
+        }
+        assert_eq!(methods.contains(&"own"), object != "$this->resource");
+    }
+}

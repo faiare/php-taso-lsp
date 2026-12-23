@@ -7,6 +7,7 @@ mod hierarchy;
 mod listing;
 mod members;
 mod narrow;
+mod passed;
 mod templates;
 mod words;
 
@@ -275,6 +276,7 @@ pub struct Index {
     classes: HashMap<Box<str>, Vec<Location>>,
     functions: HashMap<Box<str>, Vec<Location>>,
     children: hierarchy::Children,
+    makers: passed::Makers,
     constants: HashMap<Box<str>, Vec<Location>>,
     php: Arc<Php>,
 }
@@ -335,6 +337,7 @@ impl Index {
             add(&mut self.constants, name, Location { file, position });
         }
         self.children.add(file, &summary);
+        self.makers.add(file, &summary);
         self.files[file] = Some((path, Arc::new(summary)));
     }
 
@@ -363,6 +366,7 @@ impl Index {
             drop_file(&mut self.constants, &constant_key(&constant.name), file);
         }
         self.children.forget(file, &summary);
+        self.makers.forget(file, &summary);
     }
 
     #[must_use]

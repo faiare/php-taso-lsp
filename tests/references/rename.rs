@@ -212,7 +212,7 @@ fn properties_and_constants_are_renamed_with_their_redeclarations() {
         "renamed",
         &[(
             "a.php",
-            "<?php class P { protected static $«x»; } class C extends P { protected static $‹x› = 1; function f() { static::$‹x›; parent::$‹x›; self::X; } } ['{?x?}' => 1];",
+            "<?php class P { protected static $«x»; } class C extends P { protected static $‹x› = 1; function f() { static::$‹x›; parent::$‹x›; self::X; } } ['x' => 1];",
         )],
     );
     check(
