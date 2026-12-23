@@ -770,13 +770,22 @@ impl<'a> Rewriter<'a> {
                     statement: Some(statement),
                     ..
                 }) if self.namespace.is_empty() => gone.push(*statement),
+                Some(Declared {
+                    name: Some(name), ..
+                }) if !self.namespace.is_empty() => {
+                    let namespace = self.namespace.clone();
+                    self.replace(*name, &namespace);
+                }
+                // `namespace App {` と `namespace {`。
                 Some(Declared { keyword, name, .. }) => {
                     let after = TextRange {
                         start: keyword.end,
                         end: name.map_or(keyword.end, |name| name.end),
                     };
-                    let space = if self.namespace.is_empty() { "" } else { " " };
-                    let text = format!("{space}{}", self.namespace);
+                    let text = match &*self.namespace {
+                        "" => String::new(),
+                        namespace => format!(" {namespace}"),
+                    };
                     self.replace(after, &text);
                 }
             }

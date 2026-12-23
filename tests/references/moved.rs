@@ -78,6 +78,10 @@ impl Outcome {
 }
 
 fn move_files(moves: &[(&str, &str)], files: &[(&str, &str)]) -> Outcome {
+    move_files_of(COMPOSER, moves, files)
+}
+
+fn move_files_of(composer: &str, moves: &[(&str, &str)], files: &[(&str, &str)]) -> Outcome {
     let mut sources = BTreeMap::new();
     for (path, source) in files {
         sources.insert(root(path), (*source).to_owned());
@@ -88,7 +92,7 @@ fn move_files(moves: &[(&str, &str)], files: &[(&str, &str)]) -> Outcome {
         .project(|project| {
             let read = |path: &Path| {
                 if path == root("composer.json") {
-                    return Some(COMPOSER.as_bytes().to_vec());
+                    return Some(composer.as_bytes().to_vec());
                 }
                 (project.read)(path)
             };
@@ -405,6 +409,55 @@ fn every_declaration_in_the_namespace_moves() {
         .is(
             "a.php",
             "<?php\nuse Lib\\Extra;\nuse function Lib\\run;\nuse const Lib\\X;\nnew Extra; run(); X;\n",
+        );
+    assert_eq!(outcome.kept(), []);
+}
+
+/// 前置きが空なら、名前空間のないクラスにもなる。
+#[test]
+fn a_namespace_can_be_added_and_removed() {
+    let composer = r#"{"autoload": {"psr-4": {"": "src/"}}}"#;
+    let files = [
+        (
+            "src/A/Foo.php",
+            "<?php\n\nnamespace A;\n\nuse Countable;\n\nclass Foo extends Near implements Countable {}\n",
+        ),
+        (
+            "src/A/Bar.php",
+            "<?php\nnamespace A {\n    class Bar extends Near {}\n}\n",
+        ),
+        ("src/A/Near.php", "<?php\nnamespace A;\nclass Near {}\n"),
+        (
+            "src/Baz.php",
+            "<?php\nnamespace {\n    class Baz extends ArrayObject {}\n}\n",
+        ),
+        (
+            "a.php",
+            "<?php\nnamespace A;\nnew Foo; new Bar; new \\Baz;\n",
+        ),
+    ];
+    let moves = [
+        ("src/A/Foo.php", "src/Foo.php"),
+        ("src/A/Bar.php", "src/Bar.php"),
+        ("src/Baz.php", "src/A/Baz.php"),
+    ];
+    let outcome = move_files_of(composer, &moves, &files);
+    outcome
+        .is(
+            "src/A/Foo.php",
+            "<?php\n\nuse A\\Near;\n\nclass Foo extends Near implements Countable {}\n",
+        )
+        .is(
+            "src/A/Bar.php",
+            "<?php\nnamespace {\n\nuse A\\Near;\n\n    class Bar extends Near {}\n}\n",
+        )
+        .is(
+            "src/Baz.php",
+            "<?php\nnamespace A {\n\nuse ArrayObject;\n\n    class Baz extends ArrayObject {}\n}\n",
+        )
+        .is(
+            "a.php",
+            "<?php\nnamespace A;\n\nuse Bar;\nuse Foo;\n\nnew Foo; new Bar; new \\A\\Baz;\n",
         );
     assert_eq!(outcome.kept(), []);
 }
