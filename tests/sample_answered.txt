@@ -32,7 +32,22 @@ app/Http/Controllers/PostController.php:49 create def: Illuminate\Database\Eloqu
 app/Http/Controllers/PostController.php:55 publish decl: App\Http\Controllers\PostController::publish
 app/Http/Controllers/PostController.php:58 run def: App\Services\PostPublisher::run
 app/Http/Controllers/PostController.php:61 summary none: 
+app/Http/Controllers/ResourceController.php:16 comments def: App\Models\Post::comments
+app/Http/Controllers/ResourceController.php:27 comments def: App\Models\Post::comments
 app/Http/Requests/StorePostRequest.php:13 title none: 
+app/Http/Resources/DraftResource.php:14 $draft type: App\Models\Draft
+app/Http/Resources/DraftResource.php:18 short_title def: App\Models\Draft::getShortTitleAttribute
+app/Http/Resources/DraftResource.php:20 body_length def: App\Models\Draft::bodyLength
+app/Http/Resources/PostResource.php:16 $post type: App\Models\Post
+app/Http/Resources/PostResource.php:18 $author type: App\Models\User|null
+app/Http/Resources/PostResource.php:19 author def: App\Models\Post::author
+app/Http/Resources/PostResource.php:23 title none: 
+app/Http/Resources/PostResource.php:26 author def: App\Models\Post::author
+app/Http/Resources/PostResource.php:28 comments def: App\Models\Post::comments
+app/Http/Resources/PostResource.php:30 comments def: App\Models\Post::comments
+app/Http/Resources/PostResource.php:32 comments def: App\Models\Post::comments
+app/Http/Resources/SummaryResource.php:14 comments maybe: App\Models\Post::comments
+app/Http/Resources/SummaryResource.php:15 comments maybe: App\Models\Post::comments
 app/Mail/Message.php:16 $title def: @title
 app/Mail/Message.php:17 $title type: string
 app/Mail/Message.php:21 summary decl: App\Mail\Message::summary
@@ -198,18 +213,18 @@ database/factories/PostFactory.php:33 Published def: App\Enums\PostStatus::Publi
 database/factories/PostFactory.php:6 PostStatus def: App\Enums\PostStatus
 database/migrations/2026_01_01_000000_create_tables.php:22 title none: 
 database/migrations/2026_01_01_000000_create_tables.php:29 comments none: 
-routes/api.php:10 get def: Illuminate\Routing\Router::get
-routes/api.php:11 PostController def: App\Http\Controllers\PostController
-routes/api.php:12 index def: App\Http\Controllers\PostController::index
-routes/api.php:14 PostController def: App\Http\Controllers\PostController
-routes/api.php:16 PostController def: App\Http\Controllers\PostController
-routes/api.php:17 show def: App\Http\Controllers\PostController::show
-routes/api.php:19 PostController def: App\Http\Controllers\PostController
-routes/api.php:20 publish def: App\Http\Controllers\PostController::publish
-routes/api.php:23 latest def: App\Http\Controllers\DraftController::latest
-routes/api.php:25 titled def: App\Http\Controllers\DraftController::titled
+routes/api.php:10 Route def: Illuminate\Support\Facades\Route
+routes/api.php:11 get def: Illuminate\Routing\Router::get
+routes/api.php:12 PostController def: App\Http\Controllers\PostController
+routes/api.php:13 index def: App\Http\Controllers\PostController::index
+routes/api.php:15 PostController def: App\Http\Controllers\PostController
+routes/api.php:17 PostController def: App\Http\Controllers\PostController
+routes/api.php:18 show def: App\Http\Controllers\PostController::show
+routes/api.php:20 PostController def: App\Http\Controllers\PostController
+routes/api.php:21 publish def: App\Http\Controllers\PostController::publish
+routes/api.php:24 latest def: App\Http\Controllers\DraftController::latest
+routes/api.php:26 titled def: App\Http\Controllers\DraftController::titled
 routes/api.php:5 PostController def: App\Http\Controllers\PostController
-routes/api.php:9 Route def: Illuminate\Support\Facades\Route
 src/Command/ExportBooksCommand.php:13 AsCommand def: Symfony\Component\Console\Attribute\AsCommand
 src/Command/ExportBooksCommand.php:23 $io type: Symfony\Component\Console\Style\SymfonyStyle
 src/Command/ExportBooksCommand.php:24 writeln def: Symfony\Component\Console\Style\SymfonyStyle::writeln

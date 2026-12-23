@@ -10,7 +10,7 @@ use std::{env, fs};
 
 use mago_allocator::LocalArena;
 use php_taso_lsp::index::FileSummary;
-use php_taso_lsp::infer::{Observer, Symbol, analyze};
+use php_taso_lsp::infer::{Mention, Observer, Symbol, analyze};
 use php_taso_lsp::parse::{TextRange, parse};
 use php_taso_lsp::project::{index_directory, php_files};
 use php_taso_lsp::types::Type;
@@ -42,6 +42,10 @@ impl Observer for Answers {
 
     fn reference(&mut self, range: TextRange, symbol: Option<&Symbol>) {
         self.symbols.insert(range.start as usize, symbol.cloned());
+    }
+
+    fn mention(&mut self, range: TextRange, _: &Mention) {
+        self.symbols.entry(range.start as usize).or_insert(None);
     }
 }
 

@@ -111,18 +111,27 @@ impl<'a> Laravel<'a> {
         }
         let mut object = Type::class(given);
         for name in before {
-            object = self.stays((given, name), &object)?;
+            object = self.after((given, name), &object)?;
         }
-        let takes: &[&str] = if passed.many { &TAKES_MANY } else { &TAKES_ONE };
-        let found = self.called(&object, last)?;
-        let takes = takes.contains(&&*last.to_lowercase())
-            && found.found.owner.name.starts_with("Illuminate\\Database\\");
-        let stays = || {
-            let object = self.stays((given, last), &object)?;
-            let is_model = object.class_name() == Some(given);
-            (is_model && !passed.many).then_some(())
-        };
-        (takes || stays().is_some()).then(|| given.clone())
+        if passed.many {
+            return self
+                .takes(&TAKES_MANY, &object, last)
+                .then(|| given.clone());
+        }
+        let value = self.after((given, last), &object)?;
+        (value.class_name() == Some(given)).then(|| given.clone())
+    }
+
+    /// `object` の `name` が、クエリの結果を取り出すメソッドのうちの `methods` か。
+    fn takes(&self, methods: &[&str], object: &Type, name: &str) -> bool {
+        methods.contains(&&*name.to_lowercase())
+            && self.called(object, name).is_some_and(|method| {
+                method
+                    .found
+                    .owner
+                    .name
+                    .starts_with("Illuminate\\Database\\")
+            })
     }
 
     fn called(&self, object: &Type, name: &str) -> Option<Method<'a>> {
@@ -131,8 +140,11 @@ impl<'a> Laravel<'a> {
         self.method((class, name), object, None, found)
     }
 
-    /// `object` の `name` を呼んだものも、`model` かそのクエリなら、その型。
-    fn stays(&self, (model, name): (&Arc<str>, &str), object: &Type) -> Option<Type> {
+    /// `object` の `name` を呼んだものが、`model` かそのクエリなら、その型。
+    fn after(&self, (model, name): (&Arc<str>, &str), object: &Type) -> Option<Type> {
+        if self.takes(&TAKES_ONE, object, name) {
+            return Some(Type::class(model));
+        }
         let method = self.called(object, name)?;
         let returned = method.returned.unwrap_or(method.found.r#type);
         let returned = returned.bind(object, object);

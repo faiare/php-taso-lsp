@@ -1,3 +1,8 @@
+laravel/app/Http/Resources/CommentResource.php:13 プロパティ body
+laravel/app/Http/Resources/PostResource.php:22 プロパティ title
+laravel/app/Http/Resources/PostResource.php:24 プロパティ name
+laravel/app/Http/Resources/SummaryResource.php:13 プロパティ comments
+laravel/app/Http/Resources/SummaryResource.php:13 メソッド count
 laravel/app/Models/Draft.php:38 プロパティ body
 laravel/app/Models/Draft.php:45 プロパティ body
 laravel/app/Models/Post.php:61 プロパティ slug

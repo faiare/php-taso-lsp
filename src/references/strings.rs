@@ -90,8 +90,8 @@ impl Scanner<'_> {
         let end = match (self.target, split) {
             (Target::Class(full), _)
                 if full.eq_ignore_ascii_case(class)
-                    // 名前空間のない名前は、ふつうの単語と見分けられない。
-                    && (full.contains('\\') || split.is_some()) =>
+                    // 名前空間のない名前は、小文字で書くと、ふつうの単語と見分けられない。
+                    && (full.contains('\\') || split.is_some() || full == class) =>
             {
                 let member = split.map_or(0, |(class, _)| value.len() - class.len());
                 content.len().checked_sub(member)
@@ -161,14 +161,6 @@ impl Scanner<'_> {
                 }
                 Target::GlobalConstant(_) => ["defined", "constant"].contains(&&*called.name),
                 // `define` の文字列は宣言。
-                Target::Class(_) => [
-                    "class_exists",
-                    "interface_exists",
-                    "enum_exists",
-                    "is_a",
-                    "is_subclass_of",
-                ]
-                .contains(&&*called.name),
                 _ => false,
             };
             if is_name

@@ -618,3 +618,156 @@ fn helpers_depend_on_their_arguments() {
         ],
     );
 }
+
+/// 関係の名前は、入れ子の配列・クラスのプロパティ・分からない相手でも読むこと。
+#[test]
+fn relation_names_are_read_wherever_laravel_takes_them() {
+    points(
+        &[(
+            APP,
+            r"use App\Models\Post; use Illuminate\Database\Eloquent\{Builder, Model};
+            class T extends Model {
+                protected $with = ['‹notes›']; protected $touches = ['‹none›']; protected $appends = ['‹long_name›'];
+                public function notes() { return $this->hasMany(Post::class); }
+                public function getLongNameAttribute(): string { return ''; }
+                public function setCodeAttribute($code) {}
+            }
+            function f(T $t, Post $p) {
+                T::with(['‹notes›' => ['‹author›', 'comments' => fn ($q) => $q]]);
+                $t->relationLoaded('‹notes›'); $t->append('‹long_name›'); T::get()->pluck('‹notes›');
+                T::where('‹long_name›', 1); T::create(['‹code›' => 1, '‹long_name›' => 2]); trans('‹notes›');
+                ['‹notes›' => 1]; view('‹notes›', ['‹notes›' => $t]);
+            }",
+        )],
+        &[
+            r"T::notes",
+            "-",
+            r"T::getLongNameAttribute",
+            r"T::notes",
+            r"App\Models\Post::author",
+            r"T::notes",
+            r"T::getLongNameAttribute",
+            r"T::notes",
+            "-",
+            r"T::setCodeAttribute",
+            "-",
+            "-",
+            "-",
+            "-",
+            "-",
+        ],
+    );
+}
+
+const RESOURCE: &str =
+    r"use App\Models\{Post, User, Draft}; use Illuminate\Http\Resources\Json\JsonResource;";
+
+/// API リソースの包むものは、書かれた型か、渡している値から決め、食い違えば答えないこと。
+#[test]
+fn resources_know_what_they_wrap() {
+    let shown = |code: &str| tried(&[(APP, &format!("{RESOURCE} {code}"))]).types;
+    let wrapped = |code: &str| {
+        let mut types = shown(&format!(
+            "{code} class R extends JsonResource {{ function f() {{ show($this->resource); }} }}"
+        ));
+        assert_eq!(types.len(), 1);
+        types.remove(0)
+    };
+    let post = r"App\Models\Post";
+    assert_eq!(wrapped("function f(Post $p) { return new R($p); }"), post);
+    assert_eq!(
+        wrapped("function f(?Post $p) { return R::make($p); }"),
+        post
+    );
+    assert_eq!(
+        wrapped("function f() { return R::collection(Post::where('a', 1)->get()); }"),
+        post
+    );
+    assert_eq!(
+        wrapped("function f() { $p = Post::findOrFail(1); return new R($p->load('author')); }"),
+        post
+    );
+    assert_eq!(
+        wrapped("class P extends Post { function f() { return new R($this); } }"),
+        "P"
+    );
+    // どちらも渡すなら、決まらない。名前が合うだけでも決めない。
+    let unknown = wrapped("function f(Post $p, User $u) { new R($p); new R($u); }");
+    assert_eq!(unknown, "mixed");
+    assert_eq!(wrapped(""), "mixed");
+    // 何度も入れた変数は、どちらか分からない。
+    assert_eq!(
+        wrapped("function f(Post $p, $x) { $p = $x; return new R($p); }"),
+        "mixed"
+    );
+    // 書いた型が優先し、親のクラスにも通じる。
+    let documented = [
+        "/** @mixin Post */ class R extends JsonResource { function f() { show($this->resource, $this->author); } }",
+        "/** @property Post $resource */ class R extends JsonResource { function f() { show($this->resource, $this->author); } }",
+        "/** @mixin Post */ class B extends JsonResource {} class R extends B { function f() { show($this->resource, $this->author); } }",
+        "class R extends JsonResource { function __construct(Post $resource) {} function f() { show($this->resource, $this->author); } }",
+    ];
+    for code in documented {
+        assert_eq!(shown(code), [post, r"?App\Models\User"], "{code}");
+    }
+}
+
+#[test]
+fn resources_pass_unknown_members_to_what_they_wrap() {
+    points(
+        &[(
+            APP,
+            &format!(
+                "{RESOURCE} /** @mixin Draft */ class R extends JsonResource {{
+                    function own() {{}}
+                    function f() {{
+                        $this->‹notes›; $this->resource->‹notes›; $this->‹notes›(); $this->‹own›(); $this->‹short_title›;
+                        $this->whenLoaded('‹notes›'); $this->whenHas('‹short_title›'); $this->‹none›; $this->‹resolve›();
+                    }}
+                }}"
+            ),
+        )],
+        &[
+            r"App\Models\Draft::notes",
+            r"App\Models\Draft::notes",
+            r"App\Models\Draft::notes",
+            r"R::own",
+            r"App\Models\Draft::getShortTitleAttribute",
+            r"App\Models\Draft::notes",
+            r"App\Models\Draft::getShortTitleAttribute",
+            "?",
+            r"Illuminate\Http\Resources\Json\JsonResource::resolve",
+        ],
+    );
+}
+
+/// 包んだモデルの関係を改名すると、リソースの中も書き換わること。
+#[test]
+fn renaming_a_relation_edits_the_resources() {
+    let index = index_directory(&root()).unwrap();
+    let cancelled = AtomicBool::new(false);
+    let project = Project {
+        index: &index,
+        root: &root(),
+        read: &|path| std::fs::read(path).ok(),
+        cancelled: &cancelled,
+    };
+    let comments = Symbol::Method {
+        class: r"App\Models\Post".into(),
+        name: "comments".into(),
+    };
+    let renamed = rename(
+        &project,
+        &root().join("app/Models/Post.php"),
+        &comments,
+        "replies",
+    )
+    .unwrap();
+    let count = |places: &[php_taso_lsp::references::Location], file: &str| {
+        let path = root().join("app/Http/Resources").join(file);
+        places.iter().filter(|place| place.path == path).count()
+    };
+    assert_eq!(count(&renamed.edits, "PostResource.php"), 3);
+    assert_eq!(count(&renamed.maybe, "SummaryResource.php"), 2);
+    assert_eq!(count(&renamed.edits, "SummaryResource.php"), 0);
+}

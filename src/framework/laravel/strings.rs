@@ -329,15 +329,45 @@ impl Laravel<'_> {
         let controller = if [MIDDLEWARE_OPTIONS, MIDDLEWARE].contains(&&**class) {
             from.map(str::to_owned)
         } else if REGISTRATIONS.contains(&&**class) {
-            registered(call, names)
+            registered(call).and_then(|class| match class {
+                Expression::Literal(Literal::String(class)) => Some(content(class)?.0),
+                class => class_constant(class, names),
+            })
         } else {
             None
         };
-        if let Some(controller) = controller {
-            for string in arguments(call, All).flat_map(strings) {
+        let Some(controller) = controller else {
+            return;
+        };
+        let known = self.index.class(&controller).is_some();
+        let shortened = if known {
+            Vec::new()
+        } else {
+            self.ending_with(&controller)
+        };
+        for string in arguments(call, All).flat_map(strings) {
+            if known {
                 self.action_in(string, &controller, written);
+            } else if let Some((method, start)) = content(string) {
+                let range = TextRange::at(start, method.len());
+                for class in &shortened {
+                    written.mention(range, Role::Action, Some(class));
+                }
             }
         }
+    }
+
+    /// 設定で決めた名前空間を省いて書いた `written` の、もとのクラスかもしれないもの。
+    fn ending_with(&self, written: &str) -> Vec<Arc<str>> {
+        let short = written.rsplit('\\').next().unwrap_or(written);
+        let suffix = format!("\\{}", written.to_ascii_lowercase());
+        let files = self.index.files_with(short);
+        let classes = files.filter_map(|path| self.index.file(path));
+        let classes = classes
+            .flat_map(|file| &file.classes)
+            .map(|class| &class.name);
+        let found = classes.filter(|name| name.to_ascii_lowercase().ends_with(&suffix));
+        found.cloned().collect()
     }
 
     /// クラスのプロパティの初期値と、属性の引数。
@@ -597,14 +627,31 @@ impl Laravel<'_> {
             return;
         };
         let joined = name.replace('_', "");
-        let method = self.declared(model, &format!("{prefix}{joined}Attribute"));
-        let method = method.filter(|method| !self.is_built_in(method));
-        let method = method.or_else(|| {
-            let method = self.declared(model, &joined)?;
-            attribute(&method).is_some().then_some(method)
-        });
+        let method = self
+            .own_method(model, &format!("{prefix}{joined}Attribute"))
+            .or_else(|| {
+                let method = self.own_method(model, &joined)?;
+                attribute(&method).is_some().then_some(method)
+            });
         if let Some(method) = method {
             written.found.push((range, symbol(&method)));
+        }
+    }
+
+    /// `Model` より手前で宣言したメソッド。
+    ///
+    /// `Model` のトレイトは多いので、列の名前のたびにたどらないように、先に手前だけを調べる。
+    fn own_method(&self, model: &str, name: &str) -> Option<Found<'_, Function>> {
+        let lineage = self.index.lineage(self.index.class(model)?);
+        let mut own = lineage.take_while(|(class, _)| *class.name != *MODEL);
+        let is_own = own.any(|(class, _)| {
+            let mut methods = class.methods.iter();
+            methods.any(|method| method.name.eq_ignore_ascii_case(name))
+        });
+        if is_own {
+            self.declared(model, name)
+        } else {
+            None
         }
     }
 
@@ -670,16 +717,16 @@ fn keys<'a>(value: &'a Expression<'a>, with_values: bool) -> Vec<&'a LiteralStri
     strings.collect()
 }
 
-/// `Route::resource('posts', PostController::class)->only(...)` のコントローラー。
-fn registered(call: &Call, names: &NameScope) -> Option<String> {
+/// `Route::resource('posts', PostController::class)->only(...)` の、コントローラーを書いた引数。
+fn registered<'a>(call: &'a Call<'a>) -> Option<&'a Expression<'a>> {
     if let Some(name) = method_name(call)
         && ["resource", "apiresource", "singleton", "apisingleton"].contains(&&*name.to_lowercase())
     {
-        return class_constant(arguments(call, Only(1)).next()?, names);
+        return arguments(call, Only(1)).next();
     }
     match call {
         Call::Method(call) => match call.object {
-            Expression::Call(call) => registered(call, names),
+            Expression::Call(call) => registered(call),
             _ => None,
         },
         _ => None,
