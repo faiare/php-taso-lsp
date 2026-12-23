@@ -377,7 +377,7 @@ impl Index {
     }
 
     /// 自身・トレイト・親・インターフェースの順の、クラスと、その中の `self` の指すクラス。
-    pub(super) fn lineage<'a>(
+    pub(crate) fn lineage<'a>(
         &'a self,
         class: &'a Class,
     ) -> impl Iterator<Item = (&'a Class, &'a Arc<str>)> {

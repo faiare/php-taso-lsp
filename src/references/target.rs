@@ -263,7 +263,12 @@ impl Member {
             Symbol::Constant { class, name } => (MemberKind::Constant, class, name),
             _ => return false,
         };
-        self.kind == kind && kind.same_name(&self.declared, name) && self.owned_by(class)
+        self.kind == kind && self.is_declared_as(name) && self.owned_by(class)
+    }
+
+    /// 宣言の名前が `name` か。
+    pub(crate) fn is_declared_as(&self, name: &str) -> bool {
+        self.kind.same_name(&self.declared, name)
     }
 
     /// 宣言の名前で書いたもの。

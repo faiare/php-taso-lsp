@@ -123,7 +123,9 @@ impl Analyzer<'_> {
                 let object = self.expression(call.object);
                 self.method(&object, None, &call.method)
             }
-            PartialApplication::StaticMethod(call) => self.static_method(call.class, &call.method),
+            PartialApplication::StaticMethod(call) => {
+                self.static_method(call.class, &call.method).1
+            }
         };
         let list = partial.get_argument_list();
         self.partial_arguments(list);

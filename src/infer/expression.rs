@@ -124,7 +124,10 @@ impl Analyzer<'_> {
                     .class(&class)
                     .map_or(Type::Missing, |class| Type::class(&class.name))
             }
-            Expression::Identifier(name) => Type::class(&self.names.class(name)),
+            Expression::Identifier(name) => {
+                let name = self.names.class(name);
+                Type::class(self.framework.alias(&name).map_or(&*name, |class| &**class))
+            }
             Expression::Self_(_) | Expression::Static(_) => self.this_class(),
             Expression::Parent(_) => self.parent_class(),
             Expression::Construct(construct) => self.construct(construct),

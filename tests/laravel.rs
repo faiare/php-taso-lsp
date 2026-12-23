@@ -1,0 +1,529 @@
+//! Laravel の規則のうち、サンプルのアプリ（`fixtures/laravel`）に正解を書いていないもの。
+//!
+//! 索引はサンプルのもので、Laravel のソースは本物。そこに、試すコードを 1 ファイルずつ足す。
+
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::sync::atomic::AtomicBool;
+
+use mago_allocator::LocalArena;
+use php_taso_lsp::index::{Index, summarize};
+use php_taso_lsp::infer::{Observer, Symbol, analyze};
+use php_taso_lsp::parse::{TextRange, parse};
+use php_taso_lsp::project::index_directory;
+use php_taso_lsp::references::{Project, find};
+use php_taso_lsp::rename::rename;
+use php_taso_lsp::types::Type;
+
+static SAMPLE: LazyLock<Index> = LazyLock::new(|| {
+    assert!(
+        root().join("vendor/autoload.php").exists(),
+        "先に composer install --working-dir=tests/fixtures/laravel を実行する"
+    );
+    index_directory(&root()).unwrap()
+});
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/laravel")
+}
+
+/// サンプルのアプリに、ファイルを足した索引。
+fn index(files: &[(&str, &str)]) -> Index {
+    let mut index = SAMPLE.clone();
+    for (path, source) in files {
+        let source = format!("<?php {source}");
+        let summary = summarize(parse(&LocalArena::new(), source.as_bytes()));
+        index.set(root().join(path), summary);
+    }
+    index
+}
+
+#[derive(Default)]
+struct Shown {
+    types: Vec<String>,
+    symbols: Vec<(TextRange, String)>,
+}
+
+impl Observer for Shown {
+    fn call(&mut self, _: TextRange, name: &str, arguments: &[Type]) {
+        if name == "show" {
+            self.types.extend(arguments.iter().map(ToString::to_string));
+        }
+    }
+
+    fn reference(&mut self, range: TextRange, symbol: Option<&Symbol>) {
+        let shown = symbol.map_or_else(|| "?".to_owned(), ToString::to_string);
+        self.symbols.push((range, shown));
+    }
+}
+
+const APP: &str = "app/Tried.php";
+
+fn tried(files: &[(&str, &str)]) -> Shown {
+    let index = index(files);
+    let source = files.iter().find(|(path, _)| *path == APP).unwrap().1;
+    let source = format!("<?php {source}");
+    let mut shown = Shown::default();
+    let arena = LocalArena::new();
+    analyze(parse(&arena, source.as_bytes()), &index, &mut shown);
+    shown
+}
+
+/// `show(...)` に渡した値の型。
+#[track_caller]
+fn types(source: &str, expected: &[&str]) {
+    assert_eq!(tried(&[(APP, source)]).types, expected, "{source}");
+}
+
+/// 印 `‹名前›` の指すもの。
+#[track_caller]
+fn points(files: &[(&str, &str)], expected: &[&str]) {
+    let marked = files.iter().find(|(path, _)| *path == APP).unwrap().1;
+    let mut names = Vec::new();
+    for (at, _) in marked.match_indices('‹') {
+        let length = marked[at..].find('›').unwrap() - '‹'.len_utf8();
+        let start = "<?php ".len() + marked[..at].replace(['‹', '›'], "").len();
+        names.push(TextRange::at(start, length));
+    }
+    let source = marked.replace(['‹', '›'], "");
+    let files: Vec<_> = files
+        .iter()
+        .map(|(path, text)| (*path, if *path == APP { &*source } else { *text }))
+        .collect();
+    let shown = tried(&files);
+    let found: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let mut symbols = shown.symbols.iter().filter(|(range, _)| range == name);
+            symbols.next_back().map_or("-", |(_, symbol)| symbol)
+        })
+        .collect();
+    assert_eq!(found, expected, "{marked}");
+}
+
+#[test]
+fn aliases_give_way_to_classes_of_the_application() {
+    let uses = r"use Cache; \‹DB›::table('x'); ‹Cache›::‹get›('x'); ‹Nothing›::x();";
+    points(
+        &[(APP, uses)],
+        &[
+            r"Illuminate\Support\Facades\DB",
+            r"Illuminate\Support\Facades\Cache",
+            r"Illuminate\Cache\Repository::get",
+            "?",
+        ],
+    );
+    points(
+        &[
+            (APP, uses),
+            ("app/DB.php", "class DB {}"),
+            ("app/Cache.php", "class Cache { static function get() {} }"),
+        ],
+        &["DB", "Cache", "Cache::get", "?"],
+    );
+    // 名前空間の中で `use` を書かなければ、別名ではない。
+    points(&[(APP, r"namespace App; ‹DB›::‹table›('x');")], &["?", "?"]);
+}
+
+#[test]
+fn aliases_come_from_the_configuration_and_packages() {
+    let uses = "‹Shop›::x(); ‹DB›::x(); ‹Bar›::x();";
+    let shop = ("app/Shop.php", r"namespace App; class Shop {}");
+    let packages = (
+        "bootstrap/cache/packages.php",
+        r"return array('taso/bar' => array('aliases' => array('Bar' => 'App\\Shop')));",
+    );
+    let extended = r"use Illuminate\Support\Facades\Facade;
+        return ['aliases' => Facade::defaultAliases()->merge(['Shop' => App\Shop::class])->toArray()];";
+    points(
+        &[(APP, uses), shop, packages, ("config/app.php", extended)],
+        &[r"App\Shop", r"Illuminate\Support\Facades\DB", r"App\Shop"],
+    );
+    // すべてを書き並べた設定では、書いていないものは使えない。
+    let listed = r"return ['aliases' => ['Shop' => App\Shop::class]];";
+    points(
+        &[(APP, uses), shop, ("config/app.php", listed)],
+        &[r"App\Shop", "?", "?"],
+    );
+}
+
+#[test]
+fn facades_lead_to_what_the_container_builds() {
+    points(
+        &[(
+            APP,
+            r"namespace App; use Illuminate\Support\Facades\{Bus, Gate, Log, Mail, Http, Broadcast};
+            Bus::‹dispatchSync›(1); Gate::‹define›('a', 'b'); Log::‹info›('x'); Mail::‹fake›();
+            Http::‹withToken›('x'); Broadcast::‹channel›('x', fn () => true);",
+        )],
+        &[
+            r"Illuminate\Bus\Dispatcher::dispatchSync",
+            r"Illuminate\Auth\Access\Gate::define",
+            r"Illuminate\Log\LogManager::info",
+            r"Illuminate\Support\Facades\Mail::fake",
+            r"Illuminate\Http\Client\PendingRequest::withToken",
+            // 設定のドライバーで決まり、契約にも宣言がない。
+            "?",
+        ],
+    );
+}
+
+#[test]
+fn names_bound_to_different_classes_are_unknown() {
+    let facade = r"namespace App; use Illuminate\Support\Facades\Facade; use Illuminate\Support\ServiceProvider;
+        class A { function go(): int {} } class B { function go(): int {} }
+        class F extends Facade { protected static function getFacadeAccessor() { return 'thing'; } }
+        class P extends ServiceProvider { function register() { $this->app->bind('thing', fn () => new A); } }";
+    let uses = r"namespace App; F::‹go›();";
+    points(&[(APP, uses), ("app/F.php", facade)], &[r"App\A::go"]);
+    let other = r"namespace App; class Q extends \Illuminate\Support\ServiceProvider {
+        function register() { $this->app->bind('thing', function ($app): B { return $app->x(); }); } }";
+    points(
+        &[(APP, uses), ("app/F.php", facade), ("app/Q.php", other)],
+        &["?"],
+    );
+}
+
+#[test]
+fn models_pass_calls_to_their_query() {
+    types(
+        r"use App\Models\Post;
+        show(Post::query(), Post::orderBy('id'), Post::where('id', 1)->orderBy('id'), Post::count());
+        show((new Post)->where('id', 1), (new Post)->toSql());",
+        &[
+            r"Illuminate\Database\Eloquent\Builder<App\Models\Post>",
+            r"Illuminate\Database\Eloquent\Builder<App\Models\Post>",
+            r"Illuminate\Database\Eloquent\Builder<App\Models\Post>",
+            "int",
+            r"Illuminate\Database\Eloquent\Builder<App\Models\Post>",
+            "string",
+        ],
+    );
+    points(
+        &[(
+            APP,
+            r"use App\Models\Post; Post::‹nothing›(); Post::‹save›();",
+        )],
+        &["?", r"Illuminate\Database\Eloquent\Model::save"],
+    );
+}
+
+#[test]
+fn models_can_choose_their_own_builder_and_collection() {
+    let models = r"namespace App; use Illuminate\Database\Eloquent\{Model, Builder, Collection};
+        use Illuminate\Database\Eloquent\Attributes\{UseEloquentBuilder, CollectedBy};
+        /** @extends Builder<Item> */ class ItemQuery extends Builder { function cheap(): static {} }
+        class Items extends Collection {}
+        #[UseEloquentBuilder(ItemQuery::class)] #[CollectedBy(Items::class)]
+        class Item extends Model { function scopeNew($query) {} }
+        class Old extends Model { function newEloquentBuilder($query): ItemQuery {} }
+        class Shop extends Model { function items() { return $this->hasMany(Item::class); } }";
+    points(
+        &[
+            (
+                APP,
+                r"namespace App; Item::‹cheap›()->‹new›()->‹cheap›(); Old::‹cheap›(); (new Shop)->items()->‹cheap›();",
+            ),
+            ("app/Item.php", models),
+        ],
+        &[
+            r"App\ItemQuery::cheap",
+            r"App\Item::scopeNew",
+            r"App\ItemQuery::cheap",
+            r"App\ItemQuery::cheap",
+            r"App\ItemQuery::cheap",
+        ],
+    );
+    let shown = tried(&[
+        (APP, r"namespace App; show((new Shop)->items);"),
+        ("app/Item.php", models),
+    ]);
+    assert_eq!(shown.types, [r"App\Items"]);
+}
+
+#[test]
+fn scopes_return_the_query_they_were_called_on() {
+    let model = r"namespace App; use Illuminate\Database\Eloquent\{Model, Builder};
+        use Illuminate\Database\Eloquent\Attributes\Scope;
+        class Item extends Model {
+            function scopeA($query) {} function scopeB(Builder $query): Builder {} function scopeC($query): int {}
+            #[Scope] protected function d(Builder $query, int $x): void { $this->d($query, 1); show($this->d($query, 1)); }
+            function items() { return $this->hasMany(self::class); }
+        }";
+    let shown = tried(&[
+        (
+            APP,
+            r"namespace App; show(Item::a(), Item::b(), Item::c(), Item::d(1), Item::query()->d(1));
+            show((new Item)->items()->a());",
+        ),
+        ("app/Item.php", model),
+    ]);
+    let query = r"Illuminate\Database\Eloquent\Builder<App\Item>";
+    assert_eq!(
+        shown.types,
+        [
+            query,
+            query,
+            "int",
+            query,
+            query,
+            r"Illuminate\Database\Eloquent\Relations\HasMany<App\Item,App\Item>",
+        ]
+    );
+    // クラスの中からは、メソッドとしてそのまま呼べる。
+    assert_eq!(tried(&[(APP, model)]).types, ["void"]);
+}
+
+#[test]
+fn casts_follow_inheritance() {
+    let shown = tried(&[(
+        APP,
+        r"namespace App; use Illuminate\Database\Eloquent\{Model, Casts\AsCollection};
+        use Illuminate\Contracts\Database\Eloquent\CastsAttributes;
+        class Money { } class AsMoney implements CastsAttributes {
+            function get($model, $key, $value, $attributes): Money {} function set($model, $key, $value, $attributes) {} }
+        class Base extends Model {
+            protected $casts = ['a' => 'int', 'b' => 'int'];
+            protected function casts(): array { return ['c' => 'boolean', 'd' => 'decimal:2']; } }
+        class Child extends Base {
+            protected $casts = ['b' => 'float'];
+            protected function casts(): array { return [...parent::casts(), 'd' => 'immutable_date', 'e' => AsMoney::class,
+                'f' => AsCollection::class.':x', 'g' => some(), 'h' => 'encrypted:array', 'i' => Gone::class]; } }
+        class Only extends Base { protected function casts(): array { return ['e' => 'int']; } }
+        $x = new Child; show($x->a, $x->b, $x->c, $x->d, $x->e, $x->f, $x->g, $x->h, $x->i, $x->z);
+        $x = new Only; show($x->a, $x->c);",
+    )]);
+    assert_eq!(
+        shown.types,
+        [
+            "<missing>",
+            "?float",
+            "?bool",
+            r"?Carbon\CarbonImmutable",
+            r"?App\Money",
+            r"?Illuminate\Support\Collection<int|string,mixed>",
+            "<missing>",
+            "?array",
+            "<missing>",
+            "<missing>",
+            "?int",
+            "<missing>",
+        ]
+    );
+}
+
+#[test]
+fn attributes_win_over_relations_and_documented_types_win_over_both() {
+    let shown = tried(&[(
+        APP,
+        r"namespace App; use Illuminate\Database\Eloquent\{Model, Casts\Attribute};
+        /** @property string $kids */
+        class Item extends Model {
+            public $real = 1;
+            function getBothAttribute(): int {} function both() { return $this->hasMany(self::class); }
+            function kids() { return $this->hasMany(self::class); }
+            function plain(): Attribute {} function other(): string {} function to() { return $this->morphTo(); }
+            function getRealAttribute(): string {}
+        }
+        $x = new Item; show($x->both, $x->kids, $x->plain, $x->other, $x->to, $x->real, $x->save, Item::$both);",
+    )]);
+    assert_eq!(
+        shown.types,
+        [
+            "int",
+            "string",
+            "<missing>",
+            "<missing>",
+            r"?Illuminate\Database\Eloquent\Model",
+            "<missing>",
+            "<missing>",
+            "<missing>"
+        ]
+    );
+}
+
+#[test]
+fn users_are_the_configured_model() {
+    let uses = r"use Illuminate\Support\Facades\Auth; function f(Illuminate\Http\Request $request) {
+        show(Auth::user(), $request->user(), Auth::guard('x')->user()); }";
+    types(uses, &[r"?App\Models\User"; 3]);
+    // どのモデルか決まらなければ、宣言の型のまま。
+    let auth = r"return ['providers' => [
+        'users' => ['driver' => 'eloquent', 'model' => env('AUTH_MODEL', App\Models\User::class)],
+        'staff' => ['driver' => 'eloquent', 'model' => App\Models\Post::class]]];";
+    let shown = tried(&[(APP, uses), ("config/auth.php", auth)]);
+    assert_eq!(
+        shown.types,
+        [
+            r"?Illuminate\Contracts\Auth\Authenticatable",
+            "mixed",
+            r"?Illuminate\Contracts\Auth\Authenticatable"
+        ]
+    );
+}
+
+#[test]
+fn routes_name_methods_in_strings() {
+    let controller = (
+        "app/C.php",
+        "namespace App; class C { function a() {} function b() {} } class D { function a() {} }",
+    );
+    points(
+        &[
+            (
+                APP,
+                r"use Illuminate\Support\Facades\Route; use App\{C, D};
+                Route::get('/', 'App\C@‹a›')->name('‹a›'); Route::match(['get'], '/', [C::class, '‹b›']);
+                Route::middleware('x')->post('/', [C::class, '‹a›']); $data = [C::class, '‹a›'];
+                Route::get('/', '‹a›'); Route::get('/', [C::class, '‹none›']);
+                Route::middleware('x')->controller(C::class)->group(function () {
+                    Route::prefix('x')->group(fn () => Route::put('/', '‹a›'));
+                    Route::controller(D::class)->group(function () { Route::get('/', '‹a›'); });
+                    other('/', '‹a›');
+                });",
+            ),
+            controller,
+        ],
+        &[
+            r"App\C::a",
+            "-",
+            r"App\C::b",
+            r"App\C::a",
+            "-",
+            "-",
+            "-",
+            r"App\C::a",
+            r"App\D::a",
+            "-",
+        ],
+    );
+}
+
+#[test]
+fn relations_are_named_in_strings() {
+    points(
+        &[(
+            APP,
+            r"use App\Models\{Post, User};
+            Post::with(['‹author›.‹posts›' => fn () => 1, '‹comments›:id,body', '‹nothing›.‹author›']);
+            User::has('‹posts›.‹comments›', '>=', '‹posts›'); (new Other)->with('‹author›');
+            (new Post)->load('‹comments› as c');",
+        )],
+        &[
+            r"App\Models\Post::author",
+            r"App\Models\User::posts",
+            r"App\Models\Post::comments",
+            "-",
+            "-",
+            r"App\Models\User::posts",
+            r"App\Models\Post::comments",
+            "-",
+            "-",
+            r"App\Models\Post::comments",
+        ],
+    );
+}
+
+#[test]
+fn nothing_happens_without_laravel() {
+    let source = "<?php class Model { } use DB; DB::x(); (new Model)->where(1); app('db');";
+    let mut index = Index::default();
+    let arena = LocalArena::new();
+    let program = parse(&arena, source.as_bytes());
+    index.set("a.php".into(), summarize(program));
+    let mut shown = Shown::default();
+    analyze(program, &index, &mut shown);
+    let known = shown.symbols.iter().filter(|(_, symbol)| symbol != "?");
+    let known: Vec<_> = known.map(|(_, symbol)| &**symbol).collect();
+    assert_eq!(known, ["Model"]);
+}
+
+const TOPIC: &str = r"namespace App; use Illuminate\Database\Eloquent\{Model, Casts\Attribute};
+    class Topic extends Model { function scopeHot($query) {} function getLongNameAttribute(): string {}
+        protected function shortName(): Attribute {} function notes() { return $this->hasMany(Topic::class); } }
+    class Movie extends Model { function scopeHot($query) {} function notes() { return $this->hasMany(Movie::class); } }";
+const TOPIC_USES: &str = r"namespace App; function f(Topic $t, Movie $m, $x) {
+    Topic::hot()->hot(); Movie::hot(); $x->hot(); $t->long_name; $m->long_name; $t->short_name; $t->notes; $m->notes;
+    Topic::with('notes.notes'); Movie::with('notes'); $y = ['notes']; }";
+
+fn searched<T>(run: impl FnOnce(&Project) -> T) -> T {
+    let files = [("app/Topic.php", TOPIC), (APP, TOPIC_USES)];
+    let index = index(&files);
+    run(&Project {
+        index: &index,
+        root: &root(),
+        read: &|path| {
+            let name = path.strip_prefix(root()).ok()?.to_str()?;
+            match files.iter().find(|(file, _)| *file == name) {
+                Some((_, source)) => Some(format!("<?php {source}").into_bytes()),
+                None => std::fs::read(path).ok(),
+            }
+        },
+        cancelled: &AtomicBool::new(false),
+    })
+}
+
+fn method(name: &str) -> Symbol {
+    Symbol::Method {
+        class: r"App\Topic".into(),
+        name: name.into(),
+    }
+}
+
+/// 参照と、分からないものの、使うところの式。
+fn used(name: &str) -> (Vec<String>, Vec<String>) {
+    let source = format!("<?php {TOPIC_USES}");
+    // 名前の前後が分かるように、`;` までを見せる。
+    let show = |range: TextRange| {
+        let start = source[..range.start as usize].rfind([';', '{']).unwrap() + 1;
+        let expression = source[start..range.start as usize].trim_start();
+        format!(
+            "{expression}‹{}›",
+            &source[range.start as usize..range.end as usize]
+        )
+    };
+    searched(|project| {
+        let found = find(project, &root().join(APP), &method(name)).unwrap();
+        let shown = |places: Vec<php_taso_lsp::references::Location>| {
+            let places = places.into_iter().filter(|l| l.path.ends_with(APP));
+            places.map(|l| show(l.range)).collect()
+        };
+        (shown(found.references), shown(found.maybe))
+    })
+}
+
+#[test]
+fn references_follow_the_other_spellings() {
+    let (found, maybe) = used("scopeHot");
+    assert_eq!(found, ["Topic::‹hot›", "Topic::hot()->‹hot›"]);
+    assert_eq!(maybe, ["$x->‹hot›"]);
+    let (found, maybe) = used("getLongNameAttribute");
+    assert_eq!(found, ["$t->‹long_name›"]);
+    assert_eq!(maybe, Vec::<String>::new());
+    let (found, maybe) = used("shortName");
+    assert_eq!(found, ["$t->‹short_name›"]);
+    assert_eq!(maybe, Vec::<String>::new());
+    let (found, maybe) = used("notes");
+    assert_eq!(
+        found,
+        [
+            "$t->‹notes›",
+            "Topic::with('‹notes›",
+            "Topic::with('notes.‹notes›"
+        ]
+    );
+    assert_eq!(maybe, ["$y = ['‹notes›"]);
+}
+
+#[test]
+fn renaming_reports_the_other_spellings_and_edits_known_strings() {
+    searched(|project| {
+        let path = root().join(APP);
+        let scope = rename(project, &path, &method("scopeHot"), "scopeNew").unwrap();
+        assert_eq!(scope.edits.len(), 1);
+        assert_eq!(scope.maybe.len(), 3);
+        let relation = rename(project, &path, &method("notes"), "memos").unwrap();
+        assert_eq!(relation.edits.len(), 4);
+        assert_eq!(relation.maybe.len(), 1);
+    });
+}
