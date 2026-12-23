@@ -5,7 +5,9 @@ use std::sync::Arc;
 use mago_syntax::cst::{Call, ClassLikeMemberSelector, Expression, Literal, LiteralString};
 
 use super::{Laravel, lower_first, strip_word};
+use crate::framework::views::component_views;
 use crate::framework::{Rendered, Renders};
+use crate::index::{Class, Index};
 use crate::infer::Symbol;
 use crate::names::text;
 use crate::types::{ArrayKey, Type};
@@ -33,6 +35,10 @@ const EXTENDABLE: [&str; 4] = [
 /// `public` のプロパティを、使うビューの変数にするクラス。
 const EXPOSING: [&str; 3] = ["Illuminate\\View\\Component", MAILABLE, LIVEWIRE];
 
+/// クラスのコンポーネントの名前空間。
+pub(crate) const COMPONENTS: &str = "App\\View\\Components\\";
+/// `<x-slot>` で渡す中身。
+pub(crate) const SLOT: &str = "Illuminate\\View\\ComponentSlot";
 const CONTENT: &str = "Illuminate\\Mail\\Mailables\\Content";
 const LIVEWIRE: &str = "Livewire\\Component";
 const MAILABLE: &str = "Illuminate\\Mail\\Mailable";
@@ -44,8 +50,16 @@ const SHARED: [(&str, &str); 5] = [
     ("app", super::APPLICATION),
     ("attributes", "Illuminate\\View\\ComponentAttributeBag"),
     ("errors", "Illuminate\\Support\\ViewErrorBag"),
-    ("slot", "Illuminate\\View\\ComponentSlot"),
+    ("slot", SLOT),
 ];
+
+/// `<x-name>` のクラス。
+pub(crate) fn component_class<'a>(index: &'a Index, name: &str) -> Option<&'a Class> {
+    let pieces: Vec<_> = name.split('.').map(studly).collect();
+    let class = format!("{COMPONENTS}{}", pieces.join("\\"));
+    let inner = format!("{class}\\{}", pieces.last()?);
+    index.class(&class).or_else(|| index.class(&inner))
+}
 
 impl Laravel<'_> {
     pub(in crate::framework) fn shared(&self) -> Vec<(&'static str, Type)> {
@@ -69,6 +83,14 @@ impl Laravel<'_> {
         }
     }
 
+    /// `<x-name>` の属性が変数になるビュー。クラスがあれば、属性はコンストラクターに渡るので、ない。
+    pub(in crate::framework) fn component(&self, name: &str) -> Vec<String> {
+        if name.contains("::") || component_class(self.index, name).is_some() {
+            return Vec::new();
+        }
+        component_views(name).into()
+    }
+
     /// クラス `class` の `public` のプロパティが、使うビューの変数になるか。
     pub(in crate::framework) fn exposes_properties(&self, class: &str) -> bool {
         let mut parents = EXPOSING.iter();
@@ -79,6 +101,32 @@ impl Laravel<'_> {
     pub(in crate::framework) fn exposes_itself(&self, class: &str) -> bool {
         self.index.is_subclass(class, LIVEWIRE)
     }
+}
+
+/// 属性か `<x-slot>` の名前 `name` で渡す変数。
+pub(in crate::framework) fn attribute_variables(name: &str) -> Vec<Arc<str>> {
+    let camel: String = lower_first(&studly(name));
+    let mut names = vec![camel];
+    if names[0] != name {
+        names.push(name.to_owned());
+    }
+    let is_name = |name: &String| {
+        let mut letters = name.chars();
+        letters.all(|letter| letter.is_alphanumeric() || letter == '_')
+            && !name.is_empty()
+            && !name.starts_with(|first: char| first.is_ascii_digit())
+    };
+    let names = names.into_iter().filter(is_name);
+    names.map(Into::into).collect()
+}
+
+fn studly(name: &str) -> String {
+    let words = name.split(['-', '_']).filter(|word| !word.is_empty());
+    let words = words.map(|word| {
+        let (first, rest) = word.split_at(word.chars().next().map_or(0, char::len_utf8));
+        first.to_uppercase() + rest
+    });
+    words.collect()
 }
 
 /// ビューの `withPost($post)` の `post`。
@@ -100,19 +148,30 @@ pub(in crate::framework) fn included(name: &[u8]) -> Option<Renders> {
     }
 }
 
-/// `@props(['type' => 'info', 'message'])` の `type` と `message`。渡す値は、既定値と違う型のことがある。
-pub(in crate::framework) fn declared(name: &[u8], arguments: &[Type]) -> Vec<Arc<str>> {
-    let is_declaration = [&b"@props"[..], b"@aware"].contains(&name);
+/// `@props(['type' => 'info', 'message'])` の `type` と `message`。渡されなければ、付けた型になる。
+pub(in crate::framework) fn declared(
+    name: &[u8],
+    arguments: &[Type],
+) -> Vec<(Arc<str>, Option<Type>)> {
+    // `@aware` の値は、外側のどのコンポーネントから来るか分からない。
+    let is_aware = name == b"@aware";
     let [Type::ArrayLiteral(entries), ..] = arguments else {
         return Vec::new();
     };
     let names = entries.iter().filter_map(|entry| match entry {
-        (ArrayKey::String(name), _) | (ArrayKey::Int(_), Type::StringLiteral(name)) => {
-            Some(name.clone())
-        }
+        (ArrayKey::String(name), default) => Some((name.clone(), Some(default.generalize()))),
+        (ArrayKey::Int(_), Type::StringLiteral(name)) => Some((name.clone(), None)),
         _ => None,
     });
-    names.filter(|_| is_declaration).collect()
+    let names = names.map(|(name, default)| {
+        let default = if is_aware {
+            Some(Type::Missing)
+        } else {
+            default
+        };
+        (name, default)
+    });
+    names.filter(|_| is_aware || name == b"@props").collect()
 }
 
 impl Renders {

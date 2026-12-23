@@ -10,7 +10,7 @@ use mago_syntax::cst::{
 use super::functions::Arguments;
 use super::generics::{Receiver, Signature};
 use super::narrow::{Assertion, PROPERTY};
-use super::{Absent, Analyzer, KeyKind, Received, Symbol};
+use super::{Absent, Analyzer, Received, Symbol};
 use crate::framework::Renders;
 use crate::index::{Class, ClassKind, Found, MemberKind, Parameter};
 use crate::names::{text, variable_name, written};
@@ -81,13 +81,14 @@ impl<'a> Analyzer<'a> {
                 let keys = self.framework.directive_keys(name.value());
                 let keys = keys.or_else(|| self.framework.keys(symbol?));
                 self.report_keys(keys, (list, &arguments), member.parameters());
-                if let Some(component) = name.value().strip_prefix(b"x-") {
-                    let kind = KeyKind::Component;
-                    self.observer
-                        .key(TextRange::of(name), kind, &text(component), false);
+                if name.value().starts_with(b"x-") || name.value().starts_with(b"/") {
+                    self.component(name, list, &arguments);
                 }
-                for name in self.framework.declared(name.value(), &arguments) {
-                    self.scope.types.entry(name).or_default();
+                for (name, default) in self.framework.declared(name.value(), &arguments) {
+                    let given = self.scope.types.entry(name).or_default();
+                    if let Some(default) = default {
+                        *given = Type::known_union([given.clone(), default]);
+                    }
                 }
                 if let Some((name, made)) = self.framework.injected(name.value(), &arguments) {
                     self.scope.types.insert(name, made);

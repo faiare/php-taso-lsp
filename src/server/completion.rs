@@ -47,6 +47,9 @@ pub fn items(
     if let Some(kind) = found.key {
         let prefix = &text[found.range.start as usize..found.range.end as usize];
         found.items = keys(snapshot, path, kind, prefix);
+    } else if let Some(component) = &found.attribute_of {
+        let prefix = &text[found.range.start as usize..found.range.end as usize];
+        found.items = attributes(snapshot, path, component, prefix);
     } else if matches!(typed, Some('\'' | '"' | '.' | '-')) {
         // 文字列かタグの中でだけ、候補を開く。
         return json!(CompletionList::default());
@@ -109,6 +112,19 @@ fn keys(snapshot: &Snapshot, path: &Path, kind: KeyKind, prefix: &str) -> Vec<It
         .into_iter()
         .map(|name| Item::new(&format!("{mark}{name}"), ItemKind::Key));
     items.collect()
+}
+
+/// コンポーネントが受け取る属性の候補。
+fn attributes(snapshot: &Snapshot, path: &Path, component: &str, prefix: &str) -> Vec<Item> {
+    let read = |path: &Path| snapshot.source(path).map(Cow::into_owned);
+    let Some(app) = App::of(path, &snapshot.index, &read) else {
+        return Vec::new();
+    };
+    let names = app.attributes(component).into_iter();
+    let names = names.filter(|name| name.starts_with(prefix));
+    names
+        .map(|name| Item::new(&name, ItemKind::Argument))
+        .collect()
 }
 
 fn kind(kind: ItemKind) -> CompletionItemKind {

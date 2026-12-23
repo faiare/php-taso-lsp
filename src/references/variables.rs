@@ -31,6 +31,8 @@ struct Scope {
     globals: HashSet<String>,
     /// `compact()` に渡した文字列。
     compacted: Vec<(String, TextRange)>,
+    /// テンプレートの `<x-alert :$post>`。属性の名前も兼ねる。
+    attributes: Vec<TextRange>,
     parameters: Vec<Parameter>,
 }
 
@@ -61,6 +63,8 @@ pub(crate) struct Occurrences {
     pub ranges: Vec<TextRange>,
     /// `compact()` の文字列と、docblock の中の同じ名前。
     pub maybe: Vec<TextRange>,
+    /// [`Self::ranges`] のうち、属性の名前も兼ねるもの（`<x-alert :$post>`）。書き換えると、渡す先が変わる。
+    pub attributes: Vec<TextRange>,
     pub parameters: Vec<Parameter>,
     scopes: Vec<usize>,
 }
@@ -128,7 +132,10 @@ impl<'a> Scopes<'a> {
         maybe.extend(self.documented(&scopes, &name));
         maybe.sort_unstable();
         let parameters = scopes.iter().flat_map(|at| &self.scopes[*at].parameters);
+        let attributes = scopes.iter().flat_map(|at| &self.scopes[*at].attributes);
+        let attributes = attributes.filter(|range| ranges.contains(range)).copied();
         Some(Occurrences {
+            attributes: attributes.collect(),
             ranges,
             maybe,
             parameters: parameters.filter(|p| p.name == name).cloned().collect(),
@@ -284,6 +291,17 @@ impl<'a> Scopes<'a> {
                         }
                     }
                 }
+                if name.starts_with(b"x-") {
+                    for argument in &call.argument_list.arguments {
+                        if let Argument::Positional(argument) = argument
+                            && let Expression::Variable(Variable::Direct(variable)) = argument.value
+                        {
+                            let name = variable_name(variable);
+                            let range = TextRange::of(variable).last(name.len());
+                            self.scopes[scope].attributes.push(range);
+                        }
+                    }
+                }
                 scope
             }
             _ => scope,
@@ -334,6 +352,7 @@ impl Scope {
             variables: HashMap::new(),
             globals: HashSet::new(),
             compacted: Vec::new(),
+            attributes: Vec::new(),
             parameters: Vec::new(),
         }
     }

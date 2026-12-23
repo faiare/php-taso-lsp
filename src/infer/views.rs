@@ -4,34 +4,42 @@
 //! 変数も渡るので、使う側に渡る値からたどる。
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
 
+use foldhash::HashMap;
 use mago_allocator::LocalArena;
 use mago_database::file::FileId;
 use mago_syntax::cst::{
-    ArgumentList, ArrayElement, Expression, Identifier, Literal, LiteralString, PartialArgument,
-    PartialArgumentList,
+    Argument, ArgumentList, ArrayElement, Expression, Identifier, Literal, LiteralString,
+    PartialArgument, PartialArgumentList, Variable,
 };
 
 use super::functions::Arguments;
-use super::{Analyzer, Env, Observer, Symbol, evaluate};
+use super::{Analyzer, Env, KeyKind, Observer, Symbol, evaluate};
 use crate::blade::view;
-use crate::framework::{Framework, Keys, Renders};
+use crate::framework::views::Renderer;
+use crate::framework::{Framework, Keys, Renders, SLOT};
 use crate::index::{Index, MemberKind, Parameter, Visibility};
-use crate::names::string_content;
+use crate::names::{string_content, text, variable_name};
 use crate::parse::TextRange;
 use crate::types::Type;
 
 /// テンプレートをたどる深さ。
 const MAX_DEPTH: usize = 8;
-/// 1 つのテンプレートのために評価するファイルの数。超えたら、渡す値は分からないとする。
-const MAX_FILES: usize = 64;
+/// 1 つのテンプレートのために評価するファイルの数。超えたら、渡す値は分からないとする。1 つに約 0.05 ミリ秒
+/// かかる。
+const MAX_FILES: usize = 1_000;
 
 /// 評価しているテンプレートと、残りの手間。
 pub(super) struct Rendering {
     /// 使う側をたどっている途中のもの。
     views: RefCell<Vec<FileId>>,
     left: Cell<usize>,
+    /// 途中でやめて、評価の結果が [`Self::views`] によって変わった回数。
+    cuts: Cell<usize>,
+    /// 評価したファイルが渡すもの。
+    read: RefCell<HashMap<*const Renderer, Rc<Vec<Given>>>>,
 }
 
 impl Default for Rendering {
@@ -39,30 +47,56 @@ impl Default for Rendering {
         Self {
             views: RefCell::default(),
             left: Cell::new(MAX_FILES),
+            cuts: Cell::default(),
+            read: RefCell::default(),
         }
     }
 }
 
-/// `view` に渡した変数と、その型。何か所かで渡していれば、並べる。
+impl Rendering {
+    fn cut(&self) {
+        self.cuts.set(self.cuts.get() + 1);
+    }
+
+    /// `renderer` が渡すもの。手間がかかりすぎるなら `None`。
+    fn given_by(&self, renderer: &Renderer, index: &Index) -> Option<Rc<Vec<Given>>> {
+        let key = std::ptr::from_ref(renderer);
+        if let Some(known) = self.read.borrow().get(&key) {
+            return Some(known.clone());
+        }
+        self.left.set(self.left.get().checked_sub(1)?);
+        let cuts = self.cuts.get();
+        let mut found = Rendered(Vec::new());
+        let arena = LocalArena::new();
+        let program = renderer.syntax.parse(&arena, &renderer.source);
+        evaluate(program, index, &mut found, false, self);
+        let found = Rc::new(found.0);
+        if self.cuts.get() == cuts {
+            self.read.borrow_mut().insert(key, found.clone());
+        }
+        Some(found)
+    }
+}
+
+/// 1 か所で `view` に渡した変数と、その型。
 struct Given {
     view: FileId,
-    variables: Vec<(Arc<str>, Vec<Type>)>,
+    variables: Vec<(Arc<str>, Type)>,
     is_open: bool,
 }
 
-impl Observer for Given {
+struct Rendered(Vec<Given>);
+
+impl Observer for Rendered {
     fn rendered(&mut self, name: &str, variables: &[(Arc<str>, Type)], is_open: bool) {
-        if view(name) != self.view {
-            return;
-        }
-        self.is_open |= is_open;
-        for (name, r#type) in variables {
-            let r#type = r#type.generalize();
-            match self.variables.iter_mut().find(|(known, _)| known == name) {
-                Some((_, types)) => types.push(r#type),
-                None => self.variables.push((name.clone(), vec![r#type])),
-            }
-        }
+        let variables = variables.iter();
+        self.0.push(Given {
+            view: view(name),
+            variables: variables
+                .map(|(name, t)| (name.clone(), t.generalize()))
+                .collect(),
+            is_open,
+        });
     }
 }
 
@@ -77,33 +111,37 @@ pub(super) fn given(
     let mut types: Env = shared.map(|(name, t)| (name.into(), t)).collect();
     if rendering.views.borrow().contains(&view) {
         // 自分に戻ってきた。引き継ぐ変数は、始めに外から渡したものしかない。
+        rendering.cut();
         return (types, false);
     }
     if rendering.views.borrow().len() >= MAX_DEPTH {
+        rendering.cut();
         return (types, true);
     }
     rendering.views.borrow_mut().push(view);
-    let mut given = Given {
-        view,
-        variables: Vec::new(),
-        is_open: false,
-    };
+    let mut variables: HashMap<Arc<str>, Vec<Type>> = HashMap::default();
+    let mut is_open = false;
     let mut is_used = false;
     for renderer in index.renderers(view) {
-        let Some(left) = rendering.left.get().checked_sub(1) else {
-            given.is_open = true;
+        is_used = true;
+        let Some(given) = rendering.given_by(renderer, index) else {
+            is_open = true;
             break;
         };
-        is_used = true;
-        rendering.left.set(left);
-        let arena = LocalArena::new();
-        let program = renderer.syntax.parse(&arena, &renderer.source);
-        evaluate(program, index, &mut given, false, rendering);
+        for given in given.iter().filter(|given| given.view == view) {
+            is_open |= given.is_open;
+            for (name, r#type) in &given.variables {
+                let types = variables.entry(name.clone()).or_default();
+                if !types.contains(r#type) {
+                    types.push(r#type.clone());
+                }
+            }
+        }
     }
     rendering.views.borrow_mut().pop();
     // 使う所が見つからなければ、名前を組み立てて使っている。
-    let is_open = given.is_open || !is_used;
-    for (name, given) in given.variables {
+    let is_open = is_open || !is_used;
+    for (name, given) in variables {
         let r#type = if is_open {
             Type::Missing
         } else {
@@ -154,6 +192,93 @@ impl Analyzer<'_> {
             variables.extend(rendered.given);
             let is_open = rendered.is_open || rendered.inherits && self.scope.has_unknown_names;
             self.observer.rendered(&rendered.view, &variables, is_open);
+        }
+    }
+
+    /// テンプレートの `<x-…>`・`</x-…>`・`<x-slot>`。[`crate::blade`] が、呼び出しにしたもの。
+    pub(super) fn component(&mut self, tag: &Identifier, list: &ArgumentList, types: &[Type]) {
+        let written = text(tag.value());
+        if let Some(closed) = written.strip_prefix('/') {
+            let opened = self.components.iter().rposition(|open| {
+                let name = closed.strip_prefix("x-");
+                name.is_none_or(|name| name == &**open)
+            });
+            self.components.truncate(opened.unwrap_or(usize::MAX));
+            if closed.is_empty() {
+                return;
+            }
+        }
+        let is_closing = written.starts_with('/');
+        let name = written.trim_start_matches('/');
+        let name = name.strip_prefix("x-").unwrap_or(name);
+        let slot = name
+            .strip_prefix("slot")
+            .filter(|rest| rest.is_empty() || rest.starts_with(':'));
+        if let Some(slot) = slot {
+            self.slot(slot.strip_prefix(':'), list, types);
+            return;
+        }
+        let mut range = TextRange::of(tag);
+        range.start += u32::from(is_closing);
+        self.observer.key(range, KeyKind::Component, name, false);
+        if is_closing {
+            return;
+        }
+        let views = self.framework.component(name);
+        self.components.push(name.into());
+        let mut variables = Vec::new();
+        let mut is_open = false;
+        for (argument, r#type) in list.arguments.iter().zip(types) {
+            let name = match argument {
+                Argument::Named(argument) => text(argument.name.value),
+                Argument::Positional(argument) => match argument.value {
+                    // `{{ $attributes }}` で、受け取った属性をまとめて渡す。
+                    _ if argument.ellipsis.is_some() => {
+                        is_open = true;
+                        continue;
+                    }
+                    // `:$post`。
+                    Expression::Variable(Variable::Direct(variable)) => {
+                        variable_name(variable).to_string()
+                    }
+                    _ => continue,
+                },
+            };
+            let names = self.framework.attribute_variables(&name).into_iter();
+            variables.extend(names.map(|name| (name, r#type.clone())));
+        }
+        for view in views {
+            self.observer.rendered(&view, &variables, is_open);
+        }
+    }
+
+    /// `<x-slot:name>` か `<x-slot name="name">`。囲んでいるコンポーネントの変数になる。
+    fn slot(&mut self, name: Option<&str>, list: &ArgumentList, types: &[Type]) {
+        let Some(component) = self.components.last() else {
+            return;
+        };
+        let given = list
+            .arguments
+            .iter()
+            .zip(types)
+            .find_map(|(argument, r#type)| {
+                let is_name =
+                    matches!(argument, Argument::Named(named) if named.name.value == b"name");
+                is_name.then_some(r#type)
+            });
+        let name = match (name, given) {
+            (Some(name), _) => Some(name),
+            (None, Some(Type::StringLiteral(name))) => Some(&**name),
+            (None, None) => return,
+            (None, Some(_)) => None,
+        };
+        let names = name.map(|name| self.framework.attribute_variables(name));
+        let is_open = names.is_none();
+        let names = names.into_iter().flatten();
+        let given = Type::class(SLOT);
+        let variables: Vec<_> = names.map(|name| (name, given.clone())).collect();
+        for view in self.framework.component(component) {
+            self.observer.rendered(&view, &variables, is_open);
         }
     }
 

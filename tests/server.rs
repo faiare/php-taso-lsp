@@ -2797,7 +2797,10 @@ fn names_in_strings_lead_to_their_files() {
             ),
             ("resources/views/page.blade.php", page),
             ("resources/views/parts/menu.blade.php", "menu"),
-            ("resources/views/components/card.blade.php", "card"),
+            (
+                "resources/views/components/card.blade.php",
+                "@props(['userName' => 1, 'title'])",
+            ),
             (
                 "app/a.php",
                 "<?php\nfunction view($name) {}\nview('gone');\n",
@@ -2824,4 +2827,9 @@ fn names_in_strings_lead_to_their_files() {
     client.did_open(&template, "@include('pa')\n<x-c />\n");
     assert_eq!(complete(&mut client, 0, 12), ["page", "parts.menu"]);
     assert_eq!(complete(&mut client, 1, 4), ["x-card"]);
+    client.did_open(&template, "<x-card :user-n=\"1\"></x-card>\n@incl");
+    assert_eq!(complete(&mut client, 0, 15), ["user-name"]);
+    assert_eq!(complete(&mut client, 1, 5).len(), 6);
+    let closing = client.defined(&template, (0, 26));
+    assert_eq!(closing, [("card.blade.php".to_owned(), 0)]);
 }

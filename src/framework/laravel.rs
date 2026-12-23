@@ -28,7 +28,8 @@ use crate::parse::TextRange;
 use crate::types::Type;
 pub(crate) use keys::Keys;
 pub(super) use keys::directive_keys;
-pub(super) use views::{declared, given_by_name, included};
+pub(crate) use views::{COMPONENTS, SLOT, component_class};
+pub(super) use views::{attribute_variables, declared, given_by_name, included};
 
 const APPLICATION: &str = "Illuminate\\Foundation\\Application";
 const FACADE: &str = "Illuminate\\Support\\Facades\\Facade";

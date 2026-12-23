@@ -1,7 +1,7 @@
 //! 設定・翻訳・環境変数のファイルに書かれた名前と、その場所。
 
 use mago_syntax::cst::{
-    Argument, ArrayElement, BinaryOperator, Call, Expression, Literal, Program, Statement,
+    Argument, ArrayElement, BinaryOperator, Call, Expression, Literal, Node, Program, Statement,
 };
 
 use crate::names::{namespace_body, string_content};
@@ -119,6 +119,29 @@ pub(super) fn entries<'a>(
         ArrayElement::KeyValue(entry) => Some((string(entry.key)?, entry.value)),
         _ => None,
     })
+}
+
+/// テンプレートの `@props(['type' => 'info', 'message'])` に書いた名前。
+pub(super) fn props(program: &Program) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = vec![Node::Program(program)];
+    while let Some(node) = rest.pop() {
+        if let Node::FunctionCall(call) = node
+            && matches!(call.function, Expression::Identifier(name) if name.value() == b"@props")
+        {
+            let declared = call.argument_list.arguments.iter().map(Argument::value);
+            let names = declared
+                .flat_map(elements)
+                .filter_map(|element| match element {
+                    ArrayElement::KeyValue(entry) => string(entry.key),
+                    ArrayElement::Value(entry) => string(entry.value),
+                    _ => None,
+                });
+            found.extend(names.map(|(name, _)| name));
+        }
+        node.visit_children(|child| rest.push(child));
+    }
+    found
 }
 
 pub(super) fn string(value: &Expression) -> Option<Named> {

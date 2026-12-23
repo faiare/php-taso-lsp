@@ -72,6 +72,8 @@ pub enum What {
         keywords: Vec<&'static str>,
     },
     MagicMethod,
+    /// テンプレートの、このコンポーネントのタグの属性の名前。
+    Attribute(String),
     /// 文字列の中。テンプレートの `<x-` の後も含む。
     Text,
     /// docblock の中。内容は先頭（`/**`）から位置まで。
@@ -135,9 +137,16 @@ pub fn place<'a>(syntax: Syntax, source: &'a [u8], offset: usize) -> Place<'a> {
             }
             T::Variable => variable(&frames, previous),
             T::LiteralString | T::PartialLiteralString => What::Text,
-            T::Identifier if token.value.starts_with(b"x-") => What::Text,
             // Blade のディレクティブの名前。
             T::Identifier if token.value.starts_with(b"@") => What::Nothing,
+            T::Identifier if let Some(component) = attribute_of(&frames) => component,
+            T::Identifier
+                if [&b"x-"[..], b"/x-"]
+                    .iter()
+                    .any(|start| token.value.starts_with(start)) =>
+            {
+                What::Text
+            }
             T::Identifier | T::QualifiedIdentifier | T::FullyQualifiedIdentifier => {
                 match previous.map(|token| token.kind) {
                     // `<?ph`・`<<<TXT`・`12a`。
@@ -160,6 +169,19 @@ pub fn place<'a>(syntax: Syntax, source: &'a [u8], offset: usize) -> Place<'a> {
             frames,
         };
     }
+}
+
+/// テンプレートの `<x-alert …` の属性の名前を書く所か。
+fn attribute_of(frames: &Frames) -> Option<What> {
+    let frame = frames.last();
+    if !matches!(frame.around, Around::Arguments) || !frame.head.is_empty() {
+        return None;
+    }
+    let called = frames.parent()?.head.last()?.value;
+    let component = called.strip_prefix(b"x-")?;
+    Some(What::Attribute(
+        String::from_utf8_lossy(component).into_owned(),
+    ))
 }
 
 /// `start` の前の `<` が、ヒアドキュメント（`<<<`）の始まりではないか。

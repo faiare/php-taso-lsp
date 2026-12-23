@@ -20,8 +20,8 @@ use crate::infer::{Mention, Observer, Role, Symbol};
 use crate::names::NameScope;
 use crate::parse::TextRange;
 use crate::types::Type;
-pub(crate) use laravel::Keys;
 use laravel::Laravel;
+pub(crate) use laravel::{COMPONENTS, Keys, SLOT, component_class};
 use symfony::{Doctrine, Symfony};
 
 /// 呼び出しの行き先。
@@ -241,10 +241,27 @@ impl<'a> Framework<'a> {
         laravel::directive_keys(name)
     }
 
-    /// Blade のディレクティブ `name`（`@` を含む）が、テンプレートの受け取る変数として書いた名前。
-    pub(crate) fn declared(&self, name: &[u8], arguments: &[Type]) -> Vec<Arc<str>> {
+    /// Blade のディレクティブ `name`（`@` を含む）が、テンプレートの受け取る変数として書いた名前と、
+    /// 渡されないときの型。
+    pub(crate) fn declared(
+        &self,
+        name: &[u8],
+        arguments: &[Type],
+    ) -> Vec<(Arc<str>, Option<Type>)> {
         let laravel = self.laravel.as_ref();
         laravel.map_or_else(Vec::new, |_| laravel::declared(name, arguments))
+    }
+
+    /// `<x-name>` の属性が変数になるテンプレート。
+    pub(crate) fn component(&self, name: &str) -> Vec<String> {
+        let laravel = self.laravel.as_ref();
+        laravel.map_or_else(Vec::new, |laravel| laravel.component(name))
+    }
+
+    /// `<x-…>` の属性か `<x-slot>` の名前 `name` で渡す変数。
+    pub(crate) fn attribute_variables(&self, name: &str) -> Vec<Arc<str>> {
+        let laravel = self.laravel.as_ref();
+        laravel.map_or_else(Vec::new, |_| laravel::attribute_variables(name))
     }
 
     /// どのテンプレートでも使える変数。

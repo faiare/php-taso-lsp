@@ -160,6 +160,7 @@ fn evaluate(
         expected: Vec::new(),
         class: None,
         scope,
+        components: Vec::new(),
         loops: 0,
         outcome: Outcome::default(),
         exits: Vec::new(),
@@ -185,6 +186,8 @@ struct Analyzer<'a> {
     /// 評価しているクラス。
     class: Option<String>,
     scope: Scope,
+    /// 開いているコンポーネント `<x-…>` の名前。
+    components: Vec<Box<str>>,
     /// 囲んでいるループの数。
     loops: usize,
     /// 評価している関数が返すもの。

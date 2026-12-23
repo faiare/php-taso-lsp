@@ -270,8 +270,11 @@ impl<'a> Renaming<'a> {
     }
 
     fn add_variable(&mut self, file: &Path, found: &Occurrences) {
-        self.edit(file, &found.ranges);
-        let maybe = found.maybe.iter().map(|range| located(file, *range));
+        let mut edited = found.ranges.clone();
+        edited.retain(|range| !found.attributes.contains(range));
+        self.edit(file, &edited);
+        let maybe = found.maybe.iter().chain(&found.attributes);
+        let maybe = maybe.map(|range| located(file, *range));
         self.result.maybe.extend(maybe);
     }
 

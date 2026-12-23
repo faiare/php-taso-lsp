@@ -4,6 +4,9 @@
 //! ものなので、構文木の位置もそのまま使える。対応する文字のない `(` や `{` は、長さ 0 の字句で補う。地の文は
 //! 字句にしない。
 //!
+//! `<x-alert :post="$a" title="b">` は、属性を名前付き引数とする呼び出し `x-alert(post: $a, title: "b");` に
+//! する。閉じタグは `/x-alert();`、`/>` は `/();` とし、`<x-slot>` がどのタグの中にあるかを分かるようにする。
+//!
 //! 中身の分からないディレクティブは、`@can('update', $post)` のように `@` の付いた名前の関数の呼び出しとする。
 //! PHP の名前に `@` は使えないので、本物の関数と取り違えない。
 
@@ -16,7 +19,7 @@ use mago_syntax::lexer::Lexer;
 use mago_syntax::settings::LexerSettings;
 use mago_syntax::token::{Token, TokenKind as T};
 use mago_syntax_core::input::Input;
-use memchr::{memchr, memchr3, memmem};
+use memchr::{memchr, memchr2, memchr3, memmem};
 
 /// `@end…` か `@endif` で閉じる、条件つきのディレクティブ。
 const BRANCHES: [&[u8]; 16] = [
@@ -89,6 +92,130 @@ const CALLS: [&[u8]; 34] = [
     b"parent",
 ];
 
+/// 補完に出す、Laravel のディレクティブ。
+pub(crate) const DIRECTIVES: [&str; 120] = [
+    "append",
+    "auth",
+    "aware",
+    "bool",
+    "break",
+    "can",
+    "canany",
+    "cannot",
+    "case",
+    "checked",
+    "choice",
+    "class",
+    "component",
+    "componentFirst",
+    "context",
+    "continue",
+    "csrf",
+    "dd",
+    "default",
+    "disabled",
+    "dump",
+    "each",
+    "else",
+    "elseauth",
+    "elsecan",
+    "elsecanany",
+    "elsecannot",
+    "elseguest",
+    "elseif",
+    "empty",
+    "endauth",
+    "endcan",
+    "endcanany",
+    "endcannot",
+    "endcomponent",
+    "endcomponentFirst",
+    "endcontext",
+    "endempty",
+    "endenv",
+    "enderror",
+    "endfor",
+    "endforeach",
+    "endforelse",
+    "endfragment",
+    "endguest",
+    "endif",
+    "endisset",
+    "endlang",
+    "endonce",
+    "endphp",
+    "endprepend",
+    "endprependOnce",
+    "endproduction",
+    "endpush",
+    "endPushIf",
+    "endPushOnce",
+    "endsection",
+    "endsession",
+    "endslot",
+    "endswitch",
+    "endunless",
+    "endverbatim",
+    "endwhile",
+    "env",
+    "error",
+    "extends",
+    "extendsFirst",
+    "fonts",
+    "for",
+    "foreach",
+    "forelse",
+    "fragment",
+    "guest",
+    "hasSection",
+    "hasStack",
+    "if",
+    "include",
+    "includeFirst",
+    "includeIf",
+    "includeIsolated",
+    "includeUnless",
+    "includeWhen",
+    "inject",
+    "isset",
+    "js",
+    "json",
+    "lang",
+    "livewire",
+    "method",
+    "once",
+    "overwrite",
+    "parent",
+    "php",
+    "prepend",
+    "prependOnce",
+    "production",
+    "props",
+    "push",
+    "pushIf",
+    "pushOnce",
+    "readonly",
+    "required",
+    "section",
+    "sectionMissing",
+    "selected",
+    "session",
+    "show",
+    "slot",
+    "stack",
+    "stop",
+    "style",
+    "switch",
+    "unless",
+    "unset",
+    "use",
+    "verbatim",
+    "vite",
+    "viteReactRefresh",
+    "while",
+    "yield",
+];
+
 /// 属性の `:name="…"` を PHP の式として読むタグ。ほかのタグでは、Vue や Alpine の式。
 const COMPONENTS: [&[u8]; 4] = [b"<x-", b"<x:", b"<livewire:", b"<flux:"];
 
@@ -120,6 +247,7 @@ pub(crate) fn tokens(source: &[u8]) -> VecDeque<Token<'_>> {
         blocks: Vec::new(),
         ends: ends(source),
         tag: Tag::Outside,
+        is_component: false,
         echo_end: Close::new(b"}}"),
         raw_end: Close::new(b"!!}"),
         comment_end: Close::new(b"--}}"),
@@ -146,6 +274,16 @@ fn word(source: &[u8], at: usize) -> &[u8] {
     &rest[..length]
 }
 
+/// 属性の名前に使える文字か。
+fn is_attribute(byte: u8) -> bool {
+    is_word(byte) || b"-:.@%".contains(&byte)
+}
+
+/// `<x-slot:title>` は、囲んでいるコンポーネントに渡す中身。
+fn is_slot(name: &[u8]) -> bool {
+    name == b"x-slot" || name.starts_with(b"x-slot:")
+}
+
 fn is_word(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
@@ -164,6 +302,8 @@ enum Block {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tag {
     Outside,
+    /// 属性を引数にしている、`<x-…` のタグの中。
+    Called,
     Inside,
     /// この引用符で囲んだ、属性の値の中。
     Quoted(u8),
@@ -211,6 +351,8 @@ struct Reader<'a> {
     blocks: Vec<Block>,
     ends: HashSet<Vec<u8>>,
     tag: Tag,
+    /// 読んでいるタグが、`<x-slot>` でない `<x-…`。
+    is_component: bool,
     echo_end: Close,
     raw_end: Close,
     comment_end: Close,
@@ -230,10 +372,15 @@ impl<'a> Reader<'a> {
                 };
                 self.at += next;
             }
+            if self.tag == Tag::Called {
+                self.argument();
+                continue;
+            }
             let at = self.at;
             let rest = &self.source[at..];
             match rest[0] {
                 b'<' if is_php(rest) => self.raw_php(),
+                b'<' if rest.starts_with(b"</x-") => self.closing(),
                 b'<' if COMPONENTS.iter().any(|tag| rest.starts_with(tag)) => {
                     self.tag = Tag::Inside;
                     self.at += 1;
@@ -247,6 +394,9 @@ impl<'a> Reader<'a> {
                     self.attribute(byte);
                 }
             }
+        }
+        if self.tag == Tag::Called {
+            self.end_call();
         }
         while self.blocks.pop().is_some() {
             self.mark(T::RightBrace, self.source.len());
@@ -348,29 +498,257 @@ impl<'a> Reader<'a> {
             .then_some(end)
     }
 
-    /// タグの中の `byte` を読んだ後。
-    /// `<x-alert` の名前を、`x-alert();` にする。`-` を含むので、本物の関数と混ざらない。
+    /// `at` から続く、`<x-…` の名前。
+    fn component_name(&self, at: usize) -> &'a [u8] {
+        let rest = &self.source[at..];
+        let is_name = |byte: &u8| is_word(*byte) || b"-.:".contains(byte);
+        &rest[..rest.iter().take_while(|byte| is_name(byte)).count()]
+    }
+
+    /// `<x-alert` の名前。`-` を含むので、本物の関数と混ざらない。
     fn component(&mut self) {
         let start = self.at;
-        let rest = &self.source[start..];
-        let is_name = |byte: &u8| is_word(*byte) || b"-.:".contains(byte);
-        let length = rest.iter().take_while(|byte| is_name(byte)).count();
-        let name = &rest[..length];
-        // `<x-slot:title>` は、囲んでいるコンポーネントに渡す中身。
-        let is_slot = name == b"x-slot" || name.starts_with(b"x-slot:");
-        if !name.starts_with(b"x-") || is_slot {
+        let name = self.component_name(start);
+        self.is_component = name.starts_with(b"x-") && !is_slot(name);
+        if !name.starts_with(b"x-") {
             return;
         }
-        self.at += length;
+        self.at += name.len();
         self.push(T::Identifier, start, self.at);
         self.mark(T::LeftParenthesis, self.at);
+        self.tag = Tag::Called;
+    }
+
+    /// `</x-alert`。
+    fn closing(&mut self) {
+        let start = self.at + 1;
+        let name = self.component_name(start + 1);
+        self.at = start + 1 + name.len();
+        self.tag = Tag::Inside;
+        self.is_component = false;
+        if !is_slot(name) {
+            self.call(start, self.at);
+        }
+    }
+
+    /// 引数のない呼び出し。
+    fn call(&mut self, start: usize, end: usize) {
+        self.push(T::Identifier, start, end);
+        self.mark(T::LeftParenthesis, end);
+        self.end_call();
+    }
+
+    fn end_call(&mut self) {
         self.mark(T::RightParenthesis, self.at);
         self.mark(T::Semicolon, self.at);
     }
 
+    /// タグの終わりの `>`。
+    fn end_tag(&mut self) {
+        let end = self.at;
+        self.tag = Tag::Outside;
+        if self.is_component && self.source[..end].ends_with(b"/") {
+            self.call(end - 1, end);
+        }
+        self.at = end + 1;
+    }
+
+    /// 属性ではないものがあるので、残りは 1 つずつの文として読む。どの属性を渡すかは分からないので、
+    /// `...[]` を渡す。
+    fn give_up_arguments(&mut self) {
+        for kind in [T::DotDotDot, T::LeftBracket, T::RightBracket] {
+            self.mark(kind, self.at);
+        }
+        self.end_call();
+        self.tag = Tag::Inside;
+    }
+
+    /// 引数にしているタグの、次の属性。
+    fn argument(&mut self) {
+        let at = self.at;
+        let rest = &self.source[at..];
+        match rest[0] {
+            b'>' => {
+                // `/` は、呼び出しの後の字句になる。
+                let is_closed = self.source[..at].ends_with(b"/");
+                self.at -= usize::from(is_closed);
+                self.end_call();
+                self.at = at;
+                self.end_tag();
+            }
+            b'{' if rest.starts_with(b"{{--") => self.comment(),
+            b'{' if rest.starts_with(b"{{") => self.spread(),
+            b'<' | b'{' | b'"' | b'\'' => self.give_up_arguments(),
+            b'@' => {
+                let name = word(self.source, at + 1);
+                let end = at + 1 + name.len();
+                let mut spaces = self.source[end..].iter();
+                let spaces = spaces.position(|byte| !b" \t".contains(byte)).unwrap_or(0);
+                let open = end + spaces;
+                if name.is_empty() {
+                    self.give_up_arguments();
+                } else if self.source.get(open) != Some(&b'(') {
+                    self.named();
+                } else if [&b"class"[..], b"style"].contains(&name) {
+                    self.push(T::Identifier, at, end);
+                    self.arguments(open);
+                    self.mark(T::Comma, self.at);
+                } else {
+                    self.give_up_arguments();
+                }
+            }
+            b':' if rest.get(1) == Some(&b'$') => {
+                let end = at + 2 + word(self.source, at + 2).len();
+                self.at = end;
+                self.php(at + 1, end);
+                self.mark(T::Comma, end);
+            }
+            byte if is_attribute(byte) => self.named(),
+            _ => self.at += 1,
+        }
+    }
+
+    /// `{{ $attributes }}`。
+    fn spread(&mut self) {
+        let inside = self.at + 2;
+        let close = self.echo_close(inside, false);
+        let end = close.unwrap_or_else(|| self.line_end(inside));
+        if !self.is_blank(inside, end) {
+            self.mark(T::DotDotDot, inside);
+            self.php(inside, end);
+            self.mark(T::Comma, end);
+        }
+        self.at = close.map_or(end, |close| close + 2);
+    }
+
+    /// `name="…"`・`:name="式"`・`name`。
+    fn named(&mut self) {
+        let start = self.at;
+        let rest = &self.source[start..];
+        let is_bound = rest[0] == b':' && rest.get(1) != Some(&b':');
+        let start = start + usize::from(is_bound);
+        let rest = &self.source[start..];
+        let end = start + rest.iter().take_while(|byte| is_attribute(**byte)).count();
+        if start == end {
+            self.at = end;
+            return;
+        }
+        let value = (self.source.get(end) == Some(&b'=')).then_some(end + 1);
+        let quote = value.and_then(|value| self.source.get(value).copied());
+        let quote = quote.filter(|byte| b"\"'".contains(byte));
+        let mut echoes = Vec::new();
+        let mut close = None;
+        if let (Some(value), Some(quote)) = (value, quote) {
+            let inside = value + 1;
+            close = if is_bound {
+                memchr(quote, &self.source[inside..]).map(|length| inside + length)
+            } else {
+                self.quoted(inside, quote, &mut echoes)
+            };
+            if close.is_none() && !is_bound {
+                // 閉じていない。
+                self.at = value;
+                self.give_up_arguments();
+                return;
+            }
+        }
+        self.push(T::Identifier, start, end);
+        self.mark(T::Colon, end);
+        self.at = match (value, quote) {
+            (None, _) => {
+                self.mark(T::True, end);
+                end
+            }
+            (Some(value), None) => {
+                let rest = self.source[value..].iter();
+                let is_value = |byte: &&u8| !byte.is_ascii_whitespace() && **byte != b'>';
+                let end = value + rest.take_while(is_value).count();
+                self.text(value, end, &[]);
+                end
+            }
+            (Some(value), Some(_)) if is_bound => {
+                let end = close.unwrap_or_else(|| self.line_end(value + 1));
+                if self.is_blank(value + 1, end) {
+                    self.mark(T::Null, end);
+                } else {
+                    self.php(value + 1, end);
+                }
+                close.map_or(end, |close| close + 1)
+            }
+            (Some(value), Some(_)) => {
+                let end = close.map_or(value, |close| close + 1);
+                if echoes.is_empty() {
+                    self.push(T::LiteralString, value, end);
+                } else {
+                    self.text(value, end, &echoes);
+                }
+                end
+            }
+        };
+        self.mark(T::Comma, self.at);
+    }
+
+    /// 引用符の閉じる位置。中の `{{ … }}` の中身を `echoes` に入れる。
+    fn quoted(
+        &mut self,
+        inside: usize,
+        quote: u8,
+        echoes: &mut Vec<(usize, usize)>,
+    ) -> Option<usize> {
+        let mut at = inside;
+        loop {
+            at += memchr2(quote, b'{', &self.source[at..])?;
+            let rest = &self.source[at..];
+            if rest[0] == quote {
+                return Some(at);
+            }
+            let is_raw = rest.starts_with(b"{!!");
+            if !is_raw && (!rest.starts_with(b"{{") || rest.starts_with(b"{{--")) {
+                at += 1;
+                continue;
+            }
+            let width = 2 + usize::from(is_raw);
+            let close = self.echo_close(at + width, is_raw)?;
+            echoes.push((at + width, close));
+            at = close + width;
+        }
+    }
+
+    /// 文字列の値。`echoes` は、中に書いた式。
+    fn text(&mut self, start: usize, end: usize, echoes: &[(usize, usize)]) {
+        self.mark(T::StringCast, start);
+        self.mark(T::LeftParenthesis, start);
+        let mut is_empty = true;
+        for &(start, end) in echoes {
+            if self.is_blank(start, end) {
+                continue;
+            }
+            if !is_empty {
+                self.mark(T::Dot, start);
+            }
+            is_empty = false;
+            self.mark(T::LeftParenthesis, start);
+            self.php(start, end);
+            self.mark(T::RightParenthesis, end);
+        }
+        if is_empty {
+            self.mark(T::Null, start);
+        }
+        self.mark(T::RightParenthesis, end);
+    }
+
+    fn is_blank(&self, start: usize, end: usize) -> bool {
+        self.source[start..end].iter().all(u8::is_ascii_whitespace)
+    }
+
+    /// タグの中の `byte` を読んだ後。
     fn attribute(&mut self, byte: u8) {
+        if (self.tag, byte) == (Tag::Inside, b'>') {
+            self.at -= 1;
+            self.end_tag();
+            return;
+        }
         self.tag = match (self.tag, byte) {
-            (Tag::Outside, _) | (Tag::Inside, b'>') => Tag::Outside,
             (Tag::Inside, b'"' | b'\'') => Tag::Quoted(byte),
             (Tag::Quoted(quote), _) if quote == byte => Tag::Inside,
             (Tag::Inside, b':') if self.source[self.at - 2].is_ascii_whitespace() => {
@@ -391,8 +769,7 @@ impl<'a> Reader<'a> {
             self.at = end;
             return;
         }
-        let is_name = |byte: &u8| is_word(*byte) || b"-:.@%".contains(byte);
-        let length = rest.iter().take_while(|byte| is_name(byte)).count();
+        let length = rest.iter().take_while(|byte| is_attribute(**byte)).count();
         // `::name` は、Alpine などに渡す `:name` の書き方。
         let is_escaped = rest.first() == Some(&b':');
         self.at += length;
@@ -410,7 +787,7 @@ impl<'a> Reader<'a> {
 
     /// 式 1 つの文。
     fn value(&mut self, start: usize, end: usize) {
-        if self.source[start..end].iter().all(u8::is_ascii_whitespace) {
+        if self.is_blank(start, end) {
             return;
         }
         self.php(start, end);
@@ -780,6 +1157,14 @@ mod tests {
                 T::Colon => ":",
                 T::Bang => "!",
                 T::Break => "break",
+                T::Comma => ",",
+                T::DotDotDot => "...",
+                T::LeftBracket => "[",
+                T::RightBracket => "]",
+                T::StringCast => "(string)",
+                T::Dot => ".",
+                T::True => "true",
+                T::Null => "null",
                 _ => value,
             };
             Some(mark.to_owned())
@@ -890,7 +1275,22 @@ mod tests {
         assert_reads(&[
             (
                 "<x-a :b=\"$c->d()\" :$e ::f=\"g\" h=\"i > {{ $j }}\" :k='$l' /> :m=\"$n\"",
-                "x-a ( ) ; $c -> d ( ) ; $e ; {{ $j ; $l ;",
+                "x-a ( b : $c -> d ( ) , $e , ::f : \"g\" , h : (string) ( ( $j ) ) , \
+                 k : $l , ) ; / ( ) ;",
+            ),
+            (
+                "<x-a.b c d=e f='' {{ $attributes->g() }} @class(['h' => $i]) @click=\"j\">",
+                "x-a.b ( c : true , d : (string) ( null ) , f : '' , \
+                 ... $attributes -> g ( ) , @class ( [ 'h' => $i ] ) , \
+                 @click : \"j\" , ) ;",
+            ),
+            (
+                "<x-a b=\"{{ $c }} {!! $d !!}\"><x-slot:e></x-slot></x-a>",
+                "x-a ( b : (string) ( ( $c ) . ( $d ) ) , ) ; x-slot:e ( ) ; /x-a ( ) ;",
+            ),
+            (
+                "<x-a :b=\"$c\" @if($d) :e=\"$f\" @endif />",
+                "x-a ( b : $c , ... [ ] ) ; if ( $d ) { $f ; } / ( ) ;",
             ),
             ("<div :a=\"b\"><livewire:c :d=\"$e\">", "$e ;"),
         ]);
@@ -907,9 +1307,18 @@ mod tests {
             ),
             ("@if($a)", "if ( $a ) { }"),
             ("@endif @else @endforeach @case(1) @", ""),
-            ("<x-a :b=\"$c->\n", "x-a ( ) ; $c -> ;"),
+            ("<x-a :b=\"$c->\n", "x-a ( b : $c -> , ) ;"),
         ] {
             assert_eq!(read(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn known_directives_are_offered() {
+        let offered: Vec<_> = DIRECTIVES.map(str::to_ascii_lowercase).into();
+        for known in BRANCHES.iter().chain(&SECTIONS).chain(&CALLS) {
+            let known = str::from_utf8(known).unwrap();
+            assert!(offered.iter().any(|name| name == known), "{known}");
         }
     }
 

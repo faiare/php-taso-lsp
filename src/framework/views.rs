@@ -47,6 +47,13 @@ pub fn collect(program: &Program) -> Option<Renderer> {
             },
             _ => None,
         };
+        if let Node::FunctionCall(call) = node
+            && let Expression::Identifier(name) = call.function
+            && let Some(component) = name.value().strip_prefix(b"x-")
+        {
+            let named = component_views(&text(component));
+            views.extend(named.iter().map(|name| view(name)));
+        }
         // 名前の位置は、呼ぶものによって違う。ビューの名前でないものが混ざっても、評価するときに分かる。
         let written = arguments.into_iter().flat_map(|list| &list.arguments);
         views.extend(written.filter_map(|argument| match argument.value() {
@@ -64,6 +71,13 @@ pub fn collect(program: &Program) -> Option<Renderer> {
         syntax: Syntax::written(program),
         source: program.source_text.into(),
     })
+}
+
+/// クラスのないコンポーネント `<x-…>` のテンプレートになる名前。どれか 1 つがある。
+pub fn component_views(name: &str) -> [String; 3] {
+    let last = name.rsplit('.').next().unwrap_or(name);
+    let view = format!("components.{name}");
+    [format!("{view}.index"), format!("{view}.{last}"), view]
 }
 
 /// `view(…)` と、別のテンプレートを使う Blade のディレクティブ。

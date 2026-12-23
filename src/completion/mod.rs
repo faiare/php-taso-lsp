@@ -12,6 +12,7 @@ mod place;
 mod signature;
 mod view;
 
+use crate::blade::DIRECTIVES;
 use crate::framework::Framework;
 pub use crate::header::Edit;
 use crate::header::Header;
@@ -90,6 +91,8 @@ pub struct Completion {
     pub is_incomplete: bool,
     /// `range` に、この種類の名前を書く。候補は、ファイルを読める [`crate::keys`] で作る。
     pub key: Option<KeyKind>,
+    /// `range` に、テンプレートのこのコンポーネント（`<x-…>`）の属性の名前を書く。候補は [`crate::keys`] で作る。
+    pub attribute_of: Option<String>,
 }
 
 /// 大文字と小文字を区別せずに、`prefix` で始まるか。
@@ -132,7 +135,19 @@ pub fn complete(index: &Index, syntax: Syntax, source: &str, offset: usize) -> C
     let written = &source[place.start..offset];
     let whole = |items| (written, items, false);
     let (word, items, is_incomplete) = match place.what {
+        What::Nothing if let Some(written) = directive(syntax, &source[..offset]) => {
+            let names = DIRECTIVES.iter().filter(|name| starts_with(name, written));
+            let items = names.map(|name| Item::new(name, ItemKind::Keyword));
+            (written, items.collect(), false)
+        }
         What::Nothing => whole(Vec::new()),
+        What::Attribute(component) => {
+            return Completion {
+                range: TextRange::at(place.start, written.len()),
+                attribute_of: Some(component),
+                ..Completion::default()
+            };
+        }
         What::Member => whole(request.members(Access::Object, written)),
         What::StaticMember(left) => whole(request.static_members(&left, written)),
         What::TraitMethod(name) => {
@@ -209,7 +224,17 @@ pub fn complete(index: &Index, syntax: Syntax, source: &str, offset: usize) -> C
         items,
         is_incomplete,
         key: None,
+        attribute_of: None,
     }
+}
+
+/// テンプレートの地の文で打ちかけの、`@` の後ろ。
+fn directive(syntax: Syntax, before: &str) -> Option<&str> {
+    let (outside, written) = before.rsplit_once('@').filter(|_| syntax.is_blade())?;
+    let is_word = |letter: char| letter.is_alphanumeric() || letter == '_';
+    // `a@b.com` と、文字どおりの `@@if`。
+    let is_directive = !outside.ends_with(|letter| is_word(letter) || letter == '@');
+    (is_directive && written.chars().all(is_word)).then_some(written)
 }
 
 /// 名前空間（なければ `None`）と、最後の名前。

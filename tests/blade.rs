@@ -343,7 +343,6 @@ fn members_and_variables_are_offered() {
 fn nothing_is_offered_outside_of_php() {
     for marked in [
         "<p>str<></p>",
-        "@fore<>",
         "@{{ str<> }}",
         "{{-- str<> --}}",
         "<div :a=\"str<>\">",
@@ -584,4 +583,163 @@ fn declared_properties_are_variables_of_any_type() {
         "@props(['type' => 'info', 'message']) {{ $<> }}",
         &["$type", "$message"],
     );
+}
+
+/// コントローラーの変数を使うテンプレート `page` があるとき、`components/card.blade.php` に書いた `source` の
+/// `show(...)` に渡した値の型。
+#[track_caller]
+fn card(page: &str, source: &str, expected: &[&str]) {
+    let controller = controller("view('page', ['post' => $post, 'title' => 'a']);");
+    let path = "resources/views/components/card.blade.php";
+    let files = [
+        ("app/Http/Controllers/Tried.php", &*controller),
+        ("resources/views/page.blade.php", page),
+        (path, source),
+    ];
+    let mut index = SAMPLE.clone();
+    for (path, source) in files {
+        let path = root().join(path);
+        let arena = LocalArena::new();
+        let summary = summarize_source(&arena, source.as_bytes(), Syntax::of(&path));
+        index.set(path, summary.unwrap());
+    }
+    let arena = LocalArena::new();
+    let program = Syntax::of(&root().join(path)).parse(&arena, source.as_bytes());
+    let mut shown = Shown::default();
+    analyze(program, &index, &mut shown);
+    assert_eq!(shown.types, expected, "{page} {source}");
+}
+
+#[test]
+fn components_receive_the_types_of_their_attributes() {
+    let post = "App\\Models\\Post";
+    let slot = "Illuminate\\View\\ComponentSlot";
+    let show = "{{ show($post) }}";
+    for page in [
+        "<x-card :post=\"$post\" />",
+        "<x-card :$post></x-card>",
+        "<x-card title='a' :post='$post' @class(['a' => $title]) @click=\"b\">a</x-card>",
+        "@if($title) <x-card\n  {{-- a > b --}}\n  :post=\"$post\"\n> @endif",
+        "@foreach([$post] as $a) <x-card :post=\"$a\" /> @endforeach",
+    ] {
+        card(page, show, &[post]);
+    }
+    card(
+        "<x-card user-name=\"{{ $title }}\" is_new b=c d=\"\" ::e=\"f\" />",
+        "{{ show($userName, $is_new, $isNew, $b, $d, $e) }}",
+        &["string", "bool", "bool", "string", "string", "<missing>"],
+    );
+    // 渡す値の違う所がある。
+    let twice = "<x-card :post=\"$post\" /> <x-card :post=\"$title\" />";
+    card(twice, show, &["App\\Models\\Post|string"]);
+    // 何を渡すか分からない所がある。
+    for page in [
+        "<x-card :post=\"$post\" /> <x-card {{ $attributes }} />",
+        "<x-card :post=\"$post\" /> <x-card {{ $attributes->merge(['a' => 1]) }} />",
+        "<x-card :post=\"$post\" @if($title) :title=\"$title\" @endif />",
+        "<x-card :post=\"$unknown\" />",
+        "<x-other :post=\"$post\" />",
+    ] {
+        card(page, show, &["<missing>"]);
+    }
+    // `<x-slot>` は、囲んでいるコンポーネントのもの。
+    for page in [
+        "<x-card><x-slot:foot-note class=\"a\">a</x-slot></x-card>",
+        "<x-card><x-slot name=\"footNote\">a</x-slot></x-card>",
+        "<x-card><x-icon /><x-other :a=\"$title\">b</x-other><x-slot:footNote>a</x-slot></x-card>",
+        "<x-card><x-other @if($title) a @endif /><x-slot:footNote>a</x-slot></x-card>",
+    ] {
+        card(page, "{{ show($footNote) }}", &[slot]);
+    }
+    let other = "<x-card :post=\"$post\"><x-other><x-slot:post>a</x-slot></x-other></x-card>";
+    card(other, show, &[post]);
+    let named = "<x-card :post=\"$post\"><x-slot :name=\"$title\">a</x-slot></x-card>";
+    card(named, show, &["<missing>"]);
+}
+
+#[test]
+fn declared_properties_are_also_of_the_type_of_their_defaults() {
+    let page = "<x-card :post=\"$post\" title=\"a\" /> <x-card :post=\"$post\" />";
+    card(
+        page,
+        "@props(['post', 'title' => null, 'size' => 1]) {{ show($post, $title, $size) }}",
+        &["App\\Models\\Post", "?string", "<missing>"],
+    );
+    card(
+        page,
+        "@aware(['post' => 1]) {{ show($post) }}",
+        &["<missing>"],
+    );
+}
+
+#[test]
+fn components_with_classes_receive_only_their_properties() {
+    let class = "<?php namespace App\\View\\Components;\n\
+        class Tried extends \\Illuminate\\View\\Component {\n\
+        public function __construct(public string $title) {}\n\
+        public function render() { return view('components.tried'); } }";
+    let mut index = SAMPLE.clone();
+    let template = "resources/views/components/tried.blade.php";
+    let source = "{{ show($title, $size) }}";
+    for (path, source) in [
+        ("app/View/Components/Tried.php", class),
+        (
+            "resources/views/page.blade.php",
+            "<x-tried :title=\"1\" :size=\"2\" />",
+        ),
+        (template, source),
+    ] {
+        let path = root().join(path);
+        let arena = LocalArena::new();
+        let summary = summarize_source(&arena, source.as_bytes(), Syntax::of(&path));
+        index.set(path, summary.unwrap());
+    }
+    let arena = LocalArena::new();
+    let program = Syntax::of(&root().join(template)).parse(&arena, source.as_bytes());
+    let mut shown = Shown::default();
+    analyze(program, &index, &mut shown);
+    assert_eq!(shown.types, ["string", "<missing>"]);
+}
+
+#[test]
+fn directives_are_offered_in_text() {
+    offers("<p>@for<></p>", &["for", "foreach", "forelse"]);
+    offers("@<>", &["if", "endif", "includeWhen"]);
+    let nothing = |marked: &str| {
+        let offset = marked.find("<>").unwrap();
+        let source = marked.replacen("<>", "", 1);
+        let found = complete(&index(&source), Syntax::of(&template()), &source, offset);
+        assert_eq!(found.items, [], "{marked}");
+    };
+    nothing("a@for<>");
+    nothing("@@for<>");
+    nothing("<x-a fo<> />");
+    nothing("<x-slot fo<> />");
+}
+
+#[test]
+fn renaming_variables_keeps_the_names_of_attributes() {
+    let source = "@php($post = 1) {{ $post }} <x-a :$post :b=\"$post\" />";
+    let index = index(source);
+    let read = read(source);
+    let root = root();
+    let project = Project {
+        index: &index,
+        root: &root,
+        read: &read,
+        cancelled: &AtomicBool::new(false),
+    };
+    let at = |nth: usize| {
+        let start = source.match_indices("$post").nth(nth).unwrap().0 + 1;
+        TextRange {
+            start: u32::try_from(start).unwrap(),
+            end: u32::try_from(start + 4).unwrap(),
+        }
+    };
+    let renamed = rename(&project, &template(), &Symbol::Variable(at(0)), "entry").unwrap();
+    let ranges = |places: Vec<Location>| -> Vec<TextRange> {
+        places.into_iter().map(|place| place.range).collect()
+    };
+    assert_eq!(ranges(renamed.edits), [at(0), at(1), at(3)]);
+    assert_eq!(ranges(renamed.maybe), [at(2)]);
 }

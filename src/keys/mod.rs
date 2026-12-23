@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use mago_allocator::LocalArena;
 use mago_syntax::cst::Program;
 
+use crate::framework::{COMPONENTS, component_class};
 use crate::index::Index;
 use crate::infer::{KeyKind, Observer, analyze};
 use crate::parse::{Syntax, TextRange, parse};
@@ -21,8 +22,6 @@ use routes::Routes;
 const FRAMEWORK: &str = "vendor/laravel/framework";
 /// ルートのファイルが、ほかのファイルを読む深さ。
 const MAX_LOADS: usize = 4;
-/// クラスのコンポーネントの名前空間。
-const COMPONENTS: &str = "App\\View\\Components\\";
 
 /// ファイルの内容。読めなければ `None`。
 pub type Read<'a> = dyn Fn(&Path) -> Option<Vec<u8>> + 'a;
@@ -246,6 +245,29 @@ impl<'a> App<'a> {
         });
         let short: Vec<Key> = short.collect();
         found.extend(short);
+        found
+    }
+
+    /// `<x-component>` が受け取る属性。コンストラクターの引数か、テンプレートの `@props` に書いたもの。
+    #[must_use]
+    pub fn attributes(&self, component: &str) -> Vec<String> {
+        if let Some(class) = component_class(self.index, component) {
+            let constructor = self.index.method(&class.name, "__construct");
+            let parameters = constructor
+                .into_iter()
+                .flat_map(|found| &found.member.parameters);
+            return parameters.map(|parameter| kebab(&parameter.name)).collect();
+        }
+        let mut found = Vec::new();
+        for key in self.find(KeyKind::Component, component) {
+            let Some(source) = (self.read)(&key.path) else {
+                continue;
+            };
+            let arena = LocalArena::new();
+            let program = Syntax::of(&key.path).parse(&arena, &source);
+            let names = entries::props(program).into_iter();
+            found.extend(names.map(|name| kebab(&name)));
+        }
         found
     }
 
