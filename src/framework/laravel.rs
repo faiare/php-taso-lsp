@@ -3,6 +3,9 @@
 //! 仕組みは Laravel のソースのとおりにたどり、名前の対応はできるだけ、索引にあるソースから集めた
 //! [`super::facts`] を使う。
 
+mod resource;
+mod strings;
+
 use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -10,12 +13,12 @@ use std::sync::Arc;
 
 use foldhash::HashMap;
 use mago_syntax::cst::{
-    Access, Argument, ArrayElement, Call, ClassLikeConstantSelector, ClassLikeMemberSelector,
-    Expression, Literal, LiteralString, Node,
+    Access, ArrayElement, Call, ClassLikeConstantSelector, ClassLikeMemberSelector, Expression,
+    Literal, LiteralString, Node,
 };
 
 use super::facts::{Cast, Casts, ClassFacts, FileFacts};
-use super::{Method, Property};
+use super::{Method, Names, Property};
 use crate::index::{Class, ClassKind, Found, Function, Index, MemberKind, Visibility};
 use crate::infer::Symbol;
 use crate::names::{NameScope, text};
@@ -50,37 +53,9 @@ const TO_ONE: [&str; 4] = [
     "Illuminate\\Database\\Eloquent\\Relations\\BelongsTo",
 ];
 
-/// 関係の名前を文字列で受け取るメソッドと、すべての引数がそうか（でなければ最初だけ）。
+/// 経路を登録するメソッドと、処理を渡す引数の位置。
 ///
-/// 引数の型は `string` か `array` としか書かれていないので、名前で決める。
-const TAKES_RELATIONS: [(&str, bool); 24] = [
-    ("with", true),
-    ("without", true),
-    ("withonly", true),
-    ("withcount", true),
-    ("withexists", true),
-    ("load", true),
-    ("loadmissing", true),
-    ("loadcount", true),
-    ("loadexists", true),
-    ("withwherehas", false),
-    ("has", false),
-    ("orhas", false),
-    ("doesnthave", false),
-    ("ordoesnthave", false),
-    ("wherehas", false),
-    ("orwherehas", false),
-    ("wheredoesnthave", false),
-    ("orwheredoesnthave", false),
-    ("whererelation", false),
-    ("orwhererelation", false),
-    ("withsum", false),
-    ("withmax", false),
-    ("withmin", false),
-    ("withavg", false),
-];
-
-/// 経路を登録するメソッドと、処理を渡す引数の位置。名前で決める理由は、上と同じ。
+/// 引数の型からは分からないので、名前で決める。
 const TAKES_ACTION: [(&str, usize); 10] = [
     ("get", 1),
     ("post", 1),
@@ -108,6 +83,8 @@ enum Kind {
     Model,
     Builder,
     Relation,
+    /// API リソース。値を並べるもの（`ResourceCollection`）は含まない。
+    Resource,
     Other,
 }
 
@@ -123,6 +100,8 @@ pub(super) struct Laravel<'a> {
     user: OnceCell<Option<Type>>,
     /// モデルと、その独自の Builder。
     builders: RefCell<HashMap<String, Option<Arc<str>>>>,
+    /// API リソースと、包むクラス。
+    wrapped: RefCell<HashMap<String, Option<Arc<str>>>>,
 }
 
 impl<'a> Laravel<'a> {
@@ -136,6 +115,7 @@ impl<'a> Laravel<'a> {
             bindings: OnceCell::new(),
             user: OnceCell::new(),
             builders: RefCell::default(),
+            wrapped: RefCell::default(),
         })
     }
 
@@ -148,6 +128,8 @@ impl<'a> Laravel<'a> {
             (MODEL, Kind::Model),
             (BUILDER, Kind::Builder),
             (RELATION, Kind::Relation),
+            (resource::COLLECTION, Kind::Other),
+            (resource::RESOURCE, Kind::Resource),
         ];
         let mut parents = self.parents(class);
         let kind = parents.find_map(|class| {
@@ -325,6 +307,7 @@ impl<'a> Laravel<'a> {
                 let model = self.model_of(object);
                 self.on_builder((class, name), object, model.as_deref(), found)
             }
+            Kind::Resource => self.on_resource((class, name), object, found),
             Kind::Other => {
                 let Some(found) = found else {
                     // 契約にないメソッドは、容器が作る実装のもの。
@@ -600,7 +583,10 @@ impl<'a> Laravel<'a> {
     // プロパティ。
 
     pub(super) fn property(&self, class: &str, name: &str, object: &Type) -> Option<Property> {
-        let mut property = self.magic(class, name, object)?;
+        let mut property = match self.wrapped(class) {
+            Some(wrapped) => self.wrapped_property(&wrapped?, name)?,
+            None => self.magic(class, name, object)?,
+        };
         if property.r#type.has_placeholders() {
             property.r#type = Type::Missing;
         }
@@ -856,6 +842,14 @@ impl<'a> Laravel<'a> {
                     names.extend(self.public_methods(&model));
                 }
             }
+            Kind::Resource if through_instance => {
+                if let Some(wrapped) = self.wrapped(class).flatten() {
+                    names.extend(self.public_methods(&wrapped));
+                    if self.kind(&wrapped) == Kind::Model {
+                        names.extend(self.query_methods(&wrapped));
+                    }
+                }
+            }
             _ => {}
         }
         // 宣言のとおりに呼べるものを除く。
@@ -898,6 +892,9 @@ impl<'a> Laravel<'a> {
     }
 
     pub(super) fn property_names(&self, class: &str) -> Vec<String> {
+        if let Some(wrapped) = self.wrapped(class) {
+            return wrapped.map_or_else(Vec::new, |wrapped| self.wrapped_names(&wrapped));
+        }
         if self.kind(class) != Kind::Model {
             return Vec::new();
         }
@@ -954,26 +951,17 @@ impl<'a> Laravel<'a> {
         call: &Call,
         called: Option<&Symbol>,
         receiver: &Type,
+        from: Option<&str>,
         names: &NameScope,
-    ) -> Vec<(TextRange, Symbol)> {
-        let mut found = Vec::new();
+    ) -> Names {
+        let mut written = Names::default();
         let Some(name) = method_name(call) else {
-            return found;
+            return written;
         };
         let name = name.to_lowercase();
         let arguments = &call.get_argument_list().arguments;
-        if let Some(Symbol::Method { class, .. }) = called
-            && class.starts_with(ELOQUENT)
-            && let Some((_, all)) = TAKES_RELATIONS.iter().find(|(method, _)| *method == name)
-            && let Some(model) = self.receiving_model(receiver)
-        {
-            let taken = if *all { usize::MAX } else { 1 };
-            for argument in arguments.iter().take(taken).map(Argument::value) {
-                for string in strings(argument) {
-                    self.relations_in(string, &model, &mut found);
-                }
-            }
-        }
+        self.members_in(call, &name, called, receiver, &mut written);
+        self.actions_named_in(call, &name, (receiver, from), names, &mut written);
         let is_router = |r#type: &Type| {
             let class = r#type.class_name();
             class.is_some_and(|class| ROUTERS.contains(&&**class))
@@ -987,70 +975,15 @@ impl<'a> Laravel<'a> {
                         Node::Expression(argument.value()),
                         &controller,
                         names,
-                        &mut found,
+                        &mut written.found,
                     );
                 }
             }
             if let Some(action) = action(call, &name) {
-                found.extend(self.action(action, names));
+                written.found.extend(self.action(action, names));
             }
         }
-        found
-    }
-
-    /// 関係の名前を尋ねるモデル。
-    fn receiving_model(&self, receiver: &Type) -> Option<Arc<str>> {
-        let class = receiver.class_name()?;
-        match self.kind(class) {
-            Kind::Model => Some(class.clone()),
-            Kind::Builder | Kind::Relation => self.model_of(receiver),
-            _ if self.index.is_subclass(class, COLLECTION) => match receiver {
-                Type::Class { name, arguments } => {
-                    let is_base = |name: &str| *name == *COLLECTION;
-                    let found = self.index.find_arguments(name, arguments, &is_base)?;
-                    found.get(1)?.class_name().cloned()
-                }
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    /// `'comments.author:id,name'` の中の関係。
-    fn relations_in(
-        &self,
-        string: &LiteralString,
-        model: &str,
-        found: &mut Vec<(TextRange, Symbol)>,
-    ) {
-        let Some((written, mut start)) = content(string) else {
-            return;
-        };
-        let path = written.split([':', ' ']).next().unwrap_or(&written);
-        let mut model = Type::class(model);
-        for name in path.split('.') {
-            let Some(method) = model.class_name().and_then(|m| self.declared(m, name)) else {
-                return;
-            };
-            let Some(relation) = self.relation(&method, &model) else {
-                return;
-            };
-            found.push((
-                TextRange::at(start, name.len()),
-                Symbol::Method {
-                    class: method.owner.name.clone(),
-                    name: method.member.name.clone(),
-                },
-            ));
-            start += name.len() + 1;
-            let Type::Class { arguments, .. } = relation else {
-                return;
-            };
-            let Some(related) = arguments.into_iter().next() else {
-                return;
-            };
-            model = related;
-        }
+        written
     }
 
     /// `[PostController::class, 'index']` か `'App\Http\Controllers\PostController@index'`。
@@ -1146,16 +1079,17 @@ impl<'a> Laravel<'a> {
 
     // 参照の検索。
 
+    /// トレイトは、どのモデルで使うか分からない。
+    fn can_be_model(&self, class: &Class) -> bool {
+        class.kind == ClassKind::Trait || self.kind(&class.name) == Kind::Model
+    }
+
     pub(super) fn other_names(&self, symbol: &Symbol) -> Vec<String> {
         let Symbol::Method { class, name } = symbol else {
             return Vec::new();
         };
-        // トレイトは、どのモデルで使うか分からない。
         let class = self.index.class(class);
-        let can_be_model = class.is_some_and(|class| {
-            class.kind == ClassKind::Trait || self.kind(&class.name) == Kind::Model
-        });
-        if !can_be_model {
+        if !class.is_some_and(|class| self.can_be_model(class)) {
             return Vec::new();
         }
         if let Some(scope) = strip_word(name, "scope") {
@@ -1252,25 +1186,6 @@ fn class_constant(value: &Expression, names: &NameScope) -> Option<String> {
         }
         _ => None,
     }
-}
-
-/// 文字列か、配列に並べた文字列（値を付けたものでは、キー）。
-fn strings<'a>(value: &'a Expression<'a>) -> Vec<&'a LiteralString<'a>> {
-    let string = |value: &'a Expression<'a>| match value {
-        Expression::Literal(Literal::String(string)) => Some(string),
-        _ => None,
-    };
-    let elements = match value {
-        Expression::Array(array) => &array.elements,
-        Expression::LegacyArray(array) => &array.elements,
-        value => return string(value).into_iter().collect(),
-    };
-    let strings = elements.iter().filter_map(|element| match element {
-        ArrayElement::KeyValue(element) => string(element.key),
-        ArrayElement::Value(element) => string(element.value),
-        _ => None,
-    });
-    strings.collect()
 }
 
 /// 文字列の中身と、その始まる位置。`\` などで綴りが値と違うものは除く。

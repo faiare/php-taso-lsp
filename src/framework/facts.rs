@@ -11,6 +11,7 @@ use mago_syntax::cst::{
     Variable,
 };
 
+use super::passed::Passed;
 use crate::hint::hint_type;
 use crate::names::{NameScope, text, variable_name, written};
 
@@ -39,6 +40,8 @@ pub struct ClassFacts {
     pub builder: Option<Arc<str>>,
     /// `#[CollectedBy]` か `$collectionClass`。
     pub collection: Option<Arc<str>>,
+    /// `#[UseResource]`。
+    pub resource: Option<Arc<str>>,
     pub entity: Option<Entity>,
     /// `ServiceEntityRepository` のコンストラクターに渡す、扱うエンティティ。
     pub managed: Option<Arc<str>>,
@@ -81,7 +84,7 @@ pub struct Relation {
     pub has_default: bool,
 }
 
-/// 設定のファイル（配列を返すだけのファイル）に書かれたこと。
+/// 1 つのファイルに書かれたこと。[`Self::passed`] のほかは、設定のファイル（配列を返すだけのファイル）のもの。
 #[derive(Debug, Default, PartialEq)]
 pub struct FileFacts {
     /// `config/app.php` の `aliases`。
@@ -92,6 +95,8 @@ pub struct FileFacts {
     pub user_models: Vec<Named>,
     /// Symfony の `security` の設定の、利用者のクラス。エンティティでないものは `None`。
     pub user_classes: Vec<Option<Arc<str>>>,
+    /// API リソースに渡した値。
+    pub passed: Vec<Passed>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -133,6 +138,7 @@ pub fn of_class<'a>(
         match &*name {
             "UseEloquentBuilder" => reader.facts.builder = value,
             "CollectedBy" => reader.facts.collection = value,
+            "UseResource" => reader.facts.resource = value,
             _ => {}
         }
     }

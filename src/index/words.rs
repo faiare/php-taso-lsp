@@ -24,6 +24,11 @@ impl Words {
         hashes.dedup();
         Self(hashes.into())
     }
+
+    /// `word` があるか。違う単語でも、要約値が同じなら `true`。
+    pub(super) fn contains(&self, word: &str) -> bool {
+        self.0.binary_search(&hash(word.as_bytes())).is_ok()
+    }
 }
 
 impl Index {

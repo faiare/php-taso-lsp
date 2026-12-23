@@ -256,6 +256,26 @@ impl Member {
         found
     }
 
+    /// 探す宣言。
+    pub(crate) fn symbols(&self) -> impl Iterator<Item = Symbol> {
+        let owners = self.owners.iter();
+        owners.map(|owner| self.kind.symbol(owner, &self.declared))
+    }
+
+    /// 文字列に書かれた、名前空間を省いたかもしれないクラス `written` から使った、同じ名前の指すもの。
+    pub(crate) fn reach_written(&self, index: &Index, written: &str) -> Reach {
+        if index.class(written).is_some() {
+            return self.reach(index, written, self.kind);
+        }
+        let suffix = format!("\\{}", written.to_ascii_lowercase());
+        let mut relatives = self.relatives.iter();
+        if relatives.any(|class| class.ends_with(&suffix)) {
+            Reach::Maybe
+        } else {
+            Reach::Not
+        }
+    }
+
     pub(crate) fn is(&self, symbol: &Symbol) -> bool {
         let (kind, class, name) = match symbol {
             Symbol::Method { class, name } => (MemberKind::Method, class, name),

@@ -5,6 +5,8 @@
 
 pub(crate) mod facts;
 mod laravel;
+pub(crate) mod passed;
+mod phpunit;
 mod symfony;
 
 use std::collections::HashSet;
@@ -13,7 +15,7 @@ use std::sync::Arc;
 use mago_syntax::cst::{AttributeList, Call, ClassLikeMember};
 
 use crate::index::{Class, Found, Function, Index};
-use crate::infer::Symbol;
+use crate::infer::{Mention, Observer, Role, Symbol};
 use crate::names::NameScope;
 use crate::parse::TextRange;
 use crate::types::Type;
@@ -48,6 +50,30 @@ pub(crate) struct Property {
     /// 宣言がなければ（データベースの列など）`None`。
     pub symbol: Option<Symbol>,
     pub r#type: Type,
+}
+
+/// 文字列に書かれた、メンバーの名前とその場所。
+#[derive(Default)]
+pub(crate) struct Names {
+    pub found: Vec<(TextRange, Symbol)>,
+    /// 名前として読まれるが、指すものが決まらないもの。
+    pub mentions: Vec<(TextRange, Mention)>,
+}
+
+impl Names {
+    pub(crate) fn report(self, observer: &mut dyn Observer) {
+        for (range, symbol) in self.found {
+            observer.reference(range, Some(&symbol));
+        }
+        for (range, mention) in self.mentions {
+            observer.mention(range, &mention);
+        }
+    }
+
+    fn mention(&mut self, range: TextRange, role: Role, class: Option<&Arc<str>>) {
+        let class = class.cloned();
+        self.mentions.push((range, Mention { role, class }));
+    }
 }
 
 /// 1 つのファイルを評価する間だけ使う。
@@ -154,6 +180,28 @@ impl<'a> Framework<'a> {
         properties.collect()
     }
 
+    /// メンバーをほかの値に渡すクラス `class` の、渡す先のクラス。先が決まらなければ `Some(None)`。
+    pub(crate) fn wrapped(&self, class: &str) -> Option<Option<Arc<str>>> {
+        self.laravel.as_ref()?.wrapped(class)
+    }
+
+    /// 型の書かれていないプロパティ `name` の値。
+    pub(crate) fn value(&self, class: &str, name: &str) -> Option<Type> {
+        self.laravel.as_ref()?.value(class, name)
+    }
+
+    /// `role` の名前が、`symbol` を指しうるか。
+    pub(crate) fn fits(&self, role: Role, symbol: &Symbol) -> bool {
+        match symbol {
+            Symbol::Property { .. } => matches!(role, Role::Key | Role::Field),
+            Symbol::Method { class, name } => {
+                let laravel = self.laravel.as_ref();
+                laravel.is_some_and(|laravel| laravel.fits(role, class, name))
+            }
+            _ => false,
+        }
+    }
+
     /// 引数の値で決まる、呼び出しの型。
     pub(crate) fn returned(&self, called: Option<&Symbol>, arguments: &[Type]) -> Option<Type> {
         let called = called?;
@@ -164,43 +212,49 @@ impl<'a> Framework<'a> {
             .or_else(|| self.symfony.as_ref()?.returned(called, arguments))
     }
 
-    /// 呼び出しの引数の文字列に書かれた、メンバーの名前とその場所。`receiver` は呼ぶ相手。
+    /// 呼び出しの引数の文字列に書かれたもの。`receiver` は呼ぶ相手、`from` は呼び出しを書いたクラス。
     pub(crate) fn names_in(
         &self,
         call: &Call,
         called: Option<&Symbol>,
         receiver: &Type,
+        from: Option<&str>,
         names: &NameScope,
-    ) -> Vec<(TextRange, Symbol)> {
+    ) -> Names {
         let laravel = self.laravel.as_ref();
-        let mut found = laravel.map_or_else(Vec::new, |laravel| {
-            laravel.names_in(call, called, receiver, names)
+        let mut written = laravel.map_or_else(Names::default, |laravel| {
+            laravel.names_in(call, called, receiver, from, names)
         });
         if let Some(doctrine) = &self.doctrine {
-            doctrine.names_in(call, receiver, &mut found);
+            doctrine.names_in(call, receiver, &mut written);
         }
         if let Some(symfony) = &self.symfony {
-            symfony.names_in(call, called, receiver, names, &mut found);
+            symfony.names_in(call, called, receiver, names, &mut written.found);
+            symfony.fields_in(call, called, from, &mut written);
         }
-        found
+        written
     }
 
-    /// クラス `class` の属性と、決まったメソッドの中の文字列に書かれた、メンバーの名前とその場所。
+    /// クラス `class` の属性と、決まったメンバーの中の文字列に書かれたもの。
     pub(crate) fn names_in_class(
         &self,
         class: &str,
         attributes: &[AttributeList],
         members: &[ClassLikeMember],
         names: &NameScope,
-    ) -> Vec<(TextRange, Symbol)> {
-        let mut found = Vec::new();
+    ) -> Names {
+        let mut written = Names::default();
+        if let Some(laravel) = &self.laravel {
+            laravel.names_in_class(class, attributes, members, names, &mut written);
+        }
         if let Some(doctrine) = &self.doctrine {
-            doctrine.names_in_class(class, attributes, members, names, &mut found);
+            doctrine.names_in_class(class, attributes, members, names, &mut written.found);
         }
         if let Some(symfony) = &self.symfony {
-            symfony.names_in_class(class, attributes, members, names, &mut found);
+            symfony.names_in_class(class, attributes, members, names, &mut written.found);
         }
-        found
+        phpunit::names_in_class(self.index, class, members, names, &mut written.found);
+        written
     }
 }
 

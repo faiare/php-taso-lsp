@@ -42,7 +42,7 @@ use crate::types::Type;
 use deferred::Deferred;
 pub use expression::SUPERGLOBALS;
 use narrow::{is_property, known};
-pub use observer::{Observer, Symbol};
+pub use observer::{Mention, Observer, Role, Symbol};
 use outcome::Outcome;
 
 /// 変数の名前（`$` は付けない）から型。`$this` のプロパティの、分かっている型も入れる（[`narrow`]）。

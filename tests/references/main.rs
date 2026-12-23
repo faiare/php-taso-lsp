@@ -195,7 +195,7 @@ fn properties_and_constants_are_found() {
         &[(
             "a.php",
             "<?php class A { public static $y, $«x» = 1; function x($x) { self::$‹x›; static::$‹x› = $x; $this->‹x›; $this->x(); A::x; $this->X; } }
-            \"{$u->{?x?}} $v->{?x?}\"; A::$‹x›['x']; ['{?x?}' => 1];".replace("['x']", "['{?x?}']").as_str(),
+            \"{$u->{?x?}} $v->{?x?}\"; A::$‹x›['x']; ['x' => 1];",
         )],
     );
     check(
@@ -654,4 +654,32 @@ fn locate(path: &Path, source: &str, start: usize) -> Location {
         path: path.to_owned(),
         range: TextRange::at(start, length.unwrap_or(rest.len())),
     }
+}
+
+/// 名前として読まれると言える文字列だけを、分からないものとして答えること。
+#[test]
+fn strings_are_names_only_where_php_reads_them() {
+    let files = [(
+        "a.php",
+        r"<?php namespace App; class A { function «run»() {} } class B { function run() {} }
+        function f(A $a, B $b, $x) {
+            [$a, '{?run?}']; [$b, 'run']; [$x, '{?run?}']; [A::class, '{?run?}']; [B::class, 'run'];
+            ['App\A', '{?run?}']; ['walk', 'run']; ['run' => 'run']; $x['run']; trans('run');
+            'App\A::{?run?}'; 'A@{?run?}'; 'App\B@run'; 'Other@run';
+            method_exists($a, '{?run?}'); method_exists($b, 'run'); property_exists($a, 'run');
+            new \ReflectionMethod(A::class, '{?run?}'); new \ReflectionProperty(A::class, 'run');
+        }",
+    )];
+    check(&method(r"App\A", "run"), &files);
+}
+
+#[test]
+fn functions_are_named_in_strings_only_as_callables() {
+    check(
+        &Symbol::Function("go".into()),
+        &[(
+            "a.php",
+            "<?php function «go»() {} array_map('{?go?}', []); function_exists('{?go?}'); ['go' => 'go']; strlen('go');",
+        )],
+    );
 }

@@ -22,7 +22,7 @@ use super::{
 };
 use crate::docblock::{Name, Tag, TagKind, TypeSyntax, tags};
 use crate::documented::{DocScope, LocalNames};
-use crate::framework::facts;
+use crate::framework::{facts, passed};
 use crate::hint::{hint_type, parameter_type, with_default};
 use crate::names::{NameScope, text, variable_name, written};
 use crate::parse::TextRange;
@@ -40,7 +40,15 @@ pub fn summarize(program: &Program) -> FileSummary {
         },
     };
     collector.statements(program.statements.as_slice(), &mut Arc::default());
-    collector.summary
+    let mut summary = collector.summary;
+    // API リソースの名前空間。ほとんどのファイルにはないので、先に調べて木をたどる手間を省く。
+    if summary.words.contains("Resources") {
+        let passed = passed::collect(program);
+        if !passed.is_empty() {
+            summary.framework.get_or_insert_default().passed = passed;
+        }
+    }
+    summary
 }
 
 struct Collector<'a> {

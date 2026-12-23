@@ -515,7 +515,8 @@ fn references_follow_the_other_spellings() {
             "Topic::with('notes.‹notes›"
         ]
     );
-    assert_eq!(maybe, ["$y = ['‹notes›"]);
+    // 配列の値として書いただけのものは、関係の名前とは言えない。
+    assert_eq!(maybe, Vec::<String>::new());
 }
 
 #[test]
@@ -527,7 +528,7 @@ fn renaming_reports_the_other_spellings_and_edits_known_strings() {
         assert_eq!(scope.maybe.len(), 3);
         let relation = rename(project, &path, &method("notes"), "memos").unwrap();
         assert_eq!(relation.edits.len(), 4);
-        assert_eq!(relation.maybe.len(), 1);
+        assert_eq!(relation.maybe.len(), 0);
     });
 }
 

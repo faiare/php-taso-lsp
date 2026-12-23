@@ -103,12 +103,10 @@ impl<'a> Analyzer<'a> {
         };
         let list = call.get_argument_list();
         let called = member.symbol.as_ref();
-        let named = self
-            .framework
-            .names_in(call, called, &receiver, &self.names);
-        for (range, symbol) in named {
-            self.observer.reference(range, Some(&symbol));
-        }
+        let from = self.class.as_deref();
+        self.framework
+            .names_in(call, called, &receiver, from, &self.names)
+            .report(self.observer);
         let (arguments, returned) = self.apply(list, &member);
         let made = self.framework.returned(called, &arguments);
         let returned = made.unwrap_or(returned);
@@ -293,9 +291,14 @@ impl<'a> Analyzer<'a> {
             let Some(found) = found else {
                 return implicit.map(Member::from);
             };
+            let written = || match self.found_type(&found, &receiver(&found, object)) {
+                vague @ (Type::Missing | Type::Mixed) => {
+                    self.framework.value(class, name).unwrap_or(vague)
+                }
+                written => written,
+            };
             Some(Member {
-                r#type: implicit
-                    .unwrap_or_else(|| self.found_type(&found, &receiver(&found, object))),
+                r#type: implicit.unwrap_or_else(written),
                 signature: None,
                 // `@property` の実際の宣言は、どこにあるか分からない。
                 symbol: found.is_declared.then(|| Symbol::Property {

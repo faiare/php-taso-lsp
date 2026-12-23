@@ -12,13 +12,13 @@ use mago_syntax::cst::{
     MethodBody, Node, PartialArgument, Property,
 };
 
-use super::Method;
 use super::facts::{
     ClassFacts, Entity, UserProvider, elements, entries, security_extension, security_settings,
     user_providers,
 };
+use super::{Method, Names as Written};
 use crate::index::{Class, Index};
-use crate::infer::Symbol;
+use crate::infer::{Role, Symbol};
 use crate::names::{NameScope, text, variable_name};
 use crate::parse::TextRange;
 use crate::types::Type;
@@ -36,6 +36,7 @@ const CONTAINER: &str = "Psr\\Container\\ContainerInterface";
 const COMMAND: &str = "Symfony\\Component\\Console\\Command\\Command";
 const SUBSCRIBER: &str = "Symfony\\Component\\EventDispatcher\\EventSubscriberInterface";
 const FORM: &str = "Symfony\\Component\\Form\\FormInterface";
+const FORM_BUILDER: &str = "Symfony\\Component\\Form\\FormBuilderInterface";
 /// `FormFactoryInterface` と `FormFactory`。
 const FORM_FACTORY: &str = "Symfony\\Component\\Form\\FormFactory";
 const FORM_FLOW: &str = "Symfony\\Component\\Form\\Flow\\FormFlowTypeInterface";
@@ -187,7 +188,7 @@ impl<'a> Doctrine<'a> {
     }
 
     /// `findBy(['title' => ...], ['id' => 'ASC'])` のキー。
-    pub(super) fn names_in(&self, call: &Call, receiver: &Type, found: &mut Names) {
+    pub(super) fn names_in(&self, call: &Call, receiver: &Type, written: &mut Written) {
         let Some(method) = method_name(call) else {
             return;
         };
@@ -197,13 +198,24 @@ impl<'a> Doctrine<'a> {
         else {
             return;
         };
-        let Some(entity) = self.entity(&receiver.clone().strip_null()) else {
-            return;
+        let receiver = receiver.clone().strip_null();
+        let entity = self.entity(&receiver);
+        // リポジトリと分かるか、何も分からないものだけ。
+        let can_be_repository = match receiver.class_name() {
+            Some(class) => self.index.is_subclass(class, OBJECT_REPOSITORY),
+            None => !receiver.is_defined() || receiver == Type::Mixed,
         };
+        if entity.is_none() && !can_be_repository {
+            return;
+        }
         for (name, position) in *parameters {
             if let Some(value) = passed(call.get_argument_list(), name, *position) {
                 for (key, _) in pairs(value) {
-                    found.extend(field(self.index, &entity, key));
+                    if let Some(entity) = &entity {
+                        written.found.extend(field(self.index, entity, key));
+                    } else if let Some((name, start)) = content(key) {
+                        written.mention(TextRange::at(start, name.len()), Role::Field, None);
+                    }
                 }
             }
         }
@@ -517,6 +529,29 @@ impl<'a> Symfony<'a> {
         {
             let this = receiver.class_name().map_or("", |class| &**class);
             found.extend(self.controller(controller.value(), names, this));
+        }
+    }
+
+    /// フォームのクラスの `$builder->add('title')`。`data_class` の値を、同じ名前で読み書きする。
+    ///
+    /// オプションとアクセサーで、違うプロパティにもなるので、断定しない。
+    pub(super) fn fields_in(
+        &self,
+        call: &Call,
+        called: Option<&Symbol>,
+        from: Option<&str>,
+        written: &mut Written,
+    ) {
+        if let Some(Symbol::Method { class, name }) = called
+            && **class == *FORM_BUILDER
+            && &**name == "add"
+            && let Some(from) = from
+            && let Some(Some(data)) =
+                facts(self.index, from).find_map(|facts| facts.data_class.as_ref())
+            && let Some(field) = passed(call.get_argument_list(), "child", 0)
+            && let Some((name, start)) = content(field)
+        {
+            written.mention(TextRange::at(start, name.len()), Role::Field, Some(data));
         }
     }
 
