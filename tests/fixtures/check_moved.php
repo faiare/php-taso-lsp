@@ -81,7 +81,7 @@ function compiled(string $copy, array $files, string $label): array
         // `;` の行には、パスと行番号が書かれる。
         $dump = preg_replace('/^\s*;.*\n/m', '', $dump);
         // クロージャの名前には、行番号が付く。`use` の増減でずれる。
-        $dump = preg_replace('/(\{closure:[^{}]*):\d+\}/', '$1}', $dump);
+        $dump = preg_replace('/:\d+\}/', '}', $dump);
         // 無名クラスの名前には、パスと行番号が付く。
         $dump = preg_replace('/(@anonymous)[^"]*/', '$1', $dump);
         // 名前空間の中の短い名前の関数と定数は、外のものかもしれないので、囲む名前空間が付いて出る。

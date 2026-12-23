@@ -57,6 +57,13 @@ fn main() -> io::Result<()> {
     for (path, kept) in &result.kept {
         println!("変えない: {}: {kept}", path.display());
     }
+    for place in &result.maybe {
+        let source = fs::read(&place.path)?;
+        let line = source[..place.range.start as usize]
+            .split(|byte| *byte == b'\n')
+            .count();
+        println!("不明: {}:{line}", place.path.display());
+    }
     if !writes {
         return Ok(());
     }
