@@ -2,7 +2,7 @@
 
 //! 継承をたどるメンバーの検索。
 
-use super::narrow::{can_be_narrowed, narrow};
+use super::narrow::{can_be_narrowed, is_vague, narrow};
 use super::{Class, ClassDocs, ClassKind, Constant, Function, Index, Property};
 use crate::parse::TextRange;
 use crate::types::Type;
@@ -13,6 +13,8 @@ pub struct Found<'a, T> {
     /// 宣言しているクラス（トレイトのメンバーではトレイト）。
     pub owner: &'a Class,
     pub member: &'a T,
+    /// `@method` か `@property` にしかなければ `false`。どこで実際に宣言しているかは分からない。
+    pub is_declared: bool,
     /// メンバーの型か、戻り値の型。`self` は解決してあり、`static` は残っている。
     pub r#type: Type,
 }
@@ -23,6 +25,7 @@ impl<'a, T> Found<'a, T> {
         Self {
             owner,
             member,
+            is_declared: true,
             r#type: declared.bind(&Type::class(user), &Type::Static),
         }
     }
@@ -76,11 +79,17 @@ impl Index {
     #[must_use]
     pub fn method(&self, class: &str, name: &str) -> Option<Found<'_, Function>> {
         let mut found = self.member::<Function>(self.class(class)?, name, &mut Vec::new())?;
-        let documented = found.member.documented.as_ref();
-        if !documented.is_some_and(|docs| docs.returns)
+        let docs = found.member.documented.as_ref();
+        if let Some(declared) = docs.and_then(|docs| docs.declared.as_ref()) {
+            // docblock が、宣言したクラスの親を書いていれば、宣言の方が詳しい。
+            let fits = |documented: &str, declared: &str| !self.is_subclass(declared, documented);
+            let owner = Type::class(&found.owner.name);
+            let declared = declared.bind(&owner, &Type::Static);
+            found.r#type = narrow(&declared, &found.r#type, &fits).unwrap_or(declared);
+        } else if !docs.is_some_and(|docs| docs.returns)
             && can_be_narrowed(&found.r#type)
             && let Some(inherited) = self.inherited_return(found.owner, name)
-            && let Some(narrowed) = narrow(&found.r#type, &inherited, &self.is_subclass())
+            && let Some(narrowed) = self.narrow_inherited(&found.r#type, &inherited)
         {
             found.r#type = narrowed;
         }
@@ -133,11 +142,7 @@ impl Index {
             let (_, r#type) = parameters.find(|(name, _)| **name == *parameter)?;
             Some(r#type.bind(&Type::class(user), &Type::Static))
         })?;
-        if inherited.is_defined() {
-            narrow(declared, &inherited, &self.is_subclass())
-        } else {
-            Some(inherited)
-        }
+        self.narrow_inherited(declared, &inherited)
     }
 
     /// 自身・トレイト・親・インターフェースの順に探し、なければ `@mixin` のクラスから探す。
@@ -170,7 +175,10 @@ impl Index {
                     Type::Template(_) => &Type::Missing,
                     declared => declared,
                 };
-                documented = Some(Found::new(owner, user, member, declared));
+                documented = Some(Found {
+                    is_declared: false,
+                    ..Found::new(owner, user, member, declared)
+                });
             }
         }
         documented.or_else(|| {
@@ -192,26 +200,32 @@ impl Index {
     fn inherited_return(&self, class: &Class, name: &str) -> Option<Type> {
         self.ancestors(class).skip(1).find_map(|(owner, user)| {
             let docs = owner.documented.iter().flat_map(|docs| &docs.methods);
+            let documented = docs.filter(|method| method.returned.is_defined());
             let methods = owner.methods.iter().filter(|method| {
                 let documented = method.documented.as_ref();
                 documented.is_some_and(|docs| docs.returns)
             });
-            let method = docs.chain(methods).find(|m| m.is_named(name))?;
-            Some(match &method.returned {
-                // 型引数による型は、宣言の型にも戻さない。
-                Type::Missing | Type::Template(_) => method.returned.clone(),
-                returned => returned.bind(&Type::class(user), &Type::Static),
-            })
+            let method = documented.chain(methods).find(|m| m.is_named(name))?;
+            Some(method.returned.bind(&Type::class(user), &Type::Static))
         })
     }
 
-    fn is_subclass(&self) -> impl Fn(&str, &str) -> bool {
-        |class, parent| {
-            self.class(class).is_some_and(|class| {
-                let mut ancestors = self.ancestors(class);
-                ancestors.any(|(ancestor, _)| ancestor.name.eq_ignore_ascii_case(parent))
-            })
+    /// 継承した docblock は、いまの宣言より詳しいと分かるときだけ使う。
+    fn narrow_inherited(&self, declared: &Type, inherited: &Type) -> Option<Type> {
+        // 型引数による型。広すぎる宣言（`object` など）を、代わりに答えない。
+        if matches!(inherited, Type::Missing | Type::Template(_)) {
+            return is_vague(declared).then_some(Type::Missing);
         }
+        narrow(declared, inherited, &|inherited, declared| {
+            self.is_subclass(inherited, declared)
+        })
+    }
+
+    fn is_subclass(&self, class: &str, parent: &str) -> bool {
+        self.class(class).is_some_and(|class| {
+            let mut ancestors = self.ancestors(class);
+            ancestors.any(|(ancestor, _)| ancestor.name.eq_ignore_ascii_case(parent))
+        })
     }
 
     /// 自身・トレイト・親・インターフェースの順の、クラスと、その中の `self` の指すクラス。

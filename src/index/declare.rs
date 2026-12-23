@@ -16,7 +16,7 @@ use super::{
     Class, ClassDocs, ClassKind, Constant, FileSummary, Function, FunctionDocs, Property, Template,
     local_names,
 };
-use crate::docblock::{Name, TagKind, TypeSyntax, tags};
+use crate::docblock::{Name, Tag, TagKind, TypeSyntax, tags};
 use crate::documented::{DocScope, LocalNames};
 use crate::hint::hint_type;
 use crate::names::{NameScope, text, variable_name};
@@ -39,6 +39,12 @@ struct Collector<'a> {
     summary: FileSummary,
 }
 
+/// `@phpstan-return` などの詳しいものを先にした、docblock のタグ。
+fn by_priority(text: &str) -> impl Iterator<Item = Tag<'_>> {
+    let (specific, general): (Vec<_>, Vec<_>) = tags(text).partition(|tag| tag.is_specific);
+    specific.into_iter().chain(general)
+}
+
 /// 宣言の前の docblock。
 struct Docblock<'a> {
     text: Cow<'a, str>,
@@ -56,7 +62,7 @@ impl Docblock<'_> {
 
     /// 変数 `name` の `@var`。名前を書かなければ、すぐ後ろの宣言のもの。
     fn variable(&self, name: &str, scope: DocScope) -> Type {
-        let found = tags(&self.text).find_map(|tag| match tag.kind {
+        let found = by_priority(&self.text).find_map(|tag| match tag.kind {
             TagKind::Var(var) if var.name.is_none_or(|written| written == name) => var.r#type,
             _ => None,
         });
@@ -173,13 +179,17 @@ impl<'a> Collector<'a> {
             local: if inner.is_empty() { local } else { &inner },
         };
         let mut has_return = false;
-        for tag in tags(&docblock.text) {
+        for tag in by_priority(&docblock.text) {
             match tag.kind {
                 TagKind::Return(r#type) if !has_return => {
                     has_return = true;
                     let documented = known(r#type.as_ref(), scope);
                     if let Some(returned) = declared_narrow(&function.returned, &documented) {
-                        function.returned = returned;
+                        let same = narrow(&function.returned, &documented, &|_, _| false);
+                        let declared = std::mem::replace(&mut function.returned, returned);
+                        if same.as_ref() != Some(&function.returned) {
+                            docs.declared = Some(declared);
+                        }
                         docs.returns = true;
                     }
                 }
@@ -442,7 +452,7 @@ fn class_docs(docblock: &Docblock, names: &NameScope) -> ClassDocs {
         local: &local,
     };
     ancestors(docblock, scope, &mut docs);
-    for tag in tags(&docblock.text) {
+    for tag in by_priority(&docblock.text) {
         match tag.kind {
             TagKind::Mixin(Some(mixin)) => docs.mixins.push(scope.written(&mixin)),
             TagKind::Method {

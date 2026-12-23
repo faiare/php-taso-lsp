@@ -50,28 +50,25 @@ impl<'a> Parser<'a> {
             }
             let length = rest.find(|c| !is_word(c) && c != '-').unwrap_or(rest.len());
             self.lexer.position += length;
-            let kind = self.tag(&rest[..length]);
+            let written = &rest[..length];
+            let specific = ["phpstan-", "psalm-", "phan-"]
+                .iter()
+                .find_map(|prefix| written.strip_prefix(prefix));
+            let kind = self.tag(specific.unwrap_or(written), specific.is_some());
             return Some(Tag {
                 range: start..self.lexer.position,
+                is_specific: specific.is_some(),
                 kind,
             });
         }
     }
 
-    fn tag(&mut self, written: &str) -> TagKind<'a> {
-        let name = ["phpstan-", "psalm-", "phan-"]
-            .iter()
-            .find_map(|prefix| written.strip_prefix(prefix));
-        // `@type` と `@assert` は、別の意味でも使われる。
-        if let Some(name) = name {
-            match name {
-                "type" => return self.type_alias(),
-                "import-type" => return self.import_type(),
-                "assert" => return self.assert(),
-                _ => {}
-            }
-        }
-        match name.unwrap_or(written) {
+    fn tag(&mut self, name: &str, is_specific: bool) -> TagKind<'a> {
+        match name {
+            // `@type` と `@assert` は、別の意味でも使われる。
+            "type" if is_specific => self.type_alias(),
+            "import-type" if is_specific => self.import_type(),
+            "assert" if is_specific => self.assert(),
             "param" => TagKind::Param(self.typed()),
             "var" => TagKind::Var(self.typed()),
             "return" => {

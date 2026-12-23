@@ -224,7 +224,8 @@ fn known(r#type: Type) -> Type {
             Type::ArrayLiteral(items.map(|(key, value)| (key, inner(value))).collect())
         }
         Type::Nullable(inner) => match known(*inner) {
-            unknown @ (Type::Missing | Type::Template(_)) => unknown,
+            // `mixed` は null も含む。
+            whole @ (Type::Missing | Type::Template(_) | Type::Mixed) => whole,
             inner => Type::Nullable(Box::new(inner)),
         },
         // 1 つでも分からなければ、全体が分からない。
@@ -233,6 +234,7 @@ fn known(r#type: Type) -> Type {
             let template = types.iter().find(|t| matches!(t, Type::Template(_)));
             match template {
                 Some(template) => template.clone(),
+                None if types.contains(&Type::Mixed) => Type::Mixed,
                 None if types.iter().all(Type::is_defined) => Type::union(types).reduce(),
                 None => Type::Missing,
             }

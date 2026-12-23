@@ -87,6 +87,9 @@ pub struct FunctionDocs {
     pub parameters: Vec<(Arc<str>, Type)>,
     /// [`Function::returned`] が `@return` の型か。
     pub returns: bool,
+    /// 型宣言の戻り値の型。`@return` と違う名前のクラスがあるときだけ持ち、どちらが詳しいかを、
+    /// 継承を調べて決める。
+    pub declared: Option<Type>,
 }
 
 impl ClassDocs {
@@ -330,6 +333,40 @@ mod tests {
 
         index.set("b.php".into(), summary("<?php class B {}"));
         assert_eq!(index.classes("B").count(), 1);
+    }
+
+    #[test]
+    fn templates_are_kept_as_written() {
+        let summary = summary(
+            "<?php namespace N; class T {}
+            /** @template TKey of int
+              * @template T of T
+              * @extends Base<TKey, T[]>
+              * @implements I<self> */
+            class C extends Base implements I {
+                /** @use Helper<T> */
+                use Helper;
+                /** @template U of T */
+                function m() {}
+            }",
+        );
+        let class = &summary.classes[1];
+        let docs = class.documented.as_ref().unwrap();
+        let written = |templates: &[Template]| {
+            let templates = templates.iter();
+            templates
+                .map(|t| format!("{} of {}", t.name, t.bound))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(written(&docs.templates), ["TKey of int", "T of T"]);
+        assert_eq!(docs.templates[1].bound, Type::Template("T".into()));
+        let ancestors: Vec<_> = docs.ancestors.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            ancestors,
+            ["N\\Base<TKey,T[]>", "N\\I<self>", "N\\Helper<T>"]
+        );
+        let method = class.methods[0].documented.as_ref().unwrap();
+        assert_eq!(written(&method.templates), ["U of T"]);
     }
 
     #[test]

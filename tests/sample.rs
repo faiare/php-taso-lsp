@@ -1,4 +1,4 @@
-//! 自作のアプリ（`fixtures/laravel`）に書いた正解と照合する。書き方は `fixtures/README.md`。
+//! 自作のアプリ（`fixtures/laravel` と `fixtures/symfony`）に書いた正解と照合する。書き方は `fixtures/README.md`。
 //!
 //! 誤った答えは 1 件でも失敗とする。分からないと答えたものは誤りとせず、答えられたものを
 //! `sample_answered.txt` に並べて、後退を見つける。
@@ -17,20 +17,27 @@ use php_taso_lsp::types::Type;
 
 /// まだ直していない誤りと、その理由。直したら除く。
 const KNOWN_WRONG: [(&str, &str); 1] = [(
-    "app/Services/PostPublisher.php:43 $item type: App\\Models\\Post",
-    "instanceof で抜けた後の、型の絞り込みがない",
+    "src/Service/Catalog.php:151 $captions type: array<string, string>",
+    "分からない型と ?? でつないだ値を、右側の型だけと答える",
 )];
+
+/// サンプルの名前と、正解を読むディレクトリ。名前は、フレームワークの知識が要る印にも使う。
+const SAMPLES: [(&str, &[&str]); 2] = [
+    ("laravel", &["app", "bootstrap", "database", "routes"]),
+    ("symfony", &["config", "src"]),
+];
 
 struct Annotation<'a> {
     line: usize,
     /// 指している名前の位置。
     start: usize,
     kind: &'a str,
-    laravel: bool,
+    /// フレームワークの知識が要る。
+    framework: bool,
     value: &'a str,
 }
 
-fn annotations(source: &str) -> Vec<Annotation<'_>> {
+fn annotations<'a>(source: &'a str, sample: &str) -> Vec<Annotation<'a>> {
     let mut found = Vec::new();
     let (mut offset, mut code) = (0, 0);
     for (index, line) in source.split('\n').enumerate() {
@@ -54,15 +61,18 @@ fn annotations(source: &str) -> Vec<Annotation<'_>> {
             continue;
         };
         let (kind, value) = text.split_once(": ").unwrap_or((text, ""));
-        let (kind, laravel) = match kind.strip_suffix("(laravel)") {
-            Some(kind) => (kind, true),
+        let (kind, framework) = match kind.split_once('(') {
+            Some((kind, tag)) => {
+                assert_eq!(tag.strip_suffix(')'), Some(sample), "{line}");
+                (kind, true)
+            }
             None => (kind, false),
         };
         found.push(Annotation {
             line: index + 1,
             start: code + column,
             kind,
-            laravel,
+            framework,
             value,
         });
     }
@@ -177,86 +187,87 @@ fn declarations(summary: &FileSummary) -> HashMap<usize, String> {
 }
 
 #[test]
-fn laravel_sample() {
+fn samples() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let root = tests.join("fixtures/laravel");
-    assert!(
-        root.join("vendor/autoload.php").exists(),
-        "先に composer install --working-dir=tests/fixtures/laravel を実行する"
-    );
-    let index = index_directory(&root).unwrap();
-
     let mut answered = BTreeSet::new();
     let mut unanswered = Vec::new();
     let mut wrong = Vec::new();
     let mut known_wrong = HashMap::from(KNOWN_WRONG);
-    // 種類と、Laravel の知識が要るかから、答えられた数と全体の数。
-    let mut counts: BTreeMap<(&str, bool), (usize, usize)> = BTreeMap::new();
-    let mut sources = Vec::new();
-    for directory in ["app", "bootstrap", "database", "routes"] {
-        for path in php_files(&root.join(directory)).unwrap() {
-            let source = fs::read_to_string(&path).unwrap();
-            sources.push((path, source));
+    // サンプル、種類、フレームワークの知識が要るかから、答えられた数と全体の数。
+    let mut counts: BTreeMap<(&str, String, bool), (usize, usize)> = BTreeMap::new();
+    for (sample, directories) in SAMPLES {
+        let root = tests.join("fixtures").join(sample);
+        assert!(
+            root.join("vendor/autoload.php").exists(),
+            "先に composer install --working-dir=tests/fixtures/{sample} を実行する"
+        );
+        let index = index_directory(&root).unwrap();
+        let mut sources = Vec::new();
+        for directory in directories {
+            for path in php_files(&root.join(directory)).unwrap() {
+                let source = fs::read_to_string(&path).unwrap();
+                sources.push((path, source));
+            }
         }
-    }
-    for (path, source) in &sources {
-        let file = path.strip_prefix(&root).unwrap().to_str().unwrap();
-        let arena = LocalArena::new();
-        let mut answers = Answers::default();
-        analyze(parse(&arena, source.as_bytes()), &index, &mut answers);
-        let declared = declarations(index.file(path).unwrap());
+        for (path, source) in &sources {
+            let file = path.strip_prefix(&root).unwrap().to_str().unwrap();
+            let arena = LocalArena::new();
+            let mut answers = Answers::default();
+            analyze(parse(&arena, source.as_bytes()), &index, &mut answers);
+            let declared = declarations(index.file(path).unwrap());
 
-        let annotations = annotations(source);
-        let marks: HashMap<&str, usize> = annotations
-            .iter()
-            .filter(|a| a.kind == "mark")
-            .map(|a| (a.value, a.start))
-            .collect();
-        for annotation in &annotations {
-            let Annotation {
-                line,
-                start,
-                kind,
-                laravel,
-                value,
-            } = annotation;
-            let verdict = match *kind {
-                "mark" => continue,
-                "decl" => match declared.get(start) {
-                    Some(symbol) if symbol == value => Verdict::Right,
-                    Some(symbol) => Verdict::Wrong(symbol.clone()),
-                    None => Verdict::Unanswered,
-                },
-                _ => judge(annotation, &answers, &marks),
-            };
-            let count = counts.entry((kind, *laravel)).or_default();
-            count.1 += 1;
-            let rest = &source[*start..];
-            let length = rest[1..]
-                .find(|c: char| !c.is_alphanumeric() && c != '_')
-                .unwrap()
-                + 1;
-            let place = format!("{file}:{line} {} {kind}: {value}", &rest[..length]);
-            match verdict {
-                Verdict::Right => {
-                    count.0 += 1;
-                    answered.insert(place);
-                }
-                Verdict::Unanswered => unanswered.push(place),
-                Verdict::Wrong(answer) => {
-                    if known_wrong.remove(place.as_str()).is_none() {
-                        wrong.push(format!("{place} / 答え {answer}"));
+            let annotations = annotations(source, sample);
+            let marks: HashMap<&str, usize> = annotations
+                .iter()
+                .filter(|a| a.kind == "mark")
+                .map(|a| (a.value, a.start))
+                .collect();
+            for annotation in &annotations {
+                let Annotation {
+                    line,
+                    start,
+                    kind,
+                    framework,
+                    value,
+                } = annotation;
+                let verdict = match *kind {
+                    "mark" => continue,
+                    "decl" => match declared.get(start) {
+                        Some(symbol) if symbol == value => Verdict::Right,
+                        Some(symbol) => Verdict::Wrong(symbol.clone()),
+                        None => Verdict::Unanswered,
+                    },
+                    _ => judge(annotation, &answers, &marks),
+                };
+                let count = counts
+                    .entry((sample, (*kind).to_owned(), *framework))
+                    .or_default();
+                count.1 += 1;
+                let rest = &source[*start..];
+                let length = rest[1..]
+                    .find(|c: char| !c.is_alphanumeric() && c != '_')
+                    .unwrap()
+                    + 1;
+                let place = format!("{file}:{line} {} {kind}: {value}", &rest[..length]);
+                match verdict {
+                    Verdict::Right => {
+                        count.0 += 1;
+                        answered.insert(place);
+                    }
+                    Verdict::Unanswered => unanswered.push(place),
+                    Verdict::Wrong(answer) => {
+                        if known_wrong.remove(place.as_str()).is_none() {
+                            wrong.push(format!("{place} / 答え {answer}"));
+                        }
                     }
                 }
             }
         }
     }
 
-    for ((kind, laravel), (right, total)) in &counts {
-        println!(
-            "{kind}{}: {right} / {total}",
-            if *laravel { "(laravel)" } else { "" }
-        );
+    for ((sample, kind, framework), (right, total)) in &counts {
+        let tag = if *framework { "(framework)" } else { "" };
+        println!("{sample} {kind}{tag}: {right} / {total}");
     }
     if env::var_os("SHOW_UNANSWERED").is_some() {
         println!("{}", unanswered.join("\n"));

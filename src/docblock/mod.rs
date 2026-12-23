@@ -15,6 +15,8 @@ pub use parser::tags;
 pub struct Tag<'a> {
     /// `@` から、読めた所まで（後ろの説明は含まない）。
     pub range: Range<usize>,
+    /// `@phpstan-return` のように、静的解析のために詳しく書いたものか。同じ宣言の `@return` より優先する。
+    pub is_specific: bool,
     pub kind: TagKind<'a>,
 }
 
