@@ -10,7 +10,7 @@ use super::Index;
 ///
 /// 構文によらず、コメントと文字列の中も含む。大文字と小文字は区別しない。違う単語の要約値が重なると、
 /// 余分なファイルが候補に入るが、漏れることはない。
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Words(Box<[u32]>);
 
 impl Words {

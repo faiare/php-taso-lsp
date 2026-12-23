@@ -9,7 +9,7 @@ use mago_syntax::cst::{
     UseType,
 };
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NameScope {
     namespace: String,
     classes: HashMap<String, String>,
