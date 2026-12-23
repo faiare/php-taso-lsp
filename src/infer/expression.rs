@@ -37,6 +37,9 @@ impl Analyzer<'_> {
 
     /// 評価だけをして、型は知らせない。
     pub(super) fn evaluate(&mut self, expression: &Expression) -> Type {
+        if !self.deferred.may_evaluate() {
+            return Type::Missing;
+        }
         let r#type = self.value_of(expression);
         // 呼び出しでは、絞り込む前に忘れておく（[`Self::checked_call`]）。
         if !matches!(expression, Expression::Call(_)) && self.may_change_properties(expression) {
@@ -228,7 +231,7 @@ impl Analyzer<'_> {
         // ループの中では、後ろで入れた値が残っていることがある。
         self.loops == 0
             && !scope.has_unknown_names
-            && !scope.types.contains_key(&name)
+            && !scope.types.contains_key(&*name)
             && !scope.shared.contains_key(&name)
             && !scope.written.contains_key(&name)
             && name != "this"
@@ -512,7 +515,7 @@ impl Analyzer<'_> {
         // `default` は、どこに書かれていても、ほかのすべてに当てはまらなかったときに選ばれる。
         let (defaults, arms): (Vec<_>, Vec<_>) = r#match.arms.iter().partition(|a| a.is_default());
         for arm in arms.into_iter().chain(defaults) {
-            let mut skipped = Env::new();
+            let mut skipped = Env::default();
             let value = match arm {
                 MatchArm::Expression(arm) => {
                     let mut entered = None;
@@ -613,7 +616,7 @@ fn literal_type(literal: &Literal) -> Type {
                 .raw
                 .get(1..string.raw.len().saturating_sub(1))
                 .unwrap_or_default();
-            Type::string(&text(string.value.unwrap_or(raw)))
+            Type::string(&String::from_utf8_lossy(string.value.unwrap_or(raw)))
         }
         Literal::Integer(integer) => match integer.value.map(i64::try_from) {
             Some(Ok(value)) => {

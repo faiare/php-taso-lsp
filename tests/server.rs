@@ -1040,13 +1040,23 @@ fn broken_input_does_not_stop_the_server() {
     // 書きかけのコード、深い入れ子、長い連結。
     let nested = format!("<?php\n$x = {}1;", "(".repeat(5000));
     let chained = format!("<?php\n$x = 'a'{};", " . 'a'".repeat(300));
-    let brackets = "<?php\n".to_owned() + &"[{(".repeat(300);
+    let brackets = "<?php\n".to_owned() + &"[{(".repeat(3000);
+    let long = [" && $a", " . $a", "->b", "[1]"].map(|link| {
+        let chain = link.repeat(50_000);
+        format!("<?php\n$x = $a{chain};")
+    });
+    let documented = format!("<?php\n/** @var {}A $x */", "array<".repeat(10_000));
     for text in [
         "<?php\nclass { function ( { $a->",
         "<?php\n$a = new ; $a->; A::; fn(",
         &nested,
         &chained,
         &brackets,
+        &long[0],
+        &long[1],
+        &long[2],
+        &long[3],
+        &documented,
         "\0\0\0",
         "",
     ] {
@@ -1059,6 +1069,7 @@ fn broken_input_does_not_stop_the_server() {
             client.request("textDocument/completion", &here);
             client.request("textDocument/signatureHelp", &here);
         }
+        client.references(&path, (1, 1), true);
     }
     client.did_change(&path, &json!([{"text": "<?php\nclass A {}\nnew A;\n"}]));
     assert_eq!(client.defined(&path, (2, 4)), [("a.php".into(), 1)]);

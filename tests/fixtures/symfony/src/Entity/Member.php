@@ -5,10 +5,13 @@ namespace App\Entity;
 use Doctrine\Common\Collections\ArrayCollection;
 use Doctrine\Common\Collections\Collection;
 use Doctrine\ORM\Mapping as ORM;
+use Symfony\Bridge\Doctrine\Validator\Constraints\UniqueEntity;
 use Symfony\Component\Security\Core\User\PasswordAuthenticatedUserInterface;
 use Symfony\Component\Security\Core\User\UserInterface;
 
 #[ORM\Entity]
+#[UniqueEntity('email')]
+//              ^^^^^ def(symfony): App\Entity\Member::$email
 class Member implements UserInterface, PasswordAuthenticatedUserInterface
 {
     #[ORM\Id, ORM\GeneratedValue, ORM\Column]
@@ -18,6 +21,8 @@ class Member implements UserInterface, PasswordAuthenticatedUserInterface
     #[ORM\OneToMany(targetEntity: Loan::class, mappedBy: 'borrower')]
     //                            ^^^^ def: App\Entity\Loan
     //                                                    ^^^^^^^^ def(symfony): App\Entity\Loan::$borrower
+    #[ORM\OrderBy(['returnedAt' => 'ASC'])]
+    //              ^^^^^^^^^^ def(symfony): App\Entity\Loan::$returnedAt
     public private(set) Collection $loans;
     //                             ^^^^^^ decl: App\Entity\Member::$loans
 

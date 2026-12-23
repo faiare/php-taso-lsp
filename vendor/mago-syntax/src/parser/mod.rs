@@ -23,6 +23,10 @@ pub mod stream;
 /// This prevents stack overflow on deeply nested expressions and statements.
 const MAX_RECURSION_DEPTH: u16 = 512;
 
+/// 式の木の高さの上限。`$a . $b . …` や `$a->b->…` は、くり返しで読むので [`MAX_RECURSION_DEPTH`] に
+/// かからないが、木は左に深くなり、たどる側のスタックがあふれる。
+const MAX_EXPRESSION_HEIGHT: u16 = 1000;
+
 #[derive(Debug, Default)]
 pub struct State {
     pub within_string_interpolation: bool,
@@ -32,6 +36,8 @@ pub struct State {
     /// access. The tokens after the `{` decide which one it is.
     pub brace_ends_expression: bool,
     pub recursion_depth: u16,
+    /// 読んでいる式の、ここまでの木の高さ。
+    pub expression_height: u16,
 }
 
 /// The main parser for PHP source code.

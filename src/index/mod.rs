@@ -10,7 +10,7 @@ mod narrow;
 mod templates;
 mod words;
 
-use std::collections::HashMap;
+use foldhash::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -390,9 +390,10 @@ impl Index {
     ///
     /// PHP の標準の宣言はソースがないので、ファイルを `None` として最後に返す。
     pub fn classes(&self, name: &str) -> impl Iterator<Item = (Option<&Path>, &Class)> {
-        let key = name.to_ascii_lowercase();
-        let php = self.php.classes.get(key.as_str());
-        self.locate(&self.classes, &key)
+        let (php, found) = with_lowercase(name, |key| {
+            (self.php.classes.get(key), self.locate(&self.classes, key))
+        });
+        found
             .map(|(path, summary, at)| (Some(path), &summary.classes[at]))
             .chain(php.map(|at| (None, &self.php.summary.classes[*at])))
     }
@@ -429,6 +430,19 @@ impl Index {
     }
 }
 
+/// 小文字にした `name` を渡す。検索のたびに呼ぶので、長くなければメモリを確保しない。
+fn with_lowercase<T>(name: &str, search: impl FnOnce(&str) -> T) -> T {
+    let mut buffer = [0; 128];
+    if let Some(key) = buffer.get_mut(..name.len()) {
+        key.copy_from_slice(name.as_bytes());
+        key.make_ascii_lowercase();
+        if let Ok(key) = str::from_utf8(key) {
+            return search(key);
+        }
+    }
+    search(&name.to_ascii_lowercase())
+}
+
 /// 名前空間だけ、大文字と小文字を区別しない。
 pub(crate) fn constant_key(name: &str) -> String {
     match name.rsplit_once('\\') {
@@ -448,8 +462,11 @@ fn positions<'a>(
         .collect()
 }
 
+/// ファイルを置き換えても選ばれる宣言が変わらないように、ファイルの番号の順に並べる。
 fn add(table: &mut HashMap<Box<str>, Vec<Location>>, key: String, location: Location) {
-    table.entry(key.into()).or_default().push(location);
+    let locations = table.entry(key.into()).or_default();
+    let at = locations.partition_point(|other| other.file <= location.file);
+    locations.insert(at, location);
 }
 
 fn drop_file(table: &mut HashMap<Box<str>, Vec<Location>>, key: &str, file: usize) {
@@ -494,6 +511,31 @@ mod tests {
 
         index.set("b.php".into(), summary("<?php class B {}"));
         assert_eq!(index.classes("B").count(), 1);
+    }
+
+    #[test]
+    fn replacing_a_file_keeps_the_order_of_declarations() {
+        let mut index = Index::default();
+        let source = "<?php class A {} class A {} function f() {} const C = 1;";
+        for path in ["a.php", "b.php", "c.php"] {
+            index.set(path.into(), summary(source));
+        }
+        let order = |index: &Index| {
+            let classes = index.classes("A").map(|(path, class)| (path, class.range));
+            let functions = index.functions("f").map(|(path, f)| (path, f.range));
+            let constants = index.constants("C").map(|(path, c)| (path, c.range));
+            let all = classes.chain(functions).chain(constants);
+            all.map(|(path, range)| (path.unwrap().to_owned(), range))
+                .collect::<Vec<_>>()
+        };
+        let before = order(&index);
+        assert_eq!(before.len(), 12);
+
+        index.set("a.php".into(), summary(source));
+        assert_eq!(order(&index), before);
+        index.remove(Path::new("b.php"));
+        index.set("b.php".into(), summary(source));
+        assert_eq!(order(&index), before);
     }
 
     #[test]

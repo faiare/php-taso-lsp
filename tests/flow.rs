@@ -1723,3 +1723,18 @@ fn documented_assertions_use_the_templates_of_the_call() {
         &["A", "<missing>", "string", "<missing>"],
     );
 }
+
+#[test]
+fn many_values_are_widened() {
+    let cases =
+        |count: usize| -> String { (0..count).map(|at| format!("case 'k{at}': ")).collect() };
+    let after = |count: usize| {
+        let cases = cases(count);
+        let source = format!("function f(string $a) {{ switch ($a) {{ {cases} show($a); }} }}");
+        shown(&source).remove(0)
+    };
+    assert_eq!(after(3), "\"k2\"|\"k1\"|\"k0\"");
+    assert_eq!(after(40), "string");
+    // 組をすべて比べていると、終わらない。
+    assert_eq!(after(20_000), "string");
+}

@@ -5,11 +5,12 @@
 
 pub(crate) mod facts;
 mod laravel;
+mod symfony;
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use mago_syntax::cst::Call;
+use mago_syntax::cst::{AttributeList, Call, ClassLikeMember};
 
 use crate::index::{Class, Found, Function, Index};
 use crate::infer::Symbol;
@@ -17,6 +18,7 @@ use crate::names::NameScope;
 use crate::parse::TextRange;
 use crate::types::Type;
 use laravel::Laravel;
+use symfony::{Doctrine, Symfony};
 
 /// 呼び出しの行き先。
 pub(crate) struct Method<'a> {
@@ -52,6 +54,8 @@ pub(crate) struct Property {
 pub(crate) struct Framework<'a> {
     index: &'a Index,
     laravel: Option<Laravel<'a>>,
+    doctrine: Option<Doctrine<'a>>,
+    symfony: Option<Symfony<'a>>,
 }
 
 impl<'a> Framework<'a> {
@@ -59,6 +63,8 @@ impl<'a> Framework<'a> {
         Self {
             index,
             laravel: Laravel::of(index),
+            doctrine: Doctrine::of(index),
+            symfony: Symfony::of(index),
         }
     }
 
@@ -84,10 +90,17 @@ impl<'a> Framework<'a> {
         from: Option<&str>,
         found: Option<Found<'a, Function>>,
     ) -> Option<Method<'a>> {
-        match &self.laravel {
+        let mut method = match &self.laravel {
             Some(laravel) => laravel.method((class, name), object, from, found),
             None => found.map(|found| Method::declared(found, object)),
+        }?;
+        if let Some(doctrine) = &self.doctrine {
+            doctrine.bind(&mut method, object);
         }
+        if let Some(symfony) = &self.symfony {
+            symfony.bind(&mut method, object);
+        }
+        Some(method)
     }
 
     /// `object` のクラス `class` の、実際の宣言のないプロパティ。
@@ -143,10 +156,15 @@ impl<'a> Framework<'a> {
 
     /// 引数の値で決まる、呼び出しの型。
     pub(crate) fn returned(&self, called: Option<&Symbol>, arguments: &[Type]) -> Option<Type> {
-        self.laravel.as_ref()?.returned(called?, arguments)
+        let called = called?;
+        let laravel = self.laravel.as_ref();
+        laravel
+            .and_then(|laravel| laravel.returned(called, arguments))
+            .or_else(|| self.doctrine.as_ref()?.returned(called, arguments))
+            .or_else(|| self.symfony.as_ref()?.returned(called, arguments))
     }
 
-    /// 呼び出しの引数の文字列に書かれた、メソッドの名前とその場所。`receiver` は呼ぶ相手。
+    /// 呼び出しの引数の文字列に書かれた、メンバーの名前とその場所。`receiver` は呼ぶ相手。
     pub(crate) fn names_in(
         &self,
         call: &Call,
@@ -154,9 +172,35 @@ impl<'a> Framework<'a> {
         receiver: &Type,
         names: &NameScope,
     ) -> Vec<(TextRange, Symbol)> {
-        self.laravel.as_ref().map_or_else(Vec::new, |laravel| {
+        let laravel = self.laravel.as_ref();
+        let mut found = laravel.map_or_else(Vec::new, |laravel| {
             laravel.names_in(call, called, receiver, names)
-        })
+        });
+        if let Some(doctrine) = &self.doctrine {
+            doctrine.names_in(call, receiver, &mut found);
+        }
+        if let Some(symfony) = &self.symfony {
+            symfony.names_in(call, called, receiver, names, &mut found);
+        }
+        found
+    }
+
+    /// クラス `class` の属性と、決まったメソッドの中の文字列に書かれた、メンバーの名前とその場所。
+    pub(crate) fn names_in_class(
+        &self,
+        class: &str,
+        attributes: &[AttributeList],
+        members: &[ClassLikeMember],
+        names: &NameScope,
+    ) -> Vec<(TextRange, Symbol)> {
+        let mut found = Vec::new();
+        if let Some(doctrine) = &self.doctrine {
+            doctrine.names_in_class(class, attributes, members, names, &mut found);
+        }
+        if let Some(symfony) = &self.symfony {
+            symfony.names_in_class(class, attributes, members, names, &mut found);
+        }
+        found
     }
 }
 

@@ -10,7 +10,7 @@
 //! 読まれたときは `never` ではなく「分からない」と答える。
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::sync::Arc;
 
 use mago_syntax::cst::{
     Access, Binary, BinaryOperator, Call, ClassLikeMemberSelector, Construct, Expression,
@@ -113,6 +113,11 @@ impl Assertion {
     }
 }
 
+/// 合わせた型に並べる値の数。超えたら `string` などに広げる。
+///
+/// `break` のない `case` が続くと 1 つずつ増え、合わせるたびにすべての組を比べることになる。
+const MAX_VALUES: usize = 32;
+
 /// 1 つの値について確かめること。
 enum Check {
     /// 型に属する。`exact` は、属する値なら必ず成り立つか（成り立たなければ、その型を除ける）。
@@ -199,13 +204,13 @@ impl<'a> Analyzer<'a> {
     fn assume(&self, types: &mut Env, assertion: &Assertion, returned: bool) {
         let key = &assertion.key;
         // 分からない変数も入れて、後で合わせたときに、片方の型だけにならないようにする。
-        let before = types.get(key).cloned();
+        let before = types.get(key.as_str()).cloned();
         let before = before.unwrap_or_else(|| self.forgotten_property(types, key));
         let after = match assertion.holds_when(returned) {
             Some(holds) => self.narrow(&before, &assertion.check, holds),
             None => before,
         };
-        types.insert(key.clone(), after);
+        types.insert(key.as_str().into(), after);
     }
 
     /// `$this` のプロパティの宣言された型。呼び出しの前に読んだ型は、忘れている。
@@ -515,10 +520,11 @@ impl<'a> Analyzer<'a> {
     fn split(&mut self, expression: &Expression, check: &Check) -> Outcomes {
         let mut outcomes = Outcomes::same(std::mem::take(&mut self.scope.types));
         if let Some(key) = target(expression) {
-            let before = outcomes.when_true.get(&key).unwrap_or(&Type::Missing);
+            let before = outcomes.when_true.get(&*key).unwrap_or(&Type::Missing);
             let holds = self.narrow(before, check, true);
             let fails = self.narrow(before, check, false);
             // 分からない変数も入れて、後で合わせたときに、片方の型だけにならないようにする。
+            let key: Arc<str> = key.into();
             outcomes.when_true.insert(key.clone(), holds);
             outcomes.when_false.insert(key, fails);
         }
@@ -528,10 +534,10 @@ impl<'a> Analyzer<'a> {
     /// `expression` に値があるときの変数。途中のものも null ではない。
     fn exists(&self, expression: &Expression, types: &mut Env) {
         if let Some(key) = target(expression)
-            && let Some(before) = types.get(&key)
+            && let Some(before) = types.get(&*key)
         {
             let narrowed = self.narrow(before, &Check::NotNull, true);
-            types.insert(key, narrowed);
+            types.insert(key.into(), narrowed);
         }
         match expression {
             Expression::ArrayAccess(access) => self.exists(access.array, types),
@@ -619,7 +625,7 @@ impl<'a> Analyzer<'a> {
         match property(access) {
             // 参照を通して変わりうるものは、宣言された型のほかは分からない。
             Some(key) if !self.scope.shared.contains_key(&key) => {
-                known(self.scope.types.entry(key).or_insert(declared))
+                known(self.scope.types.entry(key.into()).or_insert(declared))
             }
             _ => declared,
         }
@@ -666,6 +672,17 @@ impl<'a> Analyzer<'a> {
         let mut types = members(left);
         for r#type in members(right) {
             self.add(&mut types, r#type);
+        }
+        if types.len() > MAX_VALUES {
+            for r#type in std::mem::take(&mut types) {
+                let is_value = is_single_value(&r#type);
+                let widened = if is_value {
+                    r#type.generalize()
+                } else {
+                    r#type
+                };
+                self.add(&mut types, widened);
+            }
         }
         unite(types)
     }
@@ -824,15 +841,17 @@ impl<'a> Analyzer<'a> {
     /// `class` が `ancestor` か、その子孫か。たどれない宣言があれば `None`。
     pub(super) fn is_a(&self, class: &str, ancestor: &str) -> Option<bool> {
         let mut waiting = vec![class];
-        let mut seen = HashSet::new();
+        // 祖先は少ないので、表を作るより速い。
+        let mut seen: Vec<&str> = Vec::new();
         let mut complete = true;
         while let Some(name) = waiting.pop() {
             if name.eq_ignore_ascii_case(ancestor) {
                 return Some(true);
             }
-            if !seen.insert(name) {
+            if seen.contains(&name) {
                 continue;
             }
+            seen.push(name);
             let mut declarations = self.index.classes(name).peekable();
             complete &= declarations.peek().is_some();
             for (_, class) in declarations {
