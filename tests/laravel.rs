@@ -700,6 +700,14 @@ fn resources_know_what_they_wrap() {
         wrapped("function f(Post $p, $x) { $p = $x; return new R($p); }"),
         "mixed"
     );
+    // リソースどうしで渡し合っても、止まる。
+    for code in [
+        "class R extends JsonResource { function f() { new R($this); show($this->author); } }",
+        "/** @mixin S */ class R extends JsonResource { function f() { show($this->author); $this->g(); } }
+         /** @mixin R */ class S extends JsonResource {}",
+    ] {
+        assert_eq!(shown(code).len(), 1, "{code}");
+    }
     // 書いた型が優先し、親のクラスにも通じる。
     let documented = [
         "/** @mixin Post */ class R extends JsonResource { function f() { show($this->resource, $this->author); } }",

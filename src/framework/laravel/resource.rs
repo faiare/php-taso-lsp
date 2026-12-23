@@ -95,14 +95,20 @@ impl<'a> Laravel<'a> {
         found.extend(docs.flat_map(|docs| docs.mixins.iter().cloned()));
         let classes = found.into_iter().filter_map(|r#type| {
             let r#type = r#type.strip_null();
-            Some(self.index.class(r#type.class_name()?)?.name.clone())
+            self.wrappable(r#type.class_name()?)
         });
         classes.collect()
     }
 
+    /// 別のリソースは、その先に何を包むかが分からないので数えない。互いに包むと、たどり終わらない。
+    fn wrappable(&self, class: &str) -> Option<Arc<str>> {
+        let class = &self.index.class(class)?.name;
+        (self.kind(class) != Kind::Resource).then(|| class.clone())
+    }
+
     /// 渡した値（並びなら、その要素）のクラス。
     fn given(&self, passed: &Passed) -> Option<Arc<str>> {
-        let given = &self.index.class(&passed.value.class)?.name;
+        let given = &self.wrappable(&passed.value.class)?;
         let Some((last, before)) = passed.value.methods.split_last() else {
             return (!passed.many).then(|| given.clone());
         };
