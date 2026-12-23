@@ -750,6 +750,20 @@ impl<'a> Analyzer<'a> {
             [key, value, ..] => (key.clone(), value.clone()),
             [] => Default::default(),
         };
+        if let Some(element) = found.1.class_name()
+            && self.index.is_subclass(name, "Iterator")
+        {
+            // 値は `current` の戻り値なので、宣言と別のクラスの型引数は、書き誤り。継承した docblock は、
+            // その型引数で書いてあるので使わない。
+            let current = self.index.method(name, "current");
+            let declared = current.map(|current| &current.member.returned);
+            if let Some(declared @ Type::Class { name: current, .. }) = declared
+                && self.is_a(current, element) == Some(false)
+                && self.are_separate(current, element)
+            {
+                return (found.0, declared.clone());
+            }
+        }
         if found.1.is_defined() || depth >= MAX_ITERATORS {
             return found;
         }

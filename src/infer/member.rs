@@ -10,8 +10,8 @@ use mago_syntax::cst::{
 use super::functions::Arguments;
 use super::generics::{Receiver, Signature};
 use super::narrow::{Assertion, PROPERTY};
-use super::{Analyzer, Symbol};
-use crate::index::{Class, ClassKind, Found, Parameter};
+use super::{Absent, Analyzer, Symbol};
+use crate::index::{Class, ClassKind, Found, MemberKind, Parameter};
 use crate::names::{text, variable_name, written};
 use crate::parse::TextRange;
 use crate::types::Type;
@@ -163,8 +163,20 @@ impl<'a> Analyzer<'a> {
     fn refer_to_function(&mut self, name: &Identifier, member: &Member) {
         let written = written(name);
         let last = written.rsplit('\\').next().unwrap_or(&written);
-        self.observer
-            .reference(TextRange::of(name).last(last.len()), member.symbol.as_ref());
+        let range = TextRange::of(name).last(last.len());
+        self.observer.reference(range, member.symbol.as_ref());
+        if member.symbol.is_none() {
+            let candidates = self.names.function(name);
+            self.observer.absent(range, Absent::Function(&candidates));
+        }
+    }
+
+    /// 型の分かっている `object` に、メンバーが見つからない。
+    fn member_is_absent(&mut self, range: TextRange, object: &Type, kind: MemberKind, name: &str) {
+        if object.is_defined() {
+            let absent = Absent::Member { object, kind, name };
+            self.observer.absent(range, absent);
+        }
     }
 
     pub(super) fn find_function(&self, name: &str) -> Option<Member<'a>> {
@@ -206,11 +218,14 @@ impl<'a> Analyzer<'a> {
             self.selector(selector);
             return Member::default();
         };
-        let member = self
-            .find_method(object, r#static, &text(name.value))
-            .unwrap_or_default();
-        self.observer
-            .reference(TextRange::of(name), member.symbol.as_ref());
+        let range = TextRange::of(name);
+        let name = text(name.value);
+        let member = self.find_method(object, r#static, &name);
+        if member.is_none() {
+            self.member_is_absent(range, object, MemberKind::Method, &name);
+        }
+        let member = member.unwrap_or_default();
+        self.observer.reference(range, member.symbol.as_ref());
         member
     }
 
@@ -304,6 +319,9 @@ impl<'a> Analyzer<'a> {
                 }),
             })
         });
+        if member.is_none() {
+            self.member_is_absent(range, object, MemberKind::Property, name);
+        }
         let member = member.unwrap_or_default();
         self.observer.reference(range, member.symbol.as_ref());
         member.r#type
@@ -428,9 +446,12 @@ impl<'a> Analyzer<'a> {
                         }),
                     })
                 });
+                let range = TextRange::of(name);
+                if member.is_none() {
+                    self.member_is_absent(range, &class, MemberKind::Constant, &written);
+                }
                 let member = member.unwrap_or_default();
-                self.observer
-                    .reference(TextRange::of(name), member.symbol.as_ref());
+                self.observer.reference(range, member.symbol.as_ref());
                 member.r#type
             }
         }

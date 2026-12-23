@@ -3,6 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use crate::index::MemberKind;
 use crate::parse::TextRange;
 use crate::types::Type;
 
@@ -47,6 +48,24 @@ impl fmt::Display for Symbol {
     }
 }
 
+/// 書かれた名前で探して、宣言がどこにも見つからなかったもの。
+#[derive(Clone, Copy, Debug)]
+pub enum Absent<'a> {
+    /// 完全な名前。`use` に書いただけのものは含まない。
+    Class(&'a str),
+    /// 完全な名前の候補。先のものから探す。
+    Function(&'a [String]),
+    /// クラスの外の定数。候補は `Function` と同じ。
+    Constant(&'a [String]),
+    /// `object` の型は分かっている。合併型では、一部のクラスにはあることもある。
+    Member {
+        object: &'a Type,
+        kind: MemberKind,
+        /// `$` は付けない。
+        name: &'a str,
+    },
+}
+
 /// 評価しながら分かったことを受け取る。知らせる順は、評価した順。
 ///
 /// 使うものだけを実装する。
@@ -56,6 +75,9 @@ pub trait Observer {
 
     /// 名前の指すもの。指すものが分からなければ `None`。
     fn reference(&mut self, _range: TextRange, _symbol: Option<&Symbol>) {}
+
+    /// 名前の宣言が見つからない。[`Self::reference`] の `None` のうち、何を探したかが分かるもの。
+    fn absent(&mut self, _range: TextRange, _absent: Absent) {}
 
     /// 関数・メソッド・クロージャの中身から分かる、戻り値の型。値を返さなければ `void`。
     fn returned(&mut self, _body: TextRange, _type: &Type) {}

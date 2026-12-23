@@ -17,7 +17,7 @@ use super::callable::referenced;
 use super::functions::is_written_array;
 use super::narrow::property;
 use super::operator::{Operation, compare, identical, logical, operate};
-use super::{Analyzer, Env, Symbol};
+use super::{Absent, Analyzer, Env, Symbol};
 use crate::names::{text, variable_name, written};
 use crate::parse::TextRange;
 use crate::php_value::Arithmetic;
@@ -114,17 +114,18 @@ impl Analyzer<'_> {
             }
             Expression::ConstantAccess(constant) => {
                 let candidates = self.names.constant(&constant.name);
-                let mut candidates = candidates.iter();
-                let found = candidates.find_map(|name| self.index.constants(name).next());
+                let mut names = candidates.iter();
+                let found = names.find_map(|name| self.index.constants(name).next());
+                let written = written(&constant.name);
+                let last = written.rsplit('\\').next().unwrap_or(&written);
+                let range = TextRange::of(&constant.name).last(last.len());
                 if let Some((_, found)) = found {
                     let symbol = Symbol::GlobalConstant(found.name.clone());
                     let r#type = self.global_constant(&symbol, &found.name);
-                    let written = written(&constant.name);
-                    let last = written.rsplit('\\').next().unwrap_or(&written);
-                    let range = TextRange::of(&constant.name).last(last.len());
                     self.observer.reference(range, Some(&symbol));
                     return r#type;
                 }
+                self.observer.absent(range, Absent::Constant(&candidates));
                 // `Foo instanceof Bar` の左辺のように、クラスの名前だけを書いたもの。
                 let class = self.names.class(&constant.name);
                 self.index
