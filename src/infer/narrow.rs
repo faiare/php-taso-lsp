@@ -27,7 +27,7 @@ use crate::php_value::Scalar;
 use crate::types::{Trinary, Type};
 
 /// `$this` のプロパティを [`Env`] に入れるときの、名前の前に付けるもの。変数の名前には使えない。
-const PROPERTY: &str = "this->";
+pub(super) const PROPERTY: &str = "this->";
 
 /// 条件の結果ごとの変数。
 pub(super) struct Outcomes {
@@ -343,13 +343,23 @@ impl Analyzer<'_> {
         types
     }
 
-    /// 呼び出した先で、プロパティが変わることがあるか。
-    pub(super) fn may_change_properties(&self, call: &Call) -> bool {
-        let Call::Function(call) = call else {
-            return true;
-        };
-        self.builtin(call)
-            .is_none_or(|name| name != "assert" && type_check(&name).is_none())
+    /// 評価の途中でほかのコードが動き、プロパティが変わることがあるか。
+    pub(super) fn may_change_properties(&self, expression: &Expression) -> bool {
+        match expression {
+            Expression::Call(Call::Function(call)) => self
+                .builtin(call)
+                .is_none_or(|name| name != "assert" && type_check(&name).is_none()),
+            Expression::Call(_)
+            | Expression::Instantiation(_)
+            | Expression::AnonymousClass(_)
+            | Expression::Pipe(_)
+            | Expression::Yield(_) => true,
+            Expression::Construct(construct) => !matches!(
+                construct,
+                Construct::Isset(_) | Construct::Empty(_) | Construct::Print(_)
+            ),
+            _ => false,
+        }
     }
 
     /// 絞り込んだプロパティの型を捨て、宣言された型に戻す。
@@ -360,8 +370,11 @@ impl Analyzer<'_> {
     /// 読んだ `$this` のプロパティの型。絞り込んだ後なら、その型。
     pub(super) fn property_value(&mut self, access: &Access, declared: Type) -> Type {
         match property(access) {
-            Some(key) => known(self.scope.types.entry(key).or_insert(declared)),
-            None => declared,
+            // 参照を通して変わりうるものは、宣言された型のほかは分からない。
+            Some(key) if !self.scope.shared.contains_key(&key) => {
+                known(self.scope.types.entry(key).or_insert(declared))
+            }
+            _ => declared,
         }
     }
 
@@ -606,7 +619,7 @@ fn target(expression: &Expression) -> Option<String> {
 }
 
 /// `$this` のプロパティの、[`Env`] での名前。
-fn property(access: &Access) -> Option<String> {
+pub(super) fn property(access: &Access) -> Option<String> {
     let Access::Property(access) = access else {
         return None;
     };

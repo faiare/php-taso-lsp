@@ -2,16 +2,19 @@
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
+
 use mago_syntax::cst::{
     DirectVariable, Identifier, Namespace, NamespaceBody, Statement, Use, UseItem, UseItems,
     UseType,
 };
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct NameScope {
     namespace: String,
     classes: HashMap<String, String>,
     functions: HashMap<String, String>,
+    constants: HashMap<String, String>,
 }
 
 impl NameScope {
@@ -66,7 +69,11 @@ impl NameScope {
         let table = match kind {
             None => &mut self.classes,
             Some(UseType::Function(_)) => &mut self.functions,
-            Some(UseType::Const(_)) => return,
+            // 定数の名前は、大文字と小文字を区別する。
+            Some(UseType::Const(_)) => {
+                self.constants.insert(alias, name);
+                return;
+            }
         };
         table.insert(alias.to_lowercase(), name);
     }
@@ -95,11 +102,25 @@ impl NameScope {
     /// 関数の完全な名前の候補。先のものから探す。
     #[must_use]
     pub fn function(&self, name: &Identifier) -> Vec<String> {
+        self.candidates(name, |name| self.functions.get(&name.to_lowercase()))
+    }
+
+    /// 定数の完全な名前の候補。先のものから探す。
+    #[must_use]
+    pub fn constant(&self, name: &Identifier) -> Vec<String> {
+        self.candidates(name, |name| self.constants.get(name))
+    }
+
+    fn candidates<'a>(
+        &self,
+        name: &Identifier,
+        import: impl Fn(&str) -> Option<&'a String>,
+    ) -> Vec<String> {
         let written = written(name);
         match name {
             Identifier::FullyQualified(_) => vec![written],
             Identifier::Qualified(_) => vec![self.class(name)],
-            Identifier::Local(_) => match self.functions.get(&written.to_lowercase()) {
+            Identifier::Local(_) => match import(&written) {
                 Some(import) => vec![import.clone()],
                 None => vec![self.qualify(&written), written],
             },
