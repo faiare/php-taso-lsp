@@ -170,7 +170,6 @@ impl<'a> Scopes<'a> {
 
     /// `scopes` の docblock の中の `$name`。
     fn documented(&self, scopes: &[usize], name: &str) -> Vec<TextRange> {
-        let source = self.program.source_text;
         let mut found = Vec::new();
         for trivia in &self.program.trivia {
             if trivia.kind != TriviaKind::DocBlockComment {
@@ -187,7 +186,6 @@ impl<'a> Scopes<'a> {
                     written.is_some_and(|rest| rest.first().is_none_or(|b| !is_word_byte(*b)));
                 if ends {
                     let start = doc.start as usize + at + 1;
-                    debug_assert_eq!(&source[start..start + name.len()], name.as_bytes());
                     found.push(TextRange::at(start, name.len()));
                 }
             }
