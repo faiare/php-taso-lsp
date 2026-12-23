@@ -42,7 +42,13 @@ impl Observer for End {
 
 /// どの入り口でも読めることを確かめ、後ろに書いた `$end` の型を返す。
 fn visit(code: &str) -> Option<Type> {
-    let source = format!("<?php class A {{ public $b; }} function f($a) {{ {code}\n $end = 1; }}");
+    // docblock の中の名前は、クラスの名前が書かれているファイルだけで探す。
+    visit_source(&format!(
+        "<?php class A {{ public $b; }} /** @see A::$b */ function f($a) {{ {code}\n $end = 1; }}"
+    ))
+}
+
+fn visit_source(source: &str) -> Option<Type> {
     let path = Path::new("/a.php");
     let mut index = Index::default();
     let summary = summarize_source(&LocalArena::new(), source.as_bytes()).unwrap();
@@ -55,7 +61,7 @@ fn visit(code: &str) -> Option<Type> {
     let project = Project {
         index: &index,
         root: Path::new("/"),
-        read: &|_| Some(source.clone().into_bytes()),
+        read: &|_| Some(source.as_bytes().to_vec()),
         cancelled: &AtomicBool::new(false),
     };
     let variable = source.find("$a").unwrap();
@@ -148,6 +154,43 @@ fn deep_nesting_does_not_overflow() {
         }
         for hint in ["?", "A|", "A&", "("] {
             visit(&format!("}} function g({}A $a) {{", hint.repeat(NESTED)));
+        }
+    });
+}
+
+#[test]
+fn deep_types_in_docblocks_do_not_overflow() {
+    with_stack(|| {
+        for opening in [
+            "array<",
+            "?",
+            "(",
+            "A|",
+            "A&",
+            "array{a: ",
+            "callable(",
+            "($a is ",
+        ] {
+            let nested = opening.repeat(NESTED);
+            visit(&format!("/** @var {nested}A $a */ $a;"));
+            visit(&format!("}} /** @param {nested}A $a */ function g($a) {{"));
+        }
+        visit(&format!("/** @var A{} $a */ $a;", "[]".repeat(NESTED)));
+    });
+}
+
+#[test]
+fn long_bindings_in_a_service_provider_do_not_overflow() {
+    with_stack(|| {
+        for body in [
+            format!("$this->app{};", "->bind('a', A::class)".repeat(REPEATED)),
+            "$this->app->bind('a', fn () => ".repeat(NESTED),
+        ] {
+            visit_source(&format!(
+                "<?php class A extends \\Illuminate\\Support\\ServiceProvider {{
+                    public $b;
+                    public function register($a) {{ {body}"
+            ));
         }
     });
 }

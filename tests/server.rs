@@ -874,6 +874,7 @@ fn broken_input_does_not_stop_the_server() {
         let chain = link.repeat(50_000);
         format!("<?php\n$x = $a{chain};")
     });
+    let documented = format!("<?php\n/** @var {}A $x */", "array<".repeat(10_000));
     for text in [
         "<?php\nclass { function ( { $a->",
         "<?php\n$a = new ; $a->; A::; fn(",
@@ -884,6 +885,7 @@ fn broken_input_does_not_stop_the_server() {
         &long[1],
         &long[2],
         &long[3],
+        &documented,
         "\0\0\0",
         "",
     ] {
@@ -893,6 +895,7 @@ fn broken_input_does_not_stop_the_server() {
             client.definition(&path, (1, column));
             client.hover(&path, (1, column));
         }
+        client.references(&path, (1, 1), true);
     }
     client.did_change(&path, &json!([{"text": "<?php\nclass A {}\nnew A;\n"}]));
     assert_eq!(client.defined(&path, (2, 4)), [("a.php".into(), 1)]);
