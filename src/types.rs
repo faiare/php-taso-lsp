@@ -182,6 +182,8 @@ impl Type {
                     push_unique(&mut unique, Self::Null);
                     push_unique(&mut unique, *inner);
                 }
+                // 値のない型は、合わせても何も加わらない。
+                Self::Never => {}
                 other => push_unique(&mut unique, other),
             }
         }

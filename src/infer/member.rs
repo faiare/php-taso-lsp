@@ -54,7 +54,7 @@ impl Analyzer<'_> {
                     self.arguments(&call.argument_list);
                     return Type::Missing;
                 };
-                let arguments = self.arguments(&call.argument_list);
+                let arguments = self.function_arguments(call);
                 let written = written(name);
                 self.observer
                     .call(TextRange::of(call), &written, &arguments);
@@ -107,7 +107,9 @@ impl Analyzer<'_> {
             return Type::Missing;
         };
         let index = self.index;
-        let found = receiver(class).and_then(|class| index.method(class, &text(name.value)));
+        let found = receivers(class)
+            .into_iter()
+            .find_map(|class| index.method(class, &text(name.value)));
         let symbol = found.as_ref().map(|found| Symbol::Method {
             class: found.owner.name.clone(),
             name: found.member.name.clone(),
@@ -121,7 +123,9 @@ impl Analyzer<'_> {
 
     fn property(&mut self, object: &Type, name: &str, range: TextRange) -> Type {
         let index = self.index;
-        let found = receiver(object).and_then(|class| index.property(class, name));
+        let found = receivers(object)
+            .into_iter()
+            .find_map(|class| index.property(class, name));
         let symbol = found.as_ref().map(|found| Symbol::Property {
             class: found.owner.name.clone(),
             name: found.member.name.clone(),
@@ -198,7 +202,9 @@ impl Analyzer<'_> {
                     return Type::ClassString(class.class_name().filter(|_| exact).cloned());
                 }
                 let index = self.index;
-                let found = receiver(&class).and_then(|class| index.constant(class, &written));
+                let found = receivers(&class)
+                    .into_iter()
+                    .find_map(|class| index.constant(class, &written));
                 let symbol = found.as_ref().map(|found| Symbol::Constant {
                     class: found.owner.name.clone(),
                     name: found.member.name.clone(),
@@ -214,10 +220,13 @@ impl Analyzer<'_> {
 }
 
 /// メンバーを探すクラス。null のことがある値も、呼べたときはクラスのもの。
-fn receiver(object: &Type) -> Option<&str> {
+///
+/// 交差型では、どれか 1 つが持っていればよい。
+fn receivers(object: &Type) -> Vec<&str> {
     match object {
-        Type::Nullable(inner) => receiver(inner),
-        other => other.class_name().map(|name| &**name),
+        Type::Nullable(inner) => receivers(inner),
+        Type::Intersection(types) => types.iter().flat_map(receivers).collect(),
+        other => other.class_name().map(|name| &**name).into_iter().collect(),
     }
 }
 
