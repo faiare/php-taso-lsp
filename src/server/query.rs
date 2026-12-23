@@ -15,7 +15,7 @@ use lsp_types::{
 use mago_allocator::LocalArena;
 use serde_json::{Value, json};
 
-use super::pointed::{Pointed, declarations};
+use super::pointed::{Pointed, declarations, documented_members};
 use super::position::Encoding;
 use super::search::Search;
 use super::{completion, diagnostics, moved, php_files, uri};
@@ -283,7 +283,7 @@ impl Query {
         let symbol = if written == "$this" {
             pointed.r#type.class_name().cloned().map(Symbol::Class)
         } else {
-            pointed.symbol
+            pointed.symbol.or(pointed.documented)
         };
         let mut found: Vec<Location> = Vec::new();
         if let Some(Symbol::Variable(range)) = symbol {
@@ -331,7 +331,7 @@ fn hover(snapshot: &Snapshot, client: Client, text: &str, pointed: Option<Pointe
     };
     let name = pointed.name;
     let written = &text[name.start as usize..name.end as usize];
-    let symbol = pointed.symbol.as_ref();
+    let symbol = pointed.symbol.as_ref().or(pointed.documented.as_ref());
     let is_member = matches!(symbol, Some(Symbol::Constant { .. }));
     // `-$a` のような、名前より長い式の型は、名前の型ではない。
     let evaluated = if is_member || pointed.expression == Some(name) {
@@ -395,7 +395,7 @@ pub fn declaring_files<'a>(index: &'a Index, symbol: &Symbol) -> Vec<&'a Path> {
     files
 }
 
-/// `path` の中の `symbol` の宣言。
+/// `path` の中の `symbol` の宣言。実際の宣言のないものは、`@method` か `@property` で書いた所。
 ///
 /// 索引を作った後にディスクの内容が変わっていても正しい位置を答えるよう、いまの内容から探す。
 fn declared_in(
@@ -408,8 +408,10 @@ fn declared_in(
         return Vec::new();
     };
     let arena = LocalArena::new();
-    declarations(&summarize(parse(&arena, &source)))
+    let summary = summarize(parse(&arena, &source));
+    declarations(&summary)
         .into_iter()
+        .chain(documented_members(&summary))
         .filter(|(_, declared)| same(declared, symbol))
         .map(|(range, _)| Location {
             uri: uri.clone(),
@@ -453,9 +455,12 @@ pub fn describe(
         }
         Some(Symbol::Function(name)) => {
             let function = index.function(name)?;
-            let types = function.parameters.iter().map(|p| p.r#type.clone());
-            let parameters = parameters(function, types).join(", ");
-            typed(format!("function {name}({parameters})"), &function.returned)
+            let types = index.accepted(None, function).into_iter();
+            let parameters = parameters(function, types.map(|t| t.r#type)).join(", ");
+            typed(
+                format!("function {name}({parameters})"),
+                &index.returned(function),
+            )
         }
         Some(Symbol::GlobalConstant(name)) => typed(name.to_string(), evaluated),
         Some(symbol @ Symbol::Method { class, name }) => {

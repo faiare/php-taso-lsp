@@ -7,7 +7,7 @@ use std::sync::Arc;
 use foldhash::HashSet;
 
 use super::narrow::{can_be_narrowed, covers, is_vague, narrow, settle};
-use super::{Class, ClassDocs, ClassKind, Constant, Function, Index, Parameter, Property};
+use super::{Class, ClassDocs, ClassKind, Constant, Function, Index, Property};
 use crate::parse::TextRange;
 use crate::types::Type;
 
@@ -41,16 +41,6 @@ pub(super) struct Inherited {
     pub r#type: Type,
     /// 型引数で決まる型か。入れる型は、いまのクラスのために書かれているので、継承を確かめられなくても使う。
     pub by_template: bool,
-}
-
-/// クラスの外の関数の引数。
-impl From<&Parameter> for Accepted {
-    fn from(parameter: &Parameter) -> Self {
-        Self {
-            r#type: parameter.r#type.clone(),
-            declared: parameter.declared.as_deref().cloned(),
-        }
-    }
 }
 
 impl<'a, T> Found<'a, T> {
@@ -150,10 +140,40 @@ impl Index {
         let Some(declared) = declared else {
             return documented;
         };
-        // docblock が、宣言したクラスの親を書いていれば、宣言の方が詳しい。
         settle(declared, &documented, &|documented, declared| {
-            !self.is_subclass(declared, documented)
+            self.is_subclass(documented, declared)
+                // docblock が、宣言したクラスの親を書いていれば、宣言の方が詳しい。
+                || !self.is_subclass(declared, documented)
+                    // 関係のないクラスと分かれば、docblock は古いか誤り。
+                    && !self.knows_ancestors(documented)
         })
+    }
+
+    /// `class` のすべての祖先が索引にあるか。
+    fn knows_ancestors(&self, class: &str) -> bool {
+        self.class(class).is_some_and(|class| {
+            self.lineage(class).all(|(class, _)| {
+                let above = class.parents.iter().chain(&class.interfaces);
+                above.into_iter().all(|name| self.class(name).is_some())
+            })
+        })
+    }
+
+    /// クラスの外の関数の戻り値の型。使う場所で決まるものは残っている。
+    #[must_use]
+    pub fn returned(&self, function: &Function) -> Type {
+        let docs = function.documented.as_ref();
+        let declared = docs.and_then(|docs| docs.declared.as_ref());
+        self.settle_closed(function.returned.clone(), declared)
+    }
+
+    /// 使う場所で決まらない `documented` だけを、いま [`Self::settle`] で選ぶ。
+    fn settle_closed(&self, documented: Type, declared: Option<&Type>) -> Type {
+        if documented.is_open() {
+            documented
+        } else {
+            self.settle(documented, declared)
+        }
     }
 
     /// 条件つきの型の枝 `documented` が、型宣言のすべての場合を書いているか。
@@ -175,7 +195,13 @@ impl Index {
 
     #[must_use]
     pub fn property(&self, class: &str, name: &str) -> Option<Found<'_, Property>> {
-        self.member(self.class(class)?, name, &mut Vec::new())
+        let mut found = self.member::<Property>(self.class(class)?, name, &mut Vec::new())?;
+        if !found.r#type.is_open()
+            && let Some(declared) = found.declared.take()
+        {
+            found.r#type = self.settle(found.r#type, Some(&declared));
+        }
+        Some(found)
     }
 
     #[must_use]
@@ -202,23 +228,28 @@ impl Index {
     /// `@param` がなければ、親かインターフェースの同じメソッドのものを使う。
     #[must_use]
     pub fn parameter_types(&self, class: &Class, method: &Function) -> Vec<Type> {
-        let accepted = self.accepted(class, method).into_iter();
+        let accepted = self.accepted(Some(class), method).into_iter();
         accepted.map(|accepted| accepted.r#type).collect()
     }
 
-    /// [`Self::parameter_types`] と、型宣言の型。
+    /// [`Self::parameter_types`] と、型宣言の型。クラスの外の関数では、`class` は `None`。
     #[must_use]
-    pub fn accepted(&self, class: &Class, method: &Function) -> Vec<Accepted> {
+    pub fn accepted(&self, class: Option<&Class>, method: &Function) -> Vec<Accepted> {
         let parameters = method.parameters.iter();
         parameters
             .map(|parameter| {
-                let of_class = Type::class(&class.name);
-                let r#type = parameter.r#type.bind(&of_class, &Type::Static);
-                let declared = parameter.declared.as_deref();
-                let declared = declared.map(|t| t.bind(&of_class, &Type::Static));
-                if parameter.documented {
-                    return Accepted { r#type, declared };
-                }
+                let bound = |t: &Type| match class {
+                    Some(class) => t.bind(&Type::class(&class.name), &Type::Static),
+                    None => t.clone(),
+                };
+                let r#type = bound(&parameter.r#type);
+                let declared = parameter.declared.as_deref().map(bound);
+                let Some(class) = class.filter(|_| !parameter.documented) else {
+                    return Accepted {
+                        r#type: self.settle_closed(r#type, declared.as_ref()),
+                        declared,
+                    };
+                };
                 match self.inherited_parameter(class, &method.name, &parameter.name, &r#type) {
                     Some(inherited) if inherited.is_open() => Accepted {
                         r#type: inherited,

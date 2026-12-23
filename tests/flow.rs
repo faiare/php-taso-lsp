@@ -817,6 +817,44 @@ fn specific_tags_come_first() {
     );
 }
 
+/// 型宣言は PHP が守らせるので、関係のないクラスを書いた docblock は古いか誤り。
+#[test]
+fn docblocks_naming_unrelated_classes_are_ignored() {
+    let classes = "class A {} class B {} interface I {} class C extends A implements I {}
+        class Far extends Gone {}";
+    check(
+        &format!(
+            "{classes}
+            class T {{
+                /** @var B */ public A $p;
+                /** @param B $a
+                  * @param B|null $b
+                  * @param I $c
+                  * @return B */
+                function m(A $a, ?A $b, C $c, A $d = null): A {{ show($a, $b, $c, $d); }}
+                /** @param B $made */ function __construct(public A $made) {{}}
+            }}
+            /** @param B $a
+              * @return B */
+            function f(A $a): A {{ show($a); }}
+            show((new T)->p, (new T)->m(), (new T)->made, f());"
+        ),
+        &["A", "?A", "C", "?A", "A", "A", "A", "A", "A"],
+    );
+    // 詳しくするものと、継承を確かめられないものは使う。
+    check(
+        &format!(
+            "{classes}
+            /** @param C $a
+              * @param C $b
+              * @param Far $c
+              * @param Unknown $d */
+            function f(A $a, I $b, A $c, A $d) {{ show($a, $b, $c, $d); }}"
+        ),
+        &["C", "C", "Far", "Unknown"],
+    );
+}
+
 #[test]
 fn docblocks_are_inherited() {
     check(

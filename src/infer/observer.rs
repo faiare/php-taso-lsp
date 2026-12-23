@@ -101,6 +101,11 @@ pub trait Observer {
     /// 名前の指すもの。指すものが分からなければ `None`。
     fn reference(&mut self, _range: TextRange, _symbol: Option<&Symbol>) {}
 
+    /// `@method` か `@property` だけにあるメンバーの名前。`symbol` は、それを書いたクラスのもの。
+    ///
+    /// 実際にどこで宣言しているかは分からないので、[`Self::reference`] の `symbol` は `None`。
+    fn documented(&mut self, _range: TextRange, _symbol: &Symbol) {}
+
     /// フレームワークがメンバーの名前として読むが、指すものが決まらない文字列。
     fn mention(&mut self, _range: TextRange, _mention: &Mention) {}
 

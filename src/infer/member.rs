@@ -180,7 +180,7 @@ impl<'a> Analyzer<'a> {
     pub(super) fn find_function(&self, name: &str) -> Option<Member<'a>> {
         let function = self.index.function(name)?;
         let symbol = Symbol::Function(function.name.clone());
-        let returned = self.returned(function, &function.returned, &symbol);
+        let returned = self.returned(function, &self.index.returned(function), &symbol);
         let declared = function.documented.as_ref();
         let declared = declared.and_then(|docs| docs.declared.clone());
         let (r#type, signature) = self.signature(function, None, returned, declared);
@@ -188,6 +188,7 @@ impl<'a> Analyzer<'a> {
             r#type,
             signature: Some(signature),
             symbol: Some(symbol),
+            documented: None,
         })
     }
 
@@ -223,8 +224,17 @@ impl<'a> Analyzer<'a> {
             self.member_is_absent(range, object, MemberKind::Method, &name);
         }
         let member = member.unwrap_or_default();
-        self.observer.reference(range, member.symbol.as_ref());
+        self.refer_to_member(range, &member);
         member
+    }
+
+    fn refer_to_member(&mut self, range: TextRange, member: &Member) {
+        self.observer.reference(range, member.symbol.as_ref());
+        if member.symbol.is_none()
+            && let Some(symbol) = &member.documented
+        {
+            self.observer.documented(range, symbol);
+        }
     }
 
     pub(super) fn find_method(
@@ -247,14 +257,17 @@ impl<'a> Analyzer<'a> {
             };
             let receiver = receiver(&method.found, &method.object);
             let found = method.found;
-            if !found.is_declared {
-                let declared = || self.found_type(&found, &receiver);
-                return Some(method.returned.unwrap_or_else(declared).into());
-            }
             let symbol = Symbol::Method {
                 class: found.owner.name.clone(),
                 name: found.member.name.clone(),
             };
+            if !found.is_declared {
+                let declared = || self.found_type(&found, &receiver);
+                return Some(Member {
+                    documented: Some(symbol),
+                    ..method.returned.unwrap_or_else(declared).into()
+                });
+            }
             let (returned, declared) = match method.returned {
                 Some(returned) => (returned, None),
                 None => (
@@ -270,6 +283,7 @@ impl<'a> Analyzer<'a> {
                 r#type: implicit.unwrap_or(r#type),
                 signature: Some(signature),
                 symbol: Some(symbol),
+                documented: None,
             })
         })
     }
@@ -288,6 +302,10 @@ impl<'a> Analyzer<'a> {
                 .class(class)
                 .and_then(|class| enum_property(class, name));
             let found = self.index.property(class, name);
+            let symbol = found.as_ref().map(|found| Symbol::Property {
+                class: found.owner.name.clone(),
+                name: found.member.name.clone(),
+            });
             if through_instance
                 && !found.as_ref().is_some_and(|found| found.is_declared)
                 && let Some(property) = self.framework.property(class, name, object)
@@ -301,6 +319,7 @@ impl<'a> Analyzer<'a> {
                         .unwrap_or(property.r#type),
                     signature: None,
                     symbol: property.symbol,
+                    documented: symbol,
                 });
             }
             let Some(found) = found else {
@@ -312,21 +331,25 @@ impl<'a> Analyzer<'a> {
                 }
                 written => written,
             };
+            let r#type = implicit.unwrap_or_else(written);
+            // `@property` の実際の宣言は、どこにあるか分からない。
+            let (symbol, documented) = if found.is_declared {
+                (symbol, None)
+            } else {
+                (None, symbol)
+            };
             Some(Member {
-                r#type: implicit.unwrap_or_else(written),
+                r#type,
                 signature: None,
-                // `@property` の実際の宣言は、どこにあるか分からない。
-                symbol: found.is_declared.then(|| Symbol::Property {
-                    class: found.owner.name.clone(),
-                    name: found.member.name.clone(),
-                }),
+                symbol,
+                documented,
             })
         });
         if member.is_none() {
             self.member_is_absent(range, object, MemberKind::Property, name);
         }
         let member = member.unwrap_or_default();
-        self.observer.reference(range, member.symbol.as_ref());
+        self.refer_to_member(range, &member);
         member.r#type
     }
 
@@ -447,6 +470,7 @@ impl<'a> Analyzer<'a> {
                             class: found.owner.name.clone(),
                             name: found.member.name.clone(),
                         }),
+                        documented: None,
                     })
                 });
                 let range = TextRange::of(name);
@@ -465,6 +489,8 @@ impl<'a> Analyzer<'a> {
 #[derive(Default)]
 pub(super) struct Member<'a> {
     pub(super) symbol: Option<Symbol>,
+    /// `symbol` が分からないとき、`@method` か `@property` で書いたもの。
+    documented: Option<Symbol>,
     /// 関数とメソッドでは、戻り値の型。型引数のうち、引数から決まるものは分からない。
     pub(super) r#type: Type,
     /// 宣言の見つかった関数とメソッド。
@@ -504,10 +530,12 @@ fn each_class<'a>(
             let first = members.next()??;
             let mut types = vec![first.r#type];
             let mut symbol = first.symbol;
+            let mut documented = first.documented;
             let mut signature = first.signature;
             for member in members {
                 let member = member?;
                 types.push(member.r#type);
+                documented = documented.filter(|known| member.documented.as_ref() == Some(known));
                 if member.symbol != symbol {
                     // どれを指すかは決まらない。
                     (symbol, signature) = (None, None);
@@ -517,6 +545,7 @@ fn each_class<'a>(
             }
             Some(Member {
                 symbol,
+                documented,
                 r#type: Type::known_union(types),
                 signature,
             })

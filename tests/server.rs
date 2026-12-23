@@ -1531,7 +1531,7 @@ fn moving_files_rewrites_their_references() {
 fn names_left_outside_the_index_are_shown() {
     let kernel = "<?php\nnamespace App;\nclass Kernel {}\n";
     let root = project(
-        "unindexed",
+        "remaining",
         &[
             ("composer.json", COMPOSER),
             ("app/Kernel.php", kernel),
@@ -1574,7 +1574,7 @@ fn names_left_outside_the_index_are_shown() {
     let from = root.join("app/Kernel.php");
     let mut client = Client::open(&root, &renames());
     let left = [
-        "PHP 以外のファイルなどに残る前の名前 4 か所は変えていません: bin/console:4、\
+        "コメントや PHP 以外のファイルに残る前の名前 4 か所は変えていません: bin/console:4、\
          config/services.yaml:5、data.json:1、resources/views/storage/a.blade.php:2",
     ];
     let answer = client.will_rename(&[(&from, &root.join("app/Http/Kernel.php"))]);
@@ -1590,6 +1590,49 @@ fn names_left_outside_the_index_are_shown() {
     assert!(
         shown[0].contains("3 か所") && !shown[0].contains("bin/console"),
         "{shown:?}"
+    );
+}
+
+/// コメントの中の完全な名前は、書き換えた docblock のほかは、残ることを知らせる。
+#[test]
+fn names_left_in_comments_are_shown() {
+    let used = "<?php
+// App\\Kernel を使う
+# \\App\\Kernel::boot()
+/* use App\\Kernel; App\\KernelTest */
+/** 起動は App\\Kernel で行う。
+ * @see \\App\\Kernel
+ * @param \\App\\Kernel $a */
+function f($a) { return ['App\\Kernel', new App\\Kernel]; } // Kernel
+";
+    let root = project(
+        "commented",
+        &[
+            ("composer.json", COMPOSER),
+            (
+                "app/Kernel.php",
+                "<?php\nnamespace App;\n// App\\Kernel\nclass Kernel {}\n",
+            ),
+            ("use.php", used),
+            ("vendor/a.php", "<?php\n// App\\Kernel\n"),
+        ],
+    );
+    let from = root.join("app/Kernel.php");
+    let mut client = Client::open(&root, &renames());
+    let left = "コメントや PHP 以外のファイルに残る前の名前 4 か所は変えていません: \
+                app/Kernel.php:3、use.php:2、use.php:3、use.php:4";
+    client.will_rename(&[(&from, &root.join("app/Http/Kernel.php"))]);
+    let shown = client.shown().join("\n");
+    // docblock の文章は、指すものが分からない名前として知らせる。
+    assert!(
+        shown.contains(left) && shown.contains(": use.php:5、use.php:8"),
+        "{shown}"
+    );
+    client.rename(&from, (3, 7), "Core");
+    let shown = client.shown().join("\n");
+    assert!(
+        shown.contains(left) && shown.contains(": use.php:5、use.php:8"),
+        "{shown}"
     );
 }
 
@@ -1619,7 +1662,7 @@ fn namespaces_left_empty_are_shown() {
         client.will_rename(&[(&root.join(from), &root.join(to))]);
         client.shown()
     };
-    let left = "PHP 以外のファイルなどに残る前の名前";
+    let left = "コメントや PHP 以外のファイルに残る前の名前";
     assert_eq!(shown("app/Service/Clock.php", "app/Clock.php"), [""; 0]);
     assert_eq!(
         shown("app/Service/Mail", "app/Mail"),
@@ -1913,6 +1956,49 @@ new Base;
         "$this: N\\Child"
     );
     assert_eq!(client.hover(&path, place(text, "Mark $x")), "class N\\Mark");
+}
+
+/// 実際の宣言がなくても、書いてある所には答えられる。どこで宣言しているかは分からないので、改名はしない。
+#[test]
+fn members_written_only_in_docblocks_are_shown() {
+    let text = "<?php
+/**
+ * @see Date::addMonth()
+ * @method $this addMonth(int $value = 1) 1 か月足す
+ * @method static Date tomorrow()
+ * @method int real()
+ * @property int $year
+ */
+class Date { function real() {} }
+class Later extends Date {}
+/** @method static addMonth() */
+class Other {}
+function f(Later $a, Date|Other $b, Date|null $c) {
+    $a->addMonth()->year;
+    Date::tomorrow(); $a->real(); $b->addMonth(); $c?->addMonth(2);
+}
+";
+    let root = project("documented", &[("a.php", text)]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    for (needle, line, hover) in [
+        ("addMonth()->", 3, "Date::addMonth(int $value): static"),
+        ("year;", 6, "Date::$year: int"),
+        ("tomorrow();", 4, "Date::tomorrow(): Date"),
+        ("addMonth(2)", 3, "Date::addMonth(int $value): static"),
+        ("real(); $b", 8, "Date::real(): int"),
+    ] {
+        let at = place(text, needle);
+        assert_eq!(client.defined(&path, at), [("a.php".into(), line)]);
+        assert_eq!(client.hover(&path, at), hover);
+    }
+    // どちらのものか決まらない。
+    let unknown = place(text, "addMonth(); $c");
+    assert_eq!(client.defined(&path, unknown), []);
+    assert_eq!(client.hover(&path, unknown), "");
+    let (line, column) = place(text, "year;");
+    let asked = client.send("textDocument/prepareRename", &at(&path, line, column));
+    assert_eq!(client.response(asked)["error"]["code"], REQUEST_FAILED);
 }
 
 #[test]

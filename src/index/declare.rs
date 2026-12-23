@@ -20,7 +20,7 @@ use super::{
     FunctionDocs, Parameter, Property, Template, TraitAlias, Visibility, Words, attribute_target,
     local_names,
 };
-use crate::docblock::{Name, Tag, TagKind, TypeSyntax, tags};
+use crate::docblock::{Name, Tag, TagKind, TypeSyntax, Typed, tags};
 use crate::documented::{DocScope, LocalNames};
 use crate::framework::{facts, passed};
 use crate::hint::{hint_type, parameter_type, with_default};
@@ -311,13 +311,11 @@ impl<'a> Collector<'a> {
                         let declared = std::mem::replace(&mut function.returned, documented);
                         docs.declared = declared.is_defined().then_some(declared);
                         docs.returns = true;
-                    } else if let Some(returned) = declared_narrow(&function.returned, &documented)
+                    } else if let Some((returned, declared)) =
+                        declared_narrow(&function.returned, &documented)
                     {
-                        let same = narrow(&function.returned, &documented, &|_, _| false);
-                        let declared = std::mem::replace(&mut function.returned, returned);
-                        if same.as_ref() != Some(&function.returned) {
-                            docs.declared = Some(declared);
-                        }
+                        function.returned = returned;
+                        docs.declared = declared;
                         docs.returns = true;
                     }
                 }
@@ -335,8 +333,11 @@ impl<'a> Collector<'a> {
                         let declared = std::mem::replace(&mut parameter.r#type, documented);
                         parameter.declared = kept(declared);
                         parameter.documented = true;
-                    } else if let Some(r#type) = declared_narrow(&parameter.r#type, &documented) {
+                    } else if let Some((r#type, declared)) =
+                        declared_narrow(&parameter.r#type, &documented)
+                    {
                         parameter.r#type = with_default(r#type, syntax);
+                        parameter.declared = declared.map(Box::new);
                         parameter.documented = true;
                     }
                 }
@@ -688,9 +689,14 @@ fn is_exact(syntax: &TypeSyntax, scope: DocScope) -> bool {
     }
 }
 
-/// 同じ宣言に書かれた型と docblock から選ぶ。継承は分からないので、クラスどうしなら docblock を採る。
-fn declared_narrow(declared: &Type, documented: &Type) -> Option<Type> {
-    narrow(declared, documented, &|_, _| true)
+/// 同じ宣言に書かれた型と docblock から選ぶ。
+///
+/// 継承は分からないので、名前の違うクラスどうしなら docblock を採り、索引で選び直すための型宣言の型を添える。
+fn declared_narrow(declared: &Type, documented: &Type) -> Option<(Type, Option<Type>)> {
+    let narrowed = narrow(declared, documented, &|_, _| true)?;
+    let same = narrow(declared, documented, &|_, _| false);
+    let is_settled = same.as_ref() == Some(&narrowed);
+    Some((narrowed, (!is_settled).then(|| declared.clone())))
 }
 
 /// 使う場所で決まる型の代わりに使うための、型宣言の型。
@@ -709,8 +715,10 @@ fn variable_type(
     if documented.is_open() {
         return (documented, kept(declared.clone()));
     }
-    let narrowed = declared_narrow(declared, &documented);
-    (narrowed.unwrap_or_else(|| declared.clone()), None)
+    match declared_narrow(declared, &documented) {
+        Some((narrowed, declared)) => (narrowed, declared.map(Box::new)),
+        None => (declared.clone(), None),
+    }
 }
 
 /// 既定値の型。
@@ -821,11 +829,11 @@ fn class_docs(docblock: &Docblock, names: &NameScope) -> ClassDocs {
                 returned,
                 name: Some(name),
                 is_static,
-                ..
+                parameters,
             } => docs.methods.push(Function {
                 name: name.text.into(),
                 range: docblock.range(name),
-                parameters: Vec::new(),
+                parameters: documented_parameters(&parameters, scope),
                 returned: known(returned.as_ref(), scope),
                 documented: None,
                 private: false,
@@ -850,6 +858,22 @@ fn class_docs(docblock: &Docblock, names: &NameScope) -> ClassDocs {
         }
     }
     docs
+}
+
+/// `@method` の引数。名前のないものがあれば、位置が分からないので読まない。
+fn documented_parameters(parameters: &[Typed], scope: DocScope) -> Vec<Parameter> {
+    let parameters = parameters.iter().map(|parameter| {
+        Some(Parameter {
+            name: parameter.name?.into(),
+            r#type: known(parameter.r#type.as_ref(), scope),
+            documented: true,
+            declared: None,
+            default: None,
+            by_reference: false,
+            variadic: false,
+        })
+    });
+    parameters.collect::<Option<_>>().unwrap_or_default()
 }
 
 fn ancestors(docblock: &Docblock, scope: DocScope, docs: &mut ClassDocs) {
@@ -883,9 +907,13 @@ fn declare_documented(class: &mut Class, docs: &mut ClassDocs) {
             let docs = declared.documented.get_or_insert_default();
             docs.declared = hint.is_defined().then_some(hint);
             docs.returns = true;
-        } else if let Some(returned) = declared_narrow(&declared.returned, &documented.returned) {
+        } else if let Some((returned, hint)) =
+            declared_narrow(&declared.returned, &documented.returned)
+        {
             declared.returned = returned;
-            declared.documented.get_or_insert_default().returns = true;
+            let docs = declared.documented.get_or_insert_default();
+            docs.declared = docs.declared.take().or(hint);
+            docs.returns = true;
         }
         false
     });
@@ -900,8 +928,9 @@ fn declare_documented(class: &mut Class, docs: &mut ClassDocs) {
         if documented.r#type.is_open() {
             let documented = std::mem::take(&mut documented.r#type);
             declared.declared = kept(std::mem::replace(&mut declared.r#type, documented));
-        } else if let Some(r#type) = declared_narrow(&declared.r#type, &documented.r#type) {
+        } else if let Some((r#type, hint)) = declared_narrow(&declared.r#type, &documented.r#type) {
             declared.r#type = r#type;
+            declared.declared = declared.declared.take().or(hint.map(Box::new));
         }
         false
     });

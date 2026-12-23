@@ -221,7 +221,7 @@ impl Search<'_> {
     fn notice(&self, result: &Rename, writer: &mut Writer) -> Option<String> {
         let mut lines = Vec::new();
         lines.extend(writer.left(&result.maybe));
-        lines.extend(writer.unindexed(&result.unindexed));
+        lines.extend(writer.remaining(&result.remaining));
         if !result.unknown_ancestors.is_empty() {
             lines.push(format!(
                 "{} が見つからないので、上書きの関係を確かめられませんでした",

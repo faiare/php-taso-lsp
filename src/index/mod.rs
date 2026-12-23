@@ -213,7 +213,8 @@ pub struct Parameter {
     pub r#type: Type,
     /// [`Self::type`] が `@param` の型か。
     pub documented: bool,
-    /// 型宣言の型。[`Self::type`] が使う場所で決まる（[`Type::is_open`]）ときだけ持つ。
+    /// 型宣言の型。[`Self::type`] が使う場所で決まる（[`Type::is_open`]）か、型宣言と名前の違うクラスで、
+    /// 索引を見て選び直すときだけ持つ。
     pub declared: Option<Box<Type>>,
     /// 既定値の型。リテラルでなければ [`Type::Missing`]。
     pub default: Option<Box<Type>>,

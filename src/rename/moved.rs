@@ -12,11 +12,11 @@ use std::path::{Path, PathBuf};
 use mago_syntax::cst::{Program, Statement};
 use rayon::prelude::*;
 
+use super::remaining::{Names, mentions};
 use super::rewrite::{
     Declaration, Relocation, Renames, block_at, block_starts, declarations, join, key,
     namespace_of, rewrite,
 };
-use super::unindexed::{Names, mentions};
 use super::{located, name};
 use crate::composer::{Autoload, Named};
 use crate::index::Index;
@@ -32,9 +32,9 @@ pub struct Moved {
     pub edits: Vec<(Location, String)>,
     /// 前の名前に見えるが、指すものが分からないので、変えないもの。
     pub maybe: Vec<Location>,
-    /// 索引に入らないファイルに書かれた、前の完全な名前と、クラスの残らない名前空間。変えないもの。
+    /// 索引に入らないファイルとコメントに書かれた、前の完全な名前と、クラスの残らない名前空間。変えないもの。
     /// 範囲は名前空間を含む。
-    pub unindexed: Vec<Location>,
+    pub remaining: Vec<Location>,
     /// 名前を変えなかったファイル（移す前のパス）と、その理由。
     pub kept: Vec<(PathBuf, Kept)>,
 }
@@ -173,7 +173,7 @@ pub fn moved(project: &Project, moves: &[(PathBuf, PathBuf)]) -> Result<Moved, S
     let names = changed.map(|(old, _)| &*old.name);
     let names = Names::new(names, emptied(project.index, &steps));
     let edits = result.edits.iter().map(|(place, _)| place);
-    result.unindexed = mentions(project, &names, edits.chain(&result.maybe))?;
+    result.remaining = mentions(project, &names, edits.chain(&result.maybe))?;
     Ok(result)
 }
 

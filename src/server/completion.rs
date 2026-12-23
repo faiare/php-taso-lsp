@@ -271,8 +271,8 @@ fn call(index: &Index, symbol: &Symbol, supplied: usize) -> Option<(String, Vec<
     let mut parameters = match symbol {
         Symbol::Function(name) => {
             let function = index.function(name)?;
-            let types = function.parameters.iter().map(|p| p.r#type.clone());
-            parameters(function, types)
+            let types = index.accepted(None, function).into_iter();
+            parameters(function, types.map(|accepted| accepted.r#type))
         }
         Symbol::Method { class, name } => method_parameters(index, &index.method(class, name)?),
         _ => return None,

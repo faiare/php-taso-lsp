@@ -1,19 +1,21 @@
-//! 索引に入らないファイル（`bin/console`・YAML・Blade など）に書かれた、変える前の完全な名前。
+//! 編集しない所に残る、変える前の完全な名前。索引に入らないファイル（`bin/console`・YAML・Blade など）と、
+//! PHP のコメントを調べる。
 //!
-//! 書き方はファイルの種類ごとに違うので、編集はしない。種類を見分けず、`\` でつながった名前を文字として
+//! ファイルの書き方は種類ごとに違い、コメントは文章なので、編集はしない。`\` でつながった名前を文字として
 //! 切り出し、名前の全体で比べる。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirEntry};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
+use mago_syntax::cst::Program;
 use rayon::prelude::*;
 
 use super::located;
 use crate::index::is_word_byte;
 use crate::parse::TextRange;
-use crate::references::{Location, Project, Stopped};
+use crate::references::{Location, Project, Stopped, short};
 
 /// これより大きなファイルは調べない。人が書いた設定より、作られたデータのことが多い。
 const MAX_SIZE: u64 = 1024 * 1024;
@@ -46,6 +48,16 @@ impl Names {
             symbols: symbols.map(str::to_ascii_lowercase).collect(),
             namespaces,
         }
+    }
+
+    /// 探す名前のどれかを書いているかもしれない、索引にあるプロジェクトのファイル。
+    fn candidates<'p>(&self, project: &Project<'p>) -> HashSet<&'p Path> {
+        let names = self.symbols.iter().chain(&self.namespaces);
+        let words: HashSet<&str> = names.map(|name| short(name)).collect();
+        let files = words.iter().flat_map(|word| project.index.files_with(word));
+        files
+            .filter(|path| !project.is_outside(path) && !is_blade(path))
+            .collect()
     }
 
     /// `source` の中の、探す名前の範囲。
@@ -121,9 +133,9 @@ impl Written {
     }
 }
 
-/// 索引に入らないファイルの中の `names` の、名前空間を含む範囲。ファイルと位置の順。
+/// 編集しない所にある `names` の、名前空間を含む範囲。ファイルと位置の順。
 ///
-/// Blade は PHP の部分だけが索引にあるので、そこで見つけたもの（`known`）は除く。
+/// Blade の PHP の部分と docblock は、編集することもあるので、もう見つけたもの（`known`）と重なる所は除く。
 ///
 /// # Errors
 ///
@@ -138,25 +150,55 @@ pub(super) fn mentions<'k>(
     if is_whole_disk || names.symbols.is_empty() && names.namespaces.is_empty() {
         return Ok(Vec::new());
     }
-    let found: Result<Vec<Vec<Location>>, Stopped> = files(project)?
+    let indexed = names.candidates(project).into_iter();
+    let indexed = indexed.map(|path| (path.to_owned(), true));
+    let others = files(project)?.into_iter().map(|path| (path, false));
+    let files: Vec<(PathBuf, bool)> = indexed.chain(others).collect();
+    let found: Result<Vec<Vec<Location>>, Stopped> = files
         .into_par_iter()
-        .map(|path| {
+        .map(|(path, is_php)| {
             proceed(project)?;
             let source = (project.read)(&path).unwrap_or_default();
             if source[..source.len().min(PROBED)].contains(&0) {
                 return Ok(Vec::new());
             }
-            let ranges = names.find(&source).into_iter();
-            Ok(ranges.map(|range| located(&path, range)).collect())
+            let mut ranges = names.find(&source);
+            if is_php && !ranges.is_empty() {
+                let comments = project.with_program(&path, comments)?;
+                ranges.retain(|range| {
+                    let after = comments.partition_point(|comment| comment.start <= range.start);
+                    let comment = after.checked_sub(1).map(|at| comments[at]);
+                    comment.is_some_and(|comment| range.end <= comment.end)
+                });
+            }
+            let places = ranges.into_iter().map(|range| located(&path, range));
+            Ok(places.collect())
         })
         .collect();
     let mut found = found?.concat();
     if !found.is_empty() {
-        let known: HashSet<(&Path, u32)> =
-            known.map(|place| (&*place.path, place.range.end)).collect();
-        found.retain(|place| !known.contains(&(&*place.path, place.range.end)));
+        let mut ranges: HashMap<&Path, Vec<TextRange>> = HashMap::new();
+        for place in known {
+            ranges.entry(&place.path).or_default().push(place.range);
+        }
+        found.retain(|place| {
+            let mut known = ranges.get(&*place.path).into_iter().flatten();
+            !known.any(|known| known.start < place.range.end && place.range.start < known.end)
+        });
+        found.sort_unstable();
     }
     Ok(found)
+}
+
+/// コメントと docblock の範囲。位置の順。
+fn comments(program: &Program) -> Vec<TextRange> {
+    let trivia = program.trivia.iter();
+    let comments = trivia.filter(|trivia| trivia.kind.is_comment());
+    comments.map(TextRange::of).collect()
+}
+
+fn is_blade(path: &Path) -> bool {
+    path.as_os_str().as_encoded_bytes().ends_with(b".blade.php")
 }
 
 fn proceed(project: &Project) -> Result<(), Stopped> {
@@ -195,8 +237,7 @@ fn files(project: &Project) -> Result<Vec<PathBuf>, Stopped> {
 fn is_searched(entry: &DirEntry) -> bool {
     let path = entry.path();
     let extension = path.extension().and_then(|extension| extension.to_str());
-    let is_indexed =
-        extension == Some("php") && !path.as_os_str().as_encoded_bytes().ends_with(b".blade.php");
+    let is_indexed = extension == Some("php") && !is_blade(&path);
     !is_indexed
         && !extension.is_some_and(|extension| SKIPPED_EXTENSIONS.contains(&extension))
         && entry.metadata().is_ok_and(|found| found.len() <= MAX_SIZE)

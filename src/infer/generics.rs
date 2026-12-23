@@ -261,8 +261,8 @@ impl<'a> Analyzer<'a> {
                 types.iter().map(|t| t.bind(&class, object)).collect()
             }
             None => {
-                let parameters = signature.function.parameters.iter();
-                parameters.map(|p| p.r#type.clone()).collect::<Vec<_>>()
+                let types = self.index.accepted(None, signature.function).into_iter();
+                types.map(|accepted| accepted.r#type).collect::<Vec<_>>()
             }
         };
         let supplied = signature.function.parameters.len() - signature.parameters.len();

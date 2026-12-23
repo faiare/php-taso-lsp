@@ -87,6 +87,6 @@ fn notice(result: &Moved, writer: &mut Writer) -> Option<String> {
         ));
     }
     lines.extend(writer.left(&result.maybe));
-    lines.extend(writer.unindexed(&result.unindexed));
+    lines.extend(writer.remaining(&result.remaining));
     (!lines.is_empty()).then(|| lines.join("\n"))
 }

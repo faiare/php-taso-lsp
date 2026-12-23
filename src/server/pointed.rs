@@ -14,6 +14,8 @@ pub struct Pointed {
     pub name: TextRange,
     /// 指すものが分からなければ `None`。
     pub symbol: Option<Symbol>,
+    /// `symbol` が分からないとき、`@method` か `@property` で書いたもの。参照と改名には使わない。
+    pub documented: Option<Symbol>,
     /// この名前で終わる、いちばん短い式（`$a` や `A::B`）と、その型。
     pub expression: Option<TextRange>,
     pub r#type: Type,
@@ -29,7 +31,7 @@ impl Pointed {
         };
         let mut pointed = Self::new(name, None);
         analyze(program, index, &mut pointed);
-        if pointed.symbol.is_none() {
+        if pointed.symbol.is_none() && pointed.documented.is_none() {
             // 宣言している名前そのもの。
             pointed.symbol = declarations(&summarize(program))
                 .into_iter()
@@ -42,6 +44,7 @@ impl Pointed {
         Self {
             name,
             symbol,
+            documented: None,
             expression: None,
             r#type: Type::Missing,
         }
@@ -105,6 +108,13 @@ impl Observer for Pointed {
         // `App\Models\Post` の指すものは、最後の `Post` の範囲で知らせてくる。
         if range.end == self.name.end && range.start >= self.name.start {
             self.symbol = symbol.cloned();
+            self.documented = None;
+        }
+    }
+
+    fn documented(&mut self, range: TextRange, symbol: &Symbol) {
+        if range.end == self.name.end && range.start >= self.name.start {
+            self.documented = Some(symbol.clone());
         }
     }
 }
@@ -191,6 +201,28 @@ pub fn declarations(summary: &FileSummary) -> Vec<(TextRange, Symbol)> {
             let name = constant.name.clone();
             let class = owner();
             (constant.range, Symbol::Constant { class, name })
+        }));
+    }
+    found
+}
+
+/// 実際の宣言のない `@method` と `@property` の、名前の範囲と記号。
+pub fn documented_members(summary: &FileSummary) -> Vec<(TextRange, Symbol)> {
+    let mut found = Vec::new();
+    for class in &summary.classes {
+        let Some(docs) = &class.documented else {
+            continue;
+        };
+        let owner = || class.name.clone();
+        found.extend(docs.methods.iter().map(|method| {
+            let name = method.name.clone();
+            let class = owner();
+            (method.range, Symbol::Method { class, name })
+        }));
+        found.extend(docs.properties.iter().map(|property| {
+            let name = property.name.clone();
+            let class = owner();
+            (property.range, Symbol::Property { class, name })
         }));
     }
     found

@@ -52,13 +52,13 @@ fn main() -> io::Result<()> {
         result.edits.len(),
         files.len(),
         result.maybe.len(),
-        result.unindexed.len(),
+        result.remaining.len(),
         taken.as_secs_f64() * 1e3
     );
     for (path, kept) in &result.kept {
         println!("変えない: {}: {kept}", path.display());
     }
-    for place in result.maybe.iter().chain(&result.unindexed) {
+    for place in result.maybe.iter().chain(&result.remaining) {
         let source = fs::read(&place.path)?;
         let line = source[..place.range.start as usize]
             .split(|byte| *byte == b'\n')

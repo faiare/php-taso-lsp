@@ -34,7 +34,7 @@ use crate::docblock::{TagKind, tags};
 use crate::documented::{DocScope, LocalNames};
 use crate::framework::Framework;
 use crate::hint::{hint_type, parameter_type};
-use crate::index::{self, Accepted, Class, Index, Template};
+use crate::index::{self, Class, Index, Template};
 use crate::names::{NameScope, namespace_body, text, variable_name};
 use crate::parse::TextRange;
 use crate::types::Type;
@@ -661,10 +661,7 @@ impl Analyzer<'_> {
         if let Some((class, function)) = declared {
             let index = self.index;
             self.add_templates(index.function_templates(class, function));
-            let types = match class {
-                Some(class) => index.accepted(class, function),
-                None => function.parameters.iter().map(Accepted::from).collect(),
-            };
+            let types = index.accepted(class, function);
             for (parameter, accepted) in function.parameters.iter().zip(types) {
                 let mut r#type = self.in_body(&accepted.r#type);
                 if accepted.r#type.is_open() {

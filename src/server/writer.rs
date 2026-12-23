@@ -59,11 +59,11 @@ impl<'a> Writer<'a> {
         })
     }
 
-    /// 索引に入らないファイルに残る、前の名前を知らせる文。
-    pub fn unindexed(&mut self, places: &[Location]) -> Option<String> {
+    /// 索引に入らないファイルとコメントに残る、前の名前を知らせる文。
+    pub fn remaining(&mut self, places: &[Location]) -> Option<String> {
         (!places.is_empty()).then(|| {
             format!(
-                "PHP 以外のファイルなどに残る前の名前 {} か所は変えていません: {}",
+                "コメントや PHP 以外のファイルに残る前の名前 {} か所は変えていません: {}",
                 places.len(),
                 self.lines(places)
             )
