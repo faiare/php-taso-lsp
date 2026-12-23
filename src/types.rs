@@ -75,7 +75,50 @@ pub enum Type {
     Union(Vec<Type>),
     Intersection(Vec<Type>),
     /// docblock の型引数（`@template T` の `T`）。同じ名前のクラスとは別のもの。
+    ///
+    /// これと、`TemplateClassString`・`StaticOf`・`Conditional` は、使う場所で決まるもの（[`Type::replaced`]）。
+    /// 索引の中だけにあり、推論した型には残さない。
     Template(Arc<str>),
+    /// `class-string<T>` の `T`。
+    TemplateClassString(Arc<str>),
+    /// `static<K, V>`。
+    StaticOf(Vec<Type>),
+    /// `($x is A ? B : C)`。
+    Conditional(Box<Conditional>),
+    /// `iterable<K, V>`。
+    TypedIterable {
+        key: Option<Box<Type>>,
+        value: Box<Type>,
+    },
+    /// 引数と戻り値の分かる `callable`。
+    TypedCallable {
+        parameters: Vec<Type>,
+        returned: Box<Type>,
+    },
+}
+
+/// 引数か型引数によって決まる型。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Conditional {
+    /// `$` の付いた引数の名前か、型引数の名前。
+    pub subject: Arc<str>,
+    /// `is not`。
+    pub negated: bool,
+    pub is: Type,
+    pub then: Type,
+    pub otherwise: Type,
+}
+
+impl Conditional {
+    fn map(&self, map: impl Fn(&Type) -> Type) -> Self {
+        Self {
+            subject: self.subject.clone(),
+            negated: self.negated,
+            is: map(&self.is),
+            then: map(&self.then),
+            otherwise: map(&self.otherwise),
+        }
+    }
 }
 
 /// 空（`empty()`）かどうか。
@@ -228,6 +271,149 @@ impl Type {
             Self::Nullable(inner) => Self::Nullable(Box::new(bind(inner))),
             Self::Union(types) => Self::union(types.iter().map(bind)).reduce(),
             Self::Intersection(types) => Self::intersection(types.iter().map(bind)).reduce(),
+            Self::StaticOf(arguments) => Self::StaticOf(arguments.iter().map(bind).collect()),
+            Self::Conditional(conditional) => Self::Conditional(Box::new(conditional.map(bind))),
+            Self::TypedIterable { key, value } => Self::TypedIterable {
+                key: key.as_deref().map(|key| Box::new(bind(key))),
+                value: Box::new(bind(value)),
+            },
+            Self::TypedCallable {
+                parameters,
+                returned,
+            } => Self::TypedCallable {
+                parameters: parameters.iter().map(bind).collect(),
+                returned: Box::new(bind(returned)),
+            },
+            other => other.clone(),
+        }
+    }
+
+    /// 使う場所で決まるものを、中に含むか。
+    #[must_use]
+    pub fn has_placeholders(&self) -> bool {
+        let any = |types: &[Self]| types.iter().any(Self::has_placeholders);
+        let is = |r#type: &Option<Box<Self>>| r#type.as_ref().is_some_and(|t| t.has_placeholders());
+        match self {
+            Self::Template(_)
+            | Self::TemplateClassString(_)
+            | Self::StaticOf(_)
+            | Self::Conditional(_) => true,
+            Self::Class { arguments, .. } => any(arguments),
+            Self::Closure {
+                parameters,
+                returned,
+            }
+            | Self::TypedCallable {
+                parameters,
+                returned,
+            } => any(parameters) || returned.has_placeholders(),
+            Self::Array { key, value } | Self::TypedIterable { key, value } => {
+                is(key) || value.has_placeholders()
+            }
+            Self::ArrayLiteral(items) => items.iter().any(|(_, value)| value.has_placeholders()),
+            Self::Nullable(inner) => inner.has_placeholders(),
+            Self::Union(types) | Self::Intersection(types) => any(types),
+            _ => false,
+        }
+    }
+
+    /// 使う場所で決まるまで、どの種類の型かも分からないか（`Foo<T>` は、`Foo` とは分かる）。
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        match self {
+            Self::Template(_) | Self::StaticOf(_) | Self::Conditional(_) => true,
+            Self::Nullable(inner) => inner.is_open(),
+            Self::Union(types) | Self::Intersection(types) => types.iter().any(Self::is_open),
+            _ => false,
+        }
+    }
+
+    /// 使う場所で決まるもの（`Template`・`StaticOf`・`Conditional`）を `with` の答えに置き換える。`None` なら残す。
+    ///
+    /// 分からない部分（[`Type::Missing`]）は、含む側の形に合わせて除く。合併は、1 つでも分からなければ
+    /// 全体が分からない。
+    #[must_use]
+    pub fn replaced(&self, with: &dyn Fn(&Self) -> Option<Self>) -> Self {
+        let inner = |r#type: &Self| r#type.replaced(with);
+        let all = |types: &[Self]| types.iter().map(inner).collect::<Vec<_>>();
+        let known = |r#type: &Option<Box<Self>>| {
+            let r#type = r#type.as_deref().map(inner);
+            r#type.filter(Self::is_defined).map(Box::new)
+        };
+        match self {
+            Self::Template(_) => with(self).unwrap_or_else(|| self.clone()),
+            Self::StaticOf(arguments) => {
+                with(self).unwrap_or_else(|| Self::StaticOf(all(arguments)))
+            }
+            Self::Conditional(conditional) => {
+                with(self).unwrap_or_else(|| Self::Conditional(Box::new(conditional.map(inner))))
+            }
+            Self::TemplateClassString(name) => match with(&Self::Template(name.clone())) {
+                Some(Self::Template(name)) => Self::TemplateClassString(name),
+                Some(r#type) => Self::ClassString(r#type.class_name().cloned()),
+                None => self.clone(),
+            },
+            Self::Class { name, arguments } => {
+                let arguments = all(arguments);
+                let any_known = arguments.iter().any(Self::is_defined);
+                Self::Class {
+                    name: name.clone(),
+                    arguments: if any_known { arguments } else { Vec::new() },
+                }
+            }
+            Self::Closure {
+                parameters,
+                returned,
+            } => Self::Closure {
+                parameters: all(parameters),
+                returned: Box::new(inner(returned)),
+            },
+            Self::TypedCallable {
+                parameters,
+                returned,
+            } => Self::TypedCallable {
+                parameters: all(parameters),
+                returned: Box::new(inner(returned)),
+            },
+            Self::Array { key, value } => Self::Array {
+                key: known(key),
+                value: Box::new(inner(value)),
+            },
+            Self::TypedIterable { key, value } => match (known(key), inner(value)) {
+                (None, Self::Missing) => Self::Iterable,
+                (key, value) => Self::TypedIterable {
+                    key,
+                    value: Box::new(value),
+                },
+            },
+            Self::ArrayLiteral(items) => {
+                let items = items.iter();
+                Self::ArrayLiteral(
+                    items
+                        .map(|(key, value)| (key.clone(), inner(value)))
+                        .collect(),
+                )
+            }
+            Self::Nullable(nullable) => match inner(nullable) {
+                // `mixed` は null も含む。
+                whole @ (Self::Missing | Self::Mixed) => whole,
+                inner => Self::union([Self::Null, inner]).reduce(),
+            },
+            Self::Union(types) => {
+                let types = all(types);
+                if types.contains(&Self::Missing) {
+                    Self::Missing
+                } else if types.contains(&Self::Mixed) {
+                    Self::Mixed
+                } else {
+                    Self::union(types).reduce()
+                }
+            }
+            // 分かる型だけでも、その型ではある。
+            Self::Intersection(types) => {
+                let types = all(types).into_iter().filter(Self::is_defined);
+                Self::intersection(types).reduce()
+            }
             other => other.clone(),
         }
     }
@@ -404,7 +590,7 @@ impl Type {
     #[must_use]
     pub fn value_type(&self) -> Self {
         match self {
-            Self::Array { value, .. } => (**value).clone(),
+            Self::Array { value, .. } | Self::TypedIterable { value, .. } => (**value).clone(),
             Self::ArrayLiteral(items) => {
                 element_union(items.iter().map(|(_, value)| value.clone()))
             }
@@ -422,7 +608,9 @@ impl Type {
     #[must_use]
     pub fn key_type(&self) -> Self {
         match self {
-            Self::Array { key: Some(key), .. } => (**key).clone(),
+            Self::Array { key: Some(key), .. } | Self::TypedIterable { key: Some(key), .. } => {
+                (**key).clone()
+            }
             Self::ArrayLiteral(items) => element_union(items.iter().map(|(key, _)| key.r#type())),
             Self::Class { name, arguments } if is_generator(name) => match &arguments[..] {
                 [key, _, ..] => key.clone(),
@@ -697,8 +885,51 @@ impl fmt::Display for Type {
             Self::Union(types) => write_joined(f, types, "|"),
             Self::Intersection(types) => write_joined(f, types, "&"),
             Self::Template(name) => f.write_str(name),
+            Self::TemplateClassString(name) => write!(f, "class-string<{name}>"),
+            Self::StaticOf(arguments) => {
+                f.write_str("static<")?;
+                write_list(f, arguments)?;
+                f.write_str(">")
+            }
+            Self::Conditional(conditional) => {
+                let Conditional {
+                    subject,
+                    negated,
+                    is,
+                    then,
+                    otherwise,
+                } = &**conditional;
+                let not = if *negated { "not " } else { "" };
+                write!(f, "({subject} is {not}{is} ? {then} : {otherwise})")
+            }
+            Self::TypedIterable { key, value } => {
+                f.write_str("iterable<")?;
+                if let Some(key) = key {
+                    write!(f, "{key},")?;
+                }
+                write!(f, "{value}>")
+            }
+            Self::TypedCallable {
+                parameters,
+                returned,
+            } => {
+                f.write_str("callable(")?;
+                write_list(f, parameters)?;
+                f.write_str(")")?;
+                if returned.is_defined() {
+                    write!(f, ": {returned}")?;
+                }
+                Ok(())
+            }
         }
     }
+}
+
+fn write_list(f: &mut fmt::Formatter<'_>, types: &[Type]) -> fmt::Result {
+    for (index, r#type) in types.iter().enumerate() {
+        write!(f, "{}{type}", if index == 0 { "" } else { "," })?;
+    }
+    Ok(())
 }
 
 fn write_joined(f: &mut fmt::Formatter<'_>, types: &[Type], separator: &str) -> fmt::Result {

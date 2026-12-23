@@ -8,6 +8,7 @@ mod callable;
 mod class_names;
 mod deferred;
 mod expression;
+mod generics;
 mod member;
 mod narrow;
 mod observer;
@@ -29,7 +30,7 @@ use mago_syntax::cst::{
 use crate::docblock::{TagKind, tags};
 use crate::documented::{DocScope, LocalNames};
 use crate::hint::{hint_type, parameter_type};
-use crate::index::{self, Class, Index};
+use crate::index::{self, Accepted, Class, Index, Template};
 use crate::names::{NameScope, namespace_body, text, variable_name};
 use crate::parse::TextRange;
 use crate::types::Type;
@@ -103,6 +104,7 @@ pub fn analyze(program: &Program, index: &Index, observer: &mut dyn Observer) {
         names: Arc::default(),
         local: LocalNames::new(),
         documented: Vec::new(),
+        expected: Vec::new(),
         class: None,
         scope: Scope::default(),
         loops: 0,
@@ -118,10 +120,12 @@ struct Analyzer<'a> {
     trivia: &'a [Trivia<'a>],
     deferred: &'a Deferred<'a>,
     names: Arc<NameScope>,
-    /// docblock で通じる名前。
+    /// docblock で通じる名前。型引数は、上限で答えられればその型、そうでなければ [`Type::Template`]。
     local: LocalNames,
     /// docblock が決めた、次に値を入れる変数の型。
     documented: Vec<(String, Type)>,
+    /// 次に評価するクロージャが、渡した先で受け取る値の型。
+    expected: Vec<Type>,
     /// 評価しているクラス。
     class: Option<String>,
     scope: Scope,
@@ -183,11 +187,7 @@ impl Analyzer<'_> {
                 };
                 let r#type = match var.r#type.map_or(Type::Missing, |t| scope.known(&t)) {
                     Type::Missing => continue,
-                    Type::Template(_) => Type::Missing,
-                    known => {
-                        let class = self.this_class();
-                        known.bind(&class, &class)
-                    }
+                    known => self.in_body(&known),
                 };
                 // 代入の右辺にある同じ変数は、まだ前の値。
                 let is_assigned =
@@ -259,14 +259,15 @@ impl Analyzer<'_> {
             Statement::If(r#if) => return self.r#if(&r#if.body, r#if.condition),
             Statement::Foreach(foreach) => {
                 let iterated = self.expression(foreach.expression);
+                let (key, value) = self.iterated(&iterated);
                 self.repeat(&[], |this| {
                     match &foreach.target {
                         ForeachTarget::Value(target) => {
-                            this.assign(target.value, iterated.value_type());
+                            this.assign(target.value, value);
                         }
                         ForeachTarget::KeyValue(target) => {
-                            this.assign(target.key, iterated.key_type());
-                            this.assign(target.value, iterated.value_type());
+                            this.assign(target.key, key);
+                            this.assign(target.value, value);
                         }
                     }
                     match &foreach.body {
@@ -607,43 +608,89 @@ impl Analyzer<'_> {
     ) -> Type {
         let outer = self.local.len();
         if let Some((class, function)) = declared {
-            if let Some(docs) = &function.documented {
-                self.local.extend(index::local_names(&docs.templates));
-            }
+            let index = self.index;
+            self.add_templates(index.function_templates(class, function));
             let types = match class {
-                Some(class) => self.index.parameter_types(class, function),
-                None => function
-                    .parameters
-                    .iter()
-                    .map(|p| p.r#type.clone())
-                    .collect(),
+                Some(class) => index.accepted(class, function),
+                None => function.parameters.iter().map(Accepted::from).collect(),
             };
-            let this = self.this_class();
-            for (parameter, r#type) in function.parameters.iter().zip(types) {
-                let mut r#type = r#type.bind(&this, &this);
+            for (parameter, accepted) in function.parameters.iter().zip(types) {
+                let mut r#type = self.in_body(&accepted.r#type);
+                if accepted.r#type.is_open() {
+                    let declared = accepted.declared.map(|t| self.in_body(&t));
+                    r#type = index.settle(r#type, declared.as_ref());
+                    if parameter.default.as_deref() == Some(&Type::Null) && r#type != Type::Mixed {
+                        r#type = Type::known_union([r#type, Type::Null]);
+                    }
+                }
                 if parameter.variadic {
                     r#type = Type::array_of(r#type);
                 }
                 self.documented.push((parameter.name.to_string(), r#type));
             }
         }
-        self.parameters(list);
+        self.parameters(list, &[]);
         let returned = block.map_or(Type::Missing, |block| self.body(block));
         self.local.truncate(outer);
         returned
     }
 
-    /// クラスの docblock で通じる名前。
-    fn class_local(&self, class: Option<&str>) -> LocalNames {
-        let class = class.and_then(|class| self.index.class(class));
-        let docs = class.and_then(|class| class.documented.as_ref());
-        docs.map_or_else(LocalNames::new, |docs| docs.local_names())
+    /// 関数やクラスの中に書かれた型。中では、型引数に何が入るかは分からない。
+    fn in_body(&self, written: &Type) -> Type {
+        let class = self.this_class();
+        let r#type = written.bind(&class, &class);
+        if !r#type.has_placeholders() {
+            return r#type;
+        }
+        r#type.replaced(&|open| {
+            match open {
+                Type::Template(name) => {
+                    let mut names = self.local.iter().rev();
+                    let (_, known) = names.find(|(local, _)| local == name)?;
+                    Some(known.clone()).filter(|known| !matches!(known, Type::Template(_)))
+                }
+                Type::StaticOf(_) => Some(class.clone()),
+                Type::Conditional(conditional) => {
+                    let either = [&conditional.then, &conditional.otherwise];
+                    Some(Type::known_union(either.map(|t| self.in_body(t))))
+                }
+                _ => None,
+            }
+            .or(Some(Type::Missing))
+        })
+    }
+
+    /// 型引数を、docblock で通じる名前に加える。
+    fn add_templates(&mut self, templates: &[Template]) {
+        for template in templates {
+            let limit = template.limit(&|name| {
+                let mut names = self.local.iter().rev();
+                names
+                    .find(|(local, _)| **local == *name)
+                    .map(|(_, t)| t.clone())
+            });
+            let r#type = if limit.is_defined() {
+                limit
+            } else {
+                Type::Template(template.name.clone())
+            };
+            self.local.push((template.name.clone(), r#type));
+        }
+    }
+
+    /// クラスの docblock で通じる名前を、`local` に入れる。
+    fn enter_class(&mut self, class: &str) -> LocalNames {
+        let outer = std::mem::take(&mut self.local);
+        if let Some(docs) = self.index.class(class).and_then(|c| c.documented.as_ref()) {
+            self.add_templates(&docs.templates);
+            self.local.extend(docs.aliases.iter().cloned());
+        }
+        outer
     }
 
     fn class_like(&mut self, name: &str, members: &[ClassLikeMember]) {
         let name = self.names.qualify(name);
-        let local = self.class_local(Some(&name));
-        let outer_local = std::mem::replace(&mut self.local, local);
+        let outer_local = self.enter_class(&name);
         let outer = self.class.replace(name);
         for member in members {
             match member {
@@ -687,7 +734,7 @@ impl Analyzer<'_> {
             };
             self.isolated(self.instance_scope(), |this| {
                 if let Some(parameters) = &hook.parameter_list {
-                    this.parameters(parameters);
+                    this.parameters(parameters, &[]);
                 }
                 match body {
                     PropertyHookConcreteBody::Block(block) => {
@@ -733,15 +780,20 @@ impl Analyzer<'_> {
         returned
     }
 
-    /// 引数の型。可変長の引数では、1 つずつの型。
-    fn parameters(&mut self, list: &FunctionLikeParameterList) -> Vec<Type> {
+    /// 引数の型。可変長の引数では、1 つずつの型。`expected` は、渡されると分かっている値の型。
+    fn parameters(&mut self, list: &FunctionLikeParameterList, expected: &[Type]) -> Vec<Type> {
         let mut types = Vec::new();
-        for parameter in &list.parameters {
+        for (position, parameter) in list.parameters.iter().enumerate() {
             if let Some(default) = &parameter.default_value {
                 self.expression(default.value);
             }
             let class = self.this_class();
-            let r#type = parameter_type(parameter, &self.names).bind(&class, &class);
+            let mut r#type = parameter_type(parameter, &self.names).bind(&class, &class);
+            if let Some(expected) = expected.get(position)
+                && !parameter.is_variadic()
+            {
+                r#type = self.index.refine(r#type, expected);
+            }
             types.push(r#type.clone());
             let r#type = if parameter.ellipsis.is_some() {
                 Type::array_of(r#type)

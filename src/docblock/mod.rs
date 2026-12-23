@@ -129,6 +129,8 @@ pub struct ShapeItem<'a> {
 #[derive(Debug, PartialEq)]
 pub struct Conditional<'a> {
     pub subject: &'a str,
+    /// `is not`。
+    pub negated: bool,
     pub is: Option<TypeSyntax<'a>>,
     pub branches: Option<(TypeSyntax<'a>, TypeSyntax<'a>)>,
 }

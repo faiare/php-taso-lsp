@@ -388,6 +388,7 @@ impl<'a> Parser<'a> {
     fn conditional(&mut self, subject: &'a str) -> TypeSyntax<'a> {
         let mut conditional = Conditional {
             subject,
+            negated: false,
             is: None,
             branches: None,
         };
@@ -397,6 +398,7 @@ impl<'a> Parser<'a> {
             self.skip_blank();
             let is = self.lexer;
             if self.lexer.next() == Token::Label("not") {
+                conditional.negated = true;
                 self.skip_blank();
             } else {
                 self.lexer = is;
