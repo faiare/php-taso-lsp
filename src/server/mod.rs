@@ -3,8 +3,10 @@
 //! 状態を変えるのはメインループだけで、入力と裏の仕事の結果を 1 本の列（[`Event`]）で受け取る。
 //! 要求には、その時点の写し（[`Snapshot`]）を渡し、専用のスレッドで答えを作る。
 
+mod pointed;
 mod position;
 mod query;
+mod search;
 mod uri;
 
 use std::collections::{HashMap, HashSet};
@@ -20,17 +22,19 @@ use std::thread;
 use lsp_server::{ErrorCode, Message, Notification, Request, RequestId, Response, ResponseError};
 use lsp_types::notification::{
     Cancel, DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument,
-    DidOpenTextDocument, Exit, Initialized, Notification as _, Progress,
+    DidOpenTextDocument, Exit, Initialized, Notification as _, Progress, ShowMessage,
 };
 use lsp_types::request::{
-    GotoDefinition, HoverRequest, Initialize, Request as _, Shutdown, WorkDoneProgressCreate,
+    DocumentHighlightRequest, GotoDefinition, HoverRequest, Initialize, PrepareRenameRequest,
+    References, Rename, Request as _, Shutdown, WorkDoneProgressCreate,
 };
 use lsp_types::{
-    HoverProviderCapability, InitializeParams, InitializeResult, NumberOrString, OneOf,
-    ProgressParams, ProgressParamsValue, ServerCapabilities, ServerInfo,
-    TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind,
-    TextDocumentSyncOptions, Uri, WorkDoneProgress, WorkDoneProgressBegin,
-    WorkDoneProgressCreateParams, WorkDoneProgressEnd, WorkDoneProgressReport,
+    HoverProviderCapability, InitializeParams, InitializeResult, MessageType, NumberOrString,
+    OneOf, ProgressParams, ProgressParamsValue, RenameOptions, ServerCapabilities, ServerInfo,
+    ShowMessageParams, TextDocumentPositionParams, TextDocumentSyncCapability,
+    TextDocumentSyncKind, TextDocumentSyncOptions, Uri, VersionedTextDocumentIdentifier,
+    WorkDoneProgress, WorkDoneProgressBegin, WorkDoneProgressCreateParams, WorkDoneProgressEnd,
+    WorkDoneProgressOptions, WorkDoneProgressReport,
 };
 use mago_allocator::LocalArena;
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -38,7 +42,7 @@ use serde_json::Value;
 
 use crate::index::{FileSummary, Index};
 use crate::project::{index_files, php_files, php_files_at, summarize_files, summarize_source};
-use query::{Client, Document, Kind, Query, Snapshot};
+use query::{Answer, Client, Document, Kind, Query, Snapshot};
 
 /// 深く入れ子になった式に備える。あふれるとプロセスごと落ちる。
 const STACK: usize = 64 << 20;
@@ -60,7 +64,7 @@ enum Event {
     Reloaded(Vec<Reloaded>),
     Answered {
         ticket: u64,
-        answer: Result<Value, ResponseError>,
+        answer: Result<Answer, ResponseError>,
     },
 }
 
@@ -205,10 +209,11 @@ enum Reporting {
 
 struct Server {
     client: Client,
-    root: Option<PathBuf>,
     events: Sender<Event>,
     outgoing: Sender<Message>,
     responders: ThreadPool,
+    /// 参照の検索。長くかかっても、ほかの応答と、ファイルの読み直しを待たせない。
+    searchers: ThreadPool,
     background: ThreadPool,
 
     snapshot: Snapshot,
@@ -240,13 +245,16 @@ impl Server {
         let window = params.capabilities.window.as_ref();
         Ok(Self {
             client: Client::new(&params.capabilities),
-            root: root(params),
             events,
             outgoing,
             responders: pool("responder", RESPONDERS)?,
             // 0 は、CPU の数だけ。
+            searchers: pool("searcher", 0)?,
             background: pool("background", 0)?,
-            snapshot: Snapshot::default(),
+            snapshot: Snapshot {
+                root: root(params).map(Into::into),
+                ..Snapshot::default()
+            },
             revision: 0,
             requests: HashMap::new(),
             next_ticket: 0,
@@ -275,6 +283,17 @@ impl Server {
                 )),
                 definition_provider: Some(OneOf::Left(true)),
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
+                references_provider: Some(OneOf::Left(true)),
+                document_highlight_provider: Some(OneOf::Left(true)),
+                // 相手が使わないなら、`prepareRename` のことは書けない。
+                rename_provider: Some(if self.client.prepares_rename {
+                    OneOf::Right(RenameOptions {
+                        prepare_provider: Some(true),
+                        work_done_progress_options: WorkDoneProgressOptions::default(),
+                    })
+                } else {
+                    OneOf::Left(true)
+                }),
                 ..ServerCapabilities::default()
             },
             server_info: Some(ServerInfo {
@@ -339,6 +358,20 @@ impl Server {
                 .map(|params| (Kind::Definition, params.text_document_position_params)),
             HoverRequest::METHOD => params::<HoverRequest>(request.params)
                 .map(|params| (Kind::Hover, params.text_document_position_params)),
+            DocumentHighlightRequest::METHOD => params::<DocumentHighlightRequest>(request.params)
+                .map(|params| (Kind::Highlight, params.text_document_position_params)),
+            References::METHOD => params::<References>(request.params).map(|params| {
+                let include_declaration = params.context.include_declaration;
+                let kind = Kind::References {
+                    include_declaration,
+                };
+                (kind, params.text_document_position)
+            }),
+            PrepareRenameRequest::METHOD => {
+                params::<PrepareRenameRequest>(request.params).map(|at| (Kind::PrepareRename, at))
+            }
+            Rename::METHOD => params::<Rename>(request.params)
+                .map(|params| (Kind::Rename(params.new_name), params.text_document_position)),
             Shutdown::METHOD => {
                 self.shut_down = true;
                 return self.respond(id, Ok(Value::Null));
@@ -391,18 +424,24 @@ impl Server {
             let snapshot = self.snapshot.clone();
             let client = self.client;
             let events = self.events.clone();
-            self.responders.spawn(move || {
+            let pool = if query.kind.is_slow() {
+                &self.searchers
+            } else {
+                &self.responders
+            };
+            pool.spawn(move || {
                 let answer = guarded(|| query.answer(&snapshot, client, &cancelled));
                 // 写しを先に手放し、メインループが索引を複製せずに書き換えられるようにする。
                 drop(snapshot);
                 if let Some(answer) = answer.transpose() {
+                    let answer = answer.flatten();
                     events.send(Event::Answered { ticket, answer }).ok();
                 }
             });
         }
     }
 
-    fn answered(&mut self, ticket: u64, answer: Result<Value, ResponseError>) {
+    fn answered(&mut self, ticket: u64, answer: Result<Answer, ResponseError>) {
         // 取り消したか、内容が変わったもの。応え終えている。
         let Some(request) = self.requests.get_mut(&ticket) else {
             return;
@@ -413,6 +452,18 @@ impl Server {
             return self.start_ready();
         }
         if let Some(request) = self.requests.remove(&ticket) {
+            let answer = answer.map(|Answer { value, notice }| {
+                if let Some(message) = notice {
+                    self.send(Notification::new(
+                        ShowMessage::METHOD.into(),
+                        ShowMessageParams {
+                            typ: MessageType::WARNING,
+                            message,
+                        },
+                    ));
+                }
+                value
+            });
             self.respond(request.id, answer);
         }
     }
@@ -459,12 +510,13 @@ impl Server {
             }
             DidOpenTextDocument::METHOD => {
                 let document = params::<DidOpenTextDocument>(sent)?.text_document;
-                self.edit(&document.uri, |_| Some(document.text));
+                self.edit(&document.uri, document.version, |_| Some(document.text));
             }
             DidChangeTextDocument::METHOD => {
                 let params = params::<DidChangeTextDocument>(sent)?;
                 let encoding = self.client.encoding;
-                self.edit(&params.text_document.uri, |before| {
+                let VersionedTextDocumentIdentifier { uri, version } = &params.text_document;
+                self.edit(uri, *version, |before| {
                     let mut text = before?.to_owned();
                     for change in &params.content_changes {
                         encoding.apply(&mut text, change);
@@ -497,7 +549,7 @@ impl Server {
     }
 
     /// 開いているファイルの内容を、`edit` の返すものにする。
-    fn edit(&mut self, uri: &Uri, edit: impl FnOnce(Option<&str>) -> Option<String>) {
+    fn edit(&mut self, uri: &Uri, version: i32, edit: impl FnOnce(Option<&str>) -> Option<String>) {
         let Some(path) = uri::to_path(uri) else {
             return;
         };
@@ -512,6 +564,7 @@ impl Server {
         }
         let document = Document {
             uri: uri.clone(),
+            version,
             text: text.into(),
         };
         let summary = summary(&document);
@@ -533,7 +586,7 @@ impl Server {
     // ディスクの内容。
 
     fn start_indexing(&mut self) {
-        let root = self.root.clone();
+        let root = self.snapshot.root.clone();
         self.received += 1;
         self.reading = Some(self.received);
         let events = self.events.clone();
@@ -588,7 +641,7 @@ impl Server {
         }
         self.reading = Some(self.received);
         let changed: HashSet<PathBuf> = self.changed.drain(..).collect();
-        let root = self.root.clone();
+        let root = self.snapshot.root.clone();
         let events = self.events.clone();
         self.background.spawn(move || {
             let reloaded = changed

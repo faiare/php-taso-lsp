@@ -15,6 +15,7 @@ use mago_syntax::cst::{
 
 use super::Analyzer;
 use super::array::Items;
+use super::generics::is_closure;
 use super::narrow::{is_single_value, members, type_check};
 use super::operator::{Operation, operate};
 use crate::index::{ClassKind, Parameter};
@@ -28,9 +29,13 @@ const PREG_UNMATCHED_AS_NULL: i64 = 512;
 const PREG_SPLIT_OFFSET_CAPTURE: i64 = 4;
 const PHP_URL_PORT: i64 = 2;
 const PATHINFO_ALL: i64 = 15;
+const ARRAY_FILTER_USE_BOTH: i64 = 1;
+const ARRAY_FILTER_USE_KEY: i64 = 2;
 
 /// 引数の意味を決める定数。標準の宣言は、定数の値を持たない。
-const FLAGS: [(&str, i64); 20] = [
+const FLAGS: [(&str, i64); 22] = [
+    ("ARRAY_FILTER_USE_BOTH", ARRAY_FILTER_USE_BOTH),
+    ("ARRAY_FILTER_USE_KEY", ARRAY_FILTER_USE_KEY),
     ("PREG_PATTERN_ORDER", 1),
     ("PREG_SET_ORDER", PREG_SET_ORDER),
     ("PREG_OFFSET_CAPTURE", PREG_OFFSET_CAPTURE),
@@ -168,7 +173,11 @@ impl Contents {
         let unknown = |t: &Type| {
             matches!(
                 t,
-                Type::Missing | Type::Mixed | Type::Iterable | Type::Intersection(_)
+                Type::Missing
+                    | Type::Mixed
+                    | Type::Iterable
+                    | Type::TypedIterable { .. }
+                    | Type::Intersection(_)
             )
         };
         if types.iter().any(unknown) {
@@ -322,7 +331,12 @@ fn replaced(subject: &Type) -> Option<Type> {
         let value = Type::String;
         return Some(Contents { key, value }.array());
     }
-    let unknown = |t: &Type| matches!(t, Type::Missing | Type::Mixed | Type::Iterable);
+    let unknown = |t: &Type| {
+        matches!(
+            t,
+            Type::Missing | Type::Mixed | Type::Iterable | Type::TypedIterable { .. }
+        )
+    };
     (arrays == 0 && !types.iter().any(unknown)).then_some(Type::String)
 }
 
@@ -337,6 +351,45 @@ impl Analyzer<'_> {
         types
             .map(|(argument, r#type)| in_loop(argument, r#type))
             .collect()
+    }
+
+    /// クロージャを受け取る標準の関数 `name` の引数を評価する。クロージャの引数の型は、ほかの引数から決める。
+    ///
+    /// 宣言に `callable(TValue)` などと書かれているものは、[`Self::apply`] に任せる。
+    /// そういう呼び出しでなければ、評価せずに `None`。
+    pub(super) fn callback_arguments(
+        &mut self,
+        name: &str,
+        list: &ArgumentList,
+    ) -> Option<Vec<Type>> {
+        let callback = match name {
+            "array_map" => 0,
+            "array_filter"
+            | "array_walk"
+            | "usort"
+            | "uasort"
+            | "uksort"
+            | "preg_replace_callback" => 1,
+            _ => return None,
+        };
+        let is_plain = |argument: &Argument| matches!(argument, Argument::Positional(a) if a.ellipsis.is_none());
+        let closure = list.arguments.get(callback)?.value();
+        if !is_closure(closure) || !list.arguments.iter().all(is_plain) {
+            return None;
+        }
+        let mut types = Vec::new();
+        for (at, argument) in list.arguments.iter().enumerate() {
+            types.push(if at == callback {
+                Type::Missing
+            } else {
+                self.expression(argument.value())
+            });
+        }
+        let seen = self.argument_types(list, types.clone());
+        let received = Arguments::new(list, &seen, &[]).and_then(|a| received(name, &a));
+        self.expected = received.unwrap_or_default();
+        types[callback] = self.expression(closure);
+        Some(types)
     }
 
     /// 標準の関数 `name` の、宣言より詳しい戻り値の型。
@@ -439,7 +492,7 @@ impl Analyzer<'_> {
                 }
                 Contents::list(Type::Int).array()
             }
-            "iterator_to_array" => self.iterated(arguments)?,
+            "iterator_to_array" => self.collected(arguments)?,
             "max" | "min" => match arguments.rest(0)?.as_slice() {
                 [] => return None,
                 [_] => contents(0)?.value,
@@ -746,11 +799,14 @@ impl Analyzer<'_> {
         either(cells)
     }
 
-    fn iterated(&self, arguments: &Arguments) -> Option<Type> {
+    fn collected(&self, arguments: &Arguments) -> Option<Type> {
         let iterable = arguments.r#type(0)?;
-        let contents = Contents::of(iterable).unwrap_or_else(|| Contents {
-            key: Some(widen(&iterable.key_type())),
-            value: widen(&iterable.value_type()),
+        let contents = Contents::of(iterable).unwrap_or_else(|| {
+            let (key, value) = self.iterated(iterable);
+            Contents {
+                key: Some(widen(&key)),
+                value: widen(&value),
+            }
         });
         let contents = match arguments.flag(1, true) {
             Some(true) => contents,
@@ -786,6 +842,39 @@ impl Analyzer<'_> {
         }
         Some(Type::ArrayLiteral(items.into()))
     }
+}
+
+/// 標準の関数 `name` が、コールバックに渡す値の型。
+fn received(name: &str, arguments: &Arguments) -> Option<Vec<Type>> {
+    let known = |t: Type| Some(t).filter(|t| *t != Type::Never).unwrap_or_default();
+    if name == "array_map" {
+        let arrays = arguments.rest(1)?;
+        // 長さの違う配列を渡すと、足りない分は null になる。
+        let uneven = arrays.len() > 1;
+        let values = arrays.into_iter().map(|array| {
+            let value = Contents::of(array).map_or(Type::Missing, |contents| known(contents.value));
+            if uneven { or_null(value) } else { value }
+        });
+        return Some(values.collect());
+    }
+    if name == "preg_replace_callback" {
+        return Some(vec![Type::array_of(matched(arguments.flags(5, 0)?))]);
+    }
+    let contents = Contents::of(arguments.r#type(0)?)?;
+    let (key, value) = (
+        known(contents.key.unwrap_or_default()),
+        known(contents.value),
+    );
+    Some(match name {
+        "array_filter" => match arguments.flags(2, 0)? {
+            ARRAY_FILTER_USE_KEY => vec![key],
+            ARRAY_FILTER_USE_BOTH => vec![value, key],
+            _ => vec![value],
+        },
+        "usort" | "uasort" => vec![value.clone(), value],
+        "uksort" => vec![key.clone(), key],
+        _ => vec![value, key],
+    })
 }
 
 /// `preg_match` と `preg_match_all` が、一致した部分を入れる引数の型。

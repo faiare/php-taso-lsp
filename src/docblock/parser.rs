@@ -224,16 +224,20 @@ impl<'a> Parser<'a> {
 
     fn import_type(&mut self) -> TagKind<'a> {
         self.skip_spaces();
-        let mut name = self.label();
+        let imported = self.label();
+        let mut name = imported;
+        let mut class = None;
         if self.accept_label(&["from"]) {
             self.skip_spaces();
-            self.label();
+            class = self.label();
             if self.accept_label(&["as"]) {
                 self.skip_spaces();
                 name = self.label();
             }
         }
         TagKind::ImportType {
+            imported: imported.map(|name| name.text),
+            class: class.map(|name| name.text),
             name: name.map(|name| name.text),
         }
     }
@@ -407,6 +411,7 @@ impl<'a> Parser<'a> {
     fn conditional(&mut self, subject: &'a str) -> TypeSyntax<'a> {
         let mut conditional = Conditional {
             subject,
+            negated: false,
             is: None,
             branches: None,
         };
@@ -416,6 +421,7 @@ impl<'a> Parser<'a> {
             self.skip_blank();
             let is = self.lexer;
             if self.lexer.next() == Token::Label("not") {
+                conditional.negated = true;
                 self.skip_blank();
             } else {
                 self.lexer = is;

@@ -8,9 +8,10 @@ use mago_syntax::cst::{
 };
 
 use super::functions::Arguments;
+use super::generics::{Receiver, Signature};
 use super::narrow::{Assertion, PROPERTY};
 use super::{Analyzer, Symbol};
-use crate::index::{Assert, Class, ClassKind, Found, Function, Parameter};
+use crate::index::{Class, ClassKind, Found, Parameter};
 use crate::names::{text, variable_name, written};
 use crate::parse::TextRange;
 use crate::types::Type;
@@ -58,30 +59,30 @@ impl<'a> Analyzer<'a> {
                     return (self.invoke(&callee), Vec::new());
                 };
                 let builtin = self.builtin(call);
-                let arguments = self.function_arguments(call, builtin.as_deref());
+                let member = self.look_up_function(name);
+                let (arguments, mut returned) =
+                    self.function_arguments(call, builtin.as_deref(), &member);
                 self.observer
                     .call(TextRange::of(call), &written(name), &arguments);
                 if written(name).eq_ignore_ascii_case("extract") {
                     self.scope.has_unknown_names = true;
                 }
-                let mut member = self.named_function(name);
+                self.refer_to_function(name, &member);
                 let list = &call.argument_list;
+                let mut assertions = self.asserted(&member, None, list, &arguments);
                 let arguments = self.argument_types(list, arguments);
-                let arguments = Arguments::new(list, &arguments, member.parameters());
                 let mut reference = None;
-                let mut assertions = Vec::new();
-                if let (Some(name), Some(arguments)) = (&builtin, &arguments) {
-                    if let Some(returned) = self.builtin_return(name, arguments) {
-                        member.r#type = returned;
+                if let Some(name) = &builtin
+                    && let Some(arguments) = Arguments::new(list, &arguments, member.parameters())
+                {
+                    if let Some(known) = self.builtin_return(name, &arguments) {
+                        returned = known;
                     }
-                    reference = self.builtin_reference(name, arguments);
-                    assertions.extend(self.builtin_assertion(name, arguments));
-                }
-                if let Some(arguments) = &arguments {
-                    assertions.extend(asserted(&member, None, arguments));
+                    reference = self.builtin_reference(name, &arguments);
+                    assertions.extend(self.builtin_assertion(name, &arguments));
                 }
                 self.pass_references(list, &member, reference.as_ref());
-                return (member.r#type, assertions);
+                return (returned, assertions);
             }
             Call::Method(call) => {
                 let object = self.expression(call.object);
@@ -94,49 +95,72 @@ impl<'a> Analyzer<'a> {
             Call::StaticMethod(call) => (self.static_method(call.class, &call.method), None),
         };
         let list = call.get_argument_list();
-        let arguments = self.arguments(list);
+        let (arguments, returned) = self.apply(list, &member);
         self.pass_references(list, &member, None);
         if let Some(object) = null_safe_object {
             // 呼ばれないことがあるので、何も確かめたことにならない。
-            return (null_safe(&object, member.r#type), Vec::new());
+            return (null_safe(&object, returned), Vec::new());
         }
         let object = match call {
             Call::Method(call) => Some(call.object),
             _ => None,
         };
-        let arguments = Arguments::new(list, &arguments, member.parameters());
-        let assertions = arguments.map_or_else(Vec::new, |arguments| {
-            asserted(&member, object, &arguments).collect()
+        let assertions = self.asserted(&member, object, list, &arguments);
+        (returned, assertions)
+    }
+
+    /// `@phpstan-assert` などのうち、呼び出した側の変数で確かめられること。`object` は、メソッドを呼んだもの。
+    fn asserted(
+        &self,
+        member: &Member<'a>,
+        object: Option<&Expression>,
+        list: &ArgumentList,
+        types: &[Type],
+    ) -> Vec<Assertion> {
+        let asserts = self.asserts(member, list, types);
+        let parameters = member.parameters();
+        let Some(arguments) = Arguments::new(list, types, parameters) else {
+            return Vec::new();
+        };
+        let assertions = asserts.iter().filter_map(|assert| {
+            let mut parameters = parameters.iter();
+            let position = parameters.position(|p| p.name == assert.target && !p.variadic);
+            let argument = position.and_then(|position| arguments.get(position));
+            Assertion::documented(assert, argument.map(|(value, _)| value), object)
         });
-        (member.r#type, assertions)
+        assertions.collect()
     }
 
     /// 名前で呼ぶ関数。
     pub(super) fn named_function(&mut self, name: &Identifier) -> Member<'a> {
+        let member = self.look_up_function(name);
+        self.refer_to_function(name, &member);
+        member
+    }
+
+    fn look_up_function(&self, name: &Identifier) -> Member<'a> {
         let candidates = self.names.function(name);
         let found = candidates.iter().find_map(|name| self.find_function(name));
-        let member = found.unwrap_or_default();
+        found.unwrap_or_default()
+    }
+
+    fn refer_to_function(&mut self, name: &Identifier, member: &Member) {
         let written = written(name);
         let last = written.rsplit('\\').next().unwrap_or(&written);
         self.observer
             .reference(TextRange::of(name).last(last.len()), member.symbol.as_ref());
-        member
     }
 
     pub(super) fn find_function(&self, name: &str) -> Option<Member<'a>> {
         let function = self.index.function(name)?;
         let symbol = Symbol::Function(function.name.clone());
+        let returned = self.returned(function, &function.returned, &symbol);
+        let declared = function.documented.as_ref();
+        let declared = declared.and_then(|docs| docs.declared.clone());
+        let (r#type, signature) = self.signature(function, None, returned, declared);
         Some(Member {
-            r#type: self.returned(function, &function.returned, &symbol),
-            callable: Some(Callable {
-                types: function
-                    .parameters
-                    .iter()
-                    .map(|p| p.r#type.clone())
-                    .collect(),
-                parameters: &function.parameters,
-                asserts: asserts(function).to_vec(),
-            }),
+            r#type,
+            signature: Some(signature),
             symbol: Some(symbol),
         })
     }
@@ -187,31 +211,21 @@ impl<'a> Analyzer<'a> {
             let Some(found) = self.index.method(class, name) else {
                 return implicit.map(Member::from);
             };
+            let receiver = receiver(&found, object);
             if !found.is_declared {
-                return Some(bound(&found, &found.r#type, object).into());
+                return Some(self.found_type(&found, &receiver).into());
             }
             let symbol = Symbol::Method {
                 class: found.owner.name.clone(),
                 name: found.member.name.clone(),
             };
             let returned = self.returned(found.member, &found.r#type, &symbol);
-            let parameters = &found.member.parameters;
+            let returned = bound(&found, &returned, &receiver.object);
+            let (r#type, signature) =
+                self.signature(found.member, Some(receiver), returned, found.declared);
             Some(Member {
-                r#type: implicit.unwrap_or_else(|| bound(&found, &returned, object)),
-                callable: Some(Callable {
-                    types: parameters
-                        .iter()
-                        .map(|p| bound(&found, &p.r#type, object))
-                        .collect(),
-                    parameters,
-                    asserts: asserts(found.member)
-                        .iter()
-                        .map(|assert| Assert {
-                            r#type: bound(&found, &assert.r#type, object),
-                            ..assert.clone()
-                        })
-                        .collect(),
-                }),
+                r#type: implicit.unwrap_or(r#type),
+                signature: Some(signature),
                 symbol: Some(symbol),
             })
         })
@@ -227,8 +241,9 @@ impl<'a> Analyzer<'a> {
                 return implicit.map(Member::from);
             };
             Some(Member {
-                r#type: implicit.unwrap_or_else(|| bound(&found, &found.r#type, object)),
-                callable: None,
+                r#type: implicit
+                    .unwrap_or_else(|| self.found_type(&found, &receiver(&found, object))),
+                signature: None,
                 // `@property` の実際の宣言は、どこにあるか分からない。
                 symbol: found.is_declared.then(|| Symbol::Property {
                     class: found.owner.name.clone(),
@@ -239,6 +254,18 @@ impl<'a> Analyzer<'a> {
         let member = member.unwrap_or_default();
         self.observer.reference(range, member.symbol.as_ref());
         member.r#type
+    }
+
+    /// 見つけたメンバーを `receiver` から使ったときの型。
+    fn found_type<T>(&self, found: &Found<'a, T>, receiver: &Receiver<'a>) -> Type {
+        let written = bound(found, &found.r#type, &receiver.object);
+        self.member_type(written, found.declared.as_ref(), receiver)
+    }
+
+    /// `object` のプロパティ `name` の、宣言された型。
+    pub(super) fn declared_property(&self, object: &Type, name: &str) -> Option<Type> {
+        let found = self.index.property(object.class_name()?, name)?;
+        Some(self.found_type(&found, &receiver(&found, object)))
     }
 
     fn instance_property(&mut self, object: &Type, selector: &ClassLikeMemberSelector) -> Type {
@@ -259,7 +286,7 @@ impl<'a> Analyzer<'a> {
         // 宣言のないもの（`__set`）と、フックのあるものは、入れた値がそのまま残るとは限らない。
         let stored = match found {
             Some(found) if !found.member.hooked => {
-                let declared = bound(&found, &found.r#type, &this);
+                let declared = self.found_type(&found, &receiver(&found, &this));
                 Some(value.stored_as(&declared)).filter(|stored| *stored != declared)
             }
             Some(_) | None => {
@@ -339,8 +366,8 @@ impl<'a> Analyzer<'a> {
                         found.member.r#type.clone()
                     };
                     Some(Member {
-                        r#type: bound(&found, &r#type, object),
-                        callable: None,
+                        r#type: bound(&found, &r#type, &receiver(&found, object).object),
+                        signature: None,
                         symbol: Some(Symbol::Constant {
                             class: found.owner.name.clone(),
                             name: found.member.name.clone(),
@@ -360,45 +387,16 @@ impl<'a> Analyzer<'a> {
 #[derive(Default)]
 pub(super) struct Member<'a> {
     pub(super) symbol: Option<Symbol>,
-    /// 関数とメソッドでは、戻り値の型。
+    /// 関数とメソッドでは、戻り値の型。型引数のうち、引数から決まるものは分からない。
     pub(super) r#type: Type,
-    /// 宣言の見つかった関数とメソッドの引数。
-    pub(super) callable: Option<Callable<'a>>,
-}
-
-pub(super) struct Callable<'a> {
-    /// `self` と `static` を、使う場所のものにした引数の型。
-    pub(super) types: Vec<Type>,
-    pub(super) parameters: &'a [Parameter],
-    pub(super) asserts: Vec<Assert>,
+    /// 宣言の見つかった関数とメソッド。
+    pub(super) signature: Option<Signature<'a>>,
 }
 
 impl<'a> Member<'a> {
     fn parameters(&self) -> &'a [Parameter] {
-        self.callable.as_ref().map_or(&[], |c| c.parameters)
+        self.signature.as_ref().map_or(&[], Signature::parameters)
     }
-}
-
-fn asserts(function: &Function) -> &[Assert] {
-    let docs = function.documented.as_ref();
-    docs.map_or(&[], |docs| &docs.asserts)
-}
-
-/// `@phpstan-assert` などのうち、呼び出した側の変数で確かめられること。`object` は、メソッドを呼んだもの。
-fn asserted(
-    member: &Member,
-    object: Option<&Expression>,
-    arguments: &Arguments,
-) -> impl Iterator<Item = Assertion> {
-    let callable = member.callable.iter();
-    callable.flat_map(move |callable| {
-        callable.asserts.iter().filter_map(move |assert| {
-            let mut parameters = callable.parameters.iter();
-            let position = parameters.position(|p| p.name == assert.target && !p.variadic);
-            let argument = position.and_then(|position| arguments.get(position));
-            Assertion::documented(assert, argument.map(|(value, _)| value), object)
-        })
-    })
 }
 
 impl From<Type> for Member<'_> {
@@ -428,19 +426,21 @@ fn each_class<'a>(
             let first = members.next()??;
             let mut types = vec![first.r#type];
             let mut symbol = first.symbol;
-            let mut callable = first.callable;
+            let mut signature = first.signature;
             for member in members {
                 let member = member?;
                 types.push(member.r#type);
                 if member.symbol != symbol {
                     // どれを指すかは決まらない。
-                    (symbol, callable) = (None, None);
+                    (symbol, signature) = (None, None);
+                } else if let Some(signature) = &mut signature {
+                    signature.forget_receiver();
                 }
             }
             Some(Member {
                 symbol,
                 r#type: Type::known_union(types),
-                callable,
+                signature,
             })
         }
         Type::Intersection(types) => types.iter().find_map(|t| each_class(t, find)),
@@ -473,13 +473,20 @@ fn enum_property(class: &Class, name: &str) -> Option<Type> {
     }
 }
 
-/// メンバーの型の `self` と `static` を、`object` から使ったときのものにする。
-pub(super) fn bound<T>(found: &Found<T>, declared: &Type, object: &Type) -> Type {
-    let r#static = match object {
-        Type::EnumCase { class, .. } => Type::class(class),
-        other => other.clone().strip_null(),
-    };
-    declared.bind(&Type::class(found.user), &r#static)
+/// `found` を `object` から使うときの、`static` の指す型。
+fn receiver<'a, T>(found: &Found<'a, T>, object: &Type) -> Receiver<'a> {
+    Receiver {
+        owner: found.owner,
+        object: match object {
+            Type::EnumCase { class, .. } => Type::class(class),
+            other => other.clone().strip_null(),
+        },
+    }
+}
+
+/// メンバーの型の `self` と `static` を置き換える。
+fn bound<T>(found: &Found<T>, declared: &Type, r#static: &Type) -> Type {
+    declared.bind(&Type::class(found.user), r#static)
 }
 
 fn null_safe(object: &Type, returned: Type) -> Type {

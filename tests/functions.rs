@@ -316,3 +316,46 @@ fn conditions_use_the_functions_of_php() {
         &["array|Countable", "string[]"],
     );
 }
+
+#[test]
+fn closures_receive_the_elements() {
+    check(
+        "class Book { public string $title; }
+         /** @param array<string, Book> $books */
+         function f(array $books, array $u) {
+            show(array_map(fn ($b) => $b->title, $books));
+            array_filter($books, function ($b) { show($b); return true; });
+            array_filter($books, function ($k) { show($k); return true; }, ARRAY_FILTER_USE_KEY);
+            array_filter($books, function ($b, $k) { show($b, $k); return true; }, ARRAY_FILTER_USE_BOTH);
+            array_map(function ($b, $n) { show($b, $n); }, $books, [1]);
+            array_reduce($books, function ($all, $b) { show($b); return 1; }, 0);
+            usort($books, function ($a, $b) { show($a, $b); return 0; });
+            array_walk($books, function ($b, $k) { show($b, $k); });
+            show($books);
+            preg_replace_callback('/a/', function ($m) { show($m); return ''; }, 'a');
+            array_map(function ($x) { show($x); }, $u);
+            array_map(function (int $x) { show($x); }, $u);
+         }",
+        &[
+            "array<string,string>",
+            "Book",
+            "string",
+            "Book",
+            "string",
+            // 短い配列の足りない分は null になる。
+            "?Book",
+            "?int",
+            "Book",
+            "Book",
+            "Book",
+            // `usort` でキーは付け直される。
+            "Book",
+            "int",
+            // コールバックが、参照で受け取って変えることがある。
+            "array",
+            "string[]",
+            "<missing>",
+            "int",
+        ],
+    );
+}

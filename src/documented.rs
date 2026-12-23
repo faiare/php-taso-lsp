@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::docblock::{TypeSyntax, is_callable};
 use crate::names::NameScope;
-use crate::types::{ArrayKey, Type};
+use crate::types::{ArrayKey, Conditional, Type};
 
 /// docblock の中だけで通じる名前（型引数と `@phpstan-type` の別名）と、その型。
 pub type LocalNames = Vec<(Arc<str>, Type)>;
@@ -20,16 +20,15 @@ pub struct DocScope<'a> {
 }
 
 impl DocScope<'_> {
-    /// 分かる所だけの型。
+    /// 分かる所だけの型。読めない部分のために型を決められなければ [`Type::Missing`]。
     ///
-    /// 読めない部分のために型を決められなければ [`Type::Missing`]、型引数のためなら
-    /// [`Type::Template`]。後のものは、型宣言の型も答えないために見分ける。
+    /// 使う場所で決まるもの（[`Type::has_placeholders`]）は残っている。
     #[must_use]
     pub fn known(&self, syntax: &TypeSyntax) -> Type {
-        known(self.written(syntax))
+        self.written(syntax).replaced(&|_| None)
     }
 
-    /// 型引数（[`Type::Template`]）を残した、書かれたとおりの型。
+    /// 書かれたとおりの型。
     #[must_use]
     pub fn written(&self, syntax: &TypeSyntax) -> Type {
         let all = |types: &[TypeSyntax]| types.iter().map(|t| self.written(t)).collect::<Vec<_>>();
@@ -84,14 +83,28 @@ impl DocScope<'_> {
                 parameters: all(parameters),
                 returned: Box::new(returned.as_ref().map_or(Type::Missing, |r| self.written(r))),
             },
-            TypeSyntax::Callable { .. } => Type::Callable,
-            // 引数の型が分からなくても、どちらかではある。
-            TypeSyntax::Conditional(conditional) => match &conditional.branches {
-                Some((then, otherwise)) => {
-                    Type::union([self.written(then), self.written(otherwise)]).reduce()
-                }
-                None => Type::Missing,
+            TypeSyntax::Callable {
+                parameters,
+                returned,
+                ..
+            } => Type::TypedCallable {
+                parameters: all(parameters),
+                returned: Box::new(returned.as_ref().map_or(Type::Missing, |r| self.written(r))),
             },
+            TypeSyntax::Conditional(conditional) => {
+                match (&conditional.is, &conditional.branches) {
+                    (Some(is), Some((then, otherwise))) => {
+                        Type::Conditional(Box::new(Conditional {
+                            subject: conditional.subject.into(),
+                            negated: conditional.negated,
+                            is: self.written(is),
+                            then: self.written(then),
+                            otherwise: self.written(otherwise),
+                        }))
+                    }
+                    _ => Type::Missing,
+                }
+            }
             TypeSyntax::Union(types) => Type::union(all(types)).reduce(),
             TypeSyntax::Intersection(types) => Type::intersection(all(types)).reduce(),
             TypeSyntax::Constant { .. } | TypeSyntax::Unsupported => Type::Missing,
@@ -110,8 +123,17 @@ impl DocScope<'_> {
                 key: Some(Box::new(arguments.remove(0))),
             },
             Type::Array { .. } => Type::array_of(Type::Missing),
-            Type::ClassString(_) => {
-                Type::ClassString(arguments.first().and_then(Type::class_name).cloned())
+            Type::ClassString(_) => match arguments.first() {
+                Some(Type::Template(name)) => Type::TemplateClassString(name.clone()),
+                argument => Type::ClassString(argument.and_then(Type::class_name).cloned()),
+            },
+            Type::Static => Type::StaticOf(arguments),
+            Type::Iterable if arguments.len() <= 2 => {
+                let value = Box::new(arguments.pop().unwrap_or(Type::Missing));
+                Type::TypedIterable {
+                    key: arguments.pop().map(Box::new),
+                    value,
+                }
             }
             // `int<0, max>` など。
             other => other,
@@ -200,71 +222,6 @@ fn keyword(name: &str) -> Option<Type> {
         "never-return" | "never-returns" | "no-return" | "noreturn" => Type::Never,
         _ => return None,
     })
-}
-
-/// 型引数と分からない型を、含む側から除いた型。
-fn known(r#type: Type) -> Type {
-    let inner = |r#type: Type| match known(r#type) {
-        Type::Template(_) => Type::Missing,
-        other => other,
-    };
-    match r#type {
-        Type::Class { name, arguments } => {
-            let arguments: Vec<_> = arguments.into_iter().map(inner).collect();
-            let all_known = arguments.iter().all(Type::is_defined);
-            Type::Class {
-                name,
-                arguments: if all_known { arguments } else { Vec::new() },
-            }
-        }
-        Type::Array { key, value } => Type::Array {
-            key: key
-                .map(|key| inner(*key))
-                .filter(Type::is_defined)
-                .map(Box::new),
-            value: Box::new(inner(*value)),
-        },
-        Type::Closure {
-            parameters,
-            returned,
-        } => Type::Closure {
-            parameters: parameters.into_iter().map(inner).collect(),
-            returned: Box::new(inner(*returned)),
-        },
-        Type::ArrayLiteral(items) => {
-            let items = items.iter().cloned();
-            Type::ArrayLiteral(items.map(|(key, value)| (key, inner(value))).collect())
-        }
-        Type::Nullable(inner) => match known(*inner) {
-            // `mixed` は null も含む。
-            whole @ (Type::Missing | Type::Template(_) | Type::Mixed) => whole,
-            inner => Type::Nullable(Box::new(inner)),
-        },
-        // 1 つでも分からなければ、全体が分からない。
-        Type::Union(types) => {
-            let types: Vec<_> = types.into_iter().map(known).collect();
-            let template = types.iter().find(|t| matches!(t, Type::Template(_)));
-            match template {
-                Some(template) => template.clone(),
-                None if types.contains(&Type::Mixed) => Type::Mixed,
-                None if types.iter().all(Type::is_defined) => Type::union(types).reduce(),
-                None => Type::Missing,
-            }
-        }
-        // 分かる型だけでも、その型ではある。
-        Type::Intersection(types) => {
-            let types: Vec<_> = types.into_iter().map(known).collect();
-            let (templates, types): (Vec<_>, Vec<_>) = types
-                .into_iter()
-                .filter(Type::is_defined)
-                .partition(|t| matches!(t, Type::Template(_)));
-            match templates.into_iter().next() {
-                Some(template) if types.is_empty() => template,
-                _ => Type::intersection(types).reduce(),
-            }
-        }
-        other => other,
-    }
 }
 
 fn unquoted(text: &str) -> &str {

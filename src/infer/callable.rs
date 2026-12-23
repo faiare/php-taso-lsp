@@ -18,6 +18,7 @@ use crate::types::{ArrayKey, Type};
 
 impl Analyzer<'_> {
     pub(super) fn closure(&mut self, closure: &Closure) -> Type {
+        let expected = std::mem::take(&mut self.expected);
         let mut scope = Scope::default();
         let used = closure.use_clause.iter().flat_map(|c| c.variables.iter());
         for used in used {
@@ -46,7 +47,7 @@ impl Analyzer<'_> {
             scope.keep("this", &self.scope);
         }
         let (parameters, returned, written) = self.isolated(scope, |this| {
-            let parameters = this.parameters(&closure.parameter_list);
+            let parameters = this.parameters(&closure.parameter_list, &expected);
             let returned = this.body(&closure.body);
             (
                 parameters,
@@ -64,6 +65,7 @@ impl Analyzer<'_> {
     }
 
     pub(super) fn arrow_function(&mut self, function: &ArrowFunction) -> Type {
+        let expected = std::mem::take(&mut self.expected);
         let mut scope = self.scope.clone();
         // 外側がループなら、回ごとに変わっていることがある。
         scope.fixed.clear();
@@ -73,7 +75,7 @@ impl Analyzer<'_> {
         let (parameters, returned) = self.isolated(scope, |this| {
             // 呼ばれるまでに、プロパティは変わっていることがある。
             this.forget_properties();
-            let parameters = this.parameters(&function.parameter_list);
+            let parameters = this.parameters(&function.parameter_list, &expected);
             (parameters, this.expression(function.expression))
         });
         let declared = function.return_type_hint.as_ref().map(|hint| &hint.hint);
@@ -125,9 +127,9 @@ impl Analyzer<'_> {
         };
         let list = partial.get_argument_list();
         self.partial_arguments(list);
-        match member.callable {
-            Some(parameters) if list.is_first_class_callable() => Type::Closure {
-                parameters: parameters.types,
+        match &member.signature {
+            Some(signature) if list.is_first_class_callable() => Type::Closure {
+                parameters: self.parameter_types(signature),
                 returned: Box::new(member.r#type),
             },
             _ => Type::class("Closure"),
@@ -151,7 +153,9 @@ impl Analyzer<'_> {
                 .map_or(Type::Missing, |member| member.r#type)
         };
         match callee {
-            Type::Closure { returned, .. } => (**returned).clone(),
+            Type::Closure { returned, .. } | Type::TypedCallable { returned, .. } => {
+                (**returned).clone()
+            }
             Type::Class { .. } | Type::EnumCase { .. } => method(callee, "__invoke"),
             Type::Nullable(inner) => self.invoke(inner),
             Type::Union(types) => {
@@ -186,10 +190,10 @@ impl Analyzer<'_> {
         member: &Member,
         known: Option<&(usize, Type)>,
     ) {
-        let Some(callable) = &member.callable else {
+        let Some(signature) = &member.signature else {
             return;
         };
-        let declared = callable.parameters;
+        let declared = signature.parameters();
         for (position, argument) in list.arguments.iter().enumerate() {
             let position = match argument {
                 // 展開した後の引数の位置は分からない。
@@ -218,8 +222,12 @@ impl Analyzer<'_> {
             | Expression::Access(_) = argument.value()
             {
                 let known = known.filter(|(at, _)| Some(*at) == position);
-                let r#type = known.map_or(r#type, |(_, known)| known);
-                self.assign(argument.value(), r#type.clone());
+                let r#type = match known {
+                    Some((_, known)) => known.clone(),
+                    // 中で入れる値は、渡した値の型とは限らないので、型引数は決めない。
+                    None => r#type.replaced(&|_| Some(Type::Missing)),
+                };
+                self.assign(argument.value(), r#type);
             }
         }
     }

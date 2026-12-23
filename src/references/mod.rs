@@ -5,6 +5,7 @@
 //!
 //! `new Foo` は、クラスの参照とし、コンストラクターの参照とはしない。
 
+mod documented;
 mod scan;
 mod target;
 mod variables;
@@ -23,6 +24,7 @@ use crate::index::Index;
 use crate::infer::Symbol;
 use crate::parse::{TextRange, parse};
 
+pub(crate) use documented::documented;
 pub(crate) use scan::Hits;
 pub(crate) use target::{Member, MemberKind, Target, constant_name, short};
 pub(crate) use variables::{Occurrences, Scopes};
@@ -77,6 +79,9 @@ impl fmt::Display for Stopped {
 
 impl Error for Stopped {}
 
+/// 記号の名前のあるファイルを調べる。2 つ目の値が `true` なら、プロジェクトの外のファイルも含める。
+type Scan<'a> = dyn Fn(&Target, bool) -> Result<Vec<(PathBuf, Hits)>, Stopped> + 'a;
+
 /// `symbol` の参照。`file` は、記号を尋ねたファイル。変数は、このファイルと、名前付き引数だけを探す。
 ///
 /// 上書きの関係にある別の宣言への参照は、含まない。
@@ -85,15 +90,56 @@ impl Error for Stopped {}
 ///
 /// 取り消したときと、候補のファイルを読めないとき。
 pub fn find(project: &Project, file: &Path, symbol: &Symbol) -> Result<References, Stopped> {
+    collect(
+        project,
+        file,
+        symbol,
+        BTreeSet::new(),
+        &|target, outside| project.scan(target, outside, None),
+    )
+}
+
+/// [`find`] のうち、`file` の中のもの。ほかのファイルは調べない。
+///
+/// # Errors
+///
+/// [`find`] と同じ。
+pub fn find_in_file(
+    project: &Project,
+    file: &Path,
+    symbol: &Symbol,
+) -> Result<References, Stopped> {
+    // 別名は、ほかのファイルで付けていることがある。
+    let aliases = match Target::of(symbol, project.index) {
+        Some(Target::Member(member)) => member.aliases(project.index),
+        _ => BTreeSet::new(),
+    };
+    let mut found = collect(project, file, symbol, aliases, &|target, _| {
+        let hits = project.with_program(file, |program| {
+            scan::scan(program, project.index, target, None)
+        });
+        Ok(vec![(file.to_owned(), hits?)])
+    })?;
+    found.declarations.retain(|place| place.path == file);
+    Ok(found)
+}
+
+/// `aliases` は、すでに分かっている、トレイトのメソッドの別名（小文字）。
+fn collect(
+    project: &Project,
+    file: &Path,
+    symbol: &Symbol,
+    mut aliases: BTreeSet<String>,
+    scan: &Scan,
+) -> Result<References, Stopped> {
     let Some(target) = Target::of(symbol, project.index) else {
-        return variable(project, file, symbol);
+        return variable(project, file, symbol, scan);
     };
     let declarations = project.declarations(symbol);
     let outside = project.reaches_outside(symbol);
     let mut found = References::default();
-    let mut aliases = BTreeSet::new();
     let mut files = Vec::new();
-    for (path, hits) in project.scan(&target, outside, None)? {
+    for (path, hits) in scan(&target, outside)? {
         aliases.extend(hits.aliases.iter().map(|name| name.to_ascii_lowercase()));
         files.push((path, hits));
     }
@@ -101,7 +147,7 @@ pub fn find(project: &Project, file: &Path, symbol: &Symbol) -> Result<Reference
     if let Target::Member(member) = &target {
         for alias in aliases {
             let renamed = Target::Member(member.renamed(alias));
-            found.add(project.scan(&renamed, outside, None)?);
+            found.add(scan(&renamed, outside)?);
         }
     }
     if let Symbol::Property { class, name } = symbol {
@@ -112,7 +158,7 @@ pub fn find(project: &Project, file: &Path, symbol: &Symbol) -> Result<Reference
             })?;
             if promoted {
                 let constructor = Target::method(class, "__construct", project.index);
-                found.add_arguments(project, constructor, name)?;
+                found.add(scan(&Target::argument(constructor, name), false)?);
             }
         }
     }
@@ -123,7 +169,12 @@ pub fn find(project: &Project, file: &Path, symbol: &Symbol) -> Result<Reference
     Ok(found)
 }
 
-fn variable(project: &Project, file: &Path, symbol: &Symbol) -> Result<References, Stopped> {
+fn variable(
+    project: &Project,
+    file: &Path,
+    symbol: &Symbol,
+    scan: &Scan,
+) -> Result<References, Stopped> {
     let Symbol::Variable(declared) = symbol else {
         return Ok(References::default());
     };
@@ -135,7 +186,7 @@ fn variable(project: &Project, file: &Path, symbol: &Symbol) -> Result<Reference
     let variable = project.with_program(file, |program| Scopes::of(program).at(*declared))?;
     if let Some(variable) = variable {
         for function in variable.functions(project.index, file) {
-            found.add_arguments(project, function, &variable.name)?;
+            found.add(scan(&Target::argument(function, &variable.name), false)?);
         }
         let (declarations, references): (Vec<_>, Vec<_>) = variable
             .ranges
@@ -151,15 +202,12 @@ fn variable(project: &Project, file: &Path, symbol: &Symbol) -> Result<Reference
 }
 
 impl References {
-    /// `function` に `name` という引数を渡す、名前付き引数。
-    fn add_arguments(
-        &mut self,
-        project: &Project,
-        function: Target,
-        name: &str,
-    ) -> Result<(), Stopped> {
-        self.add(project.arguments(function, name)?);
-        Ok(())
+    /// `other` を加える。
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.declarations.extend(other.declarations);
+        self.references.extend(other.references);
+        self.maybe.extend(other.maybe);
+        self.sort();
     }
 
     fn add(&mut self, files: Vec<(PathBuf, Hits)>) {
@@ -239,11 +287,7 @@ impl Project<'_> {
         function: Target,
         name: &str,
     ) -> Result<Vec<(PathBuf, Hits)>, Stopped> {
-        let target = Target::Argument {
-            function: Box::new(function),
-            name: name.to_owned(),
-        };
-        self.scan(&target, false, None)
+        self.scan(&Target::argument(function, name), false, None)
     }
 
     /// 変数でない記号の、ソースのある宣言。

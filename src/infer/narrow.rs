@@ -19,7 +19,7 @@ use mago_syntax::cst::{
 
 use super::expression::negated;
 use super::functions::Arguments;
-use super::member::bound;
+use super::member::Member;
 use super::operator::logical;
 use super::{Analyzer, Env};
 use crate::docblock::AssertWhen;
@@ -126,7 +126,7 @@ enum Check {
     NotNull,
 }
 
-impl Analyzer<'_> {
+impl<'a> Analyzer<'a> {
     /// 条件を評価する。
     ///
     /// いまの変数は空になる。呼び出し側が、進む方の変数を入れる。
@@ -200,7 +200,7 @@ impl Analyzer<'_> {
         let key = &assertion.key;
         // 分からない変数も入れて、後で合わせたときに、片方の型だけにならないようにする。
         let before = types.get(key).cloned();
-        let before = before.unwrap_or_else(|| self.declared_property(types, key));
+        let before = before.unwrap_or_else(|| self.forgotten_property(types, key));
         let after = match assertion.holds_when(returned) {
             Some(holds) => self.narrow(&before, &assertion.check, holds),
             None => before,
@@ -209,14 +209,11 @@ impl Analyzer<'_> {
     }
 
     /// `$this` のプロパティの宣言された型。呼び出しの前に読んだ型は、忘れている。
-    fn declared_property(&self, types: &Env, key: &str) -> Type {
-        let declared = || {
-            let name = key.strip_prefix(PROPERTY)?;
-            let this = types.get("this")?;
-            let found = self.index.property(this.class_name()?, name)?;
-            Some(bound(&found, &found.r#type, this))
-        };
-        declared().unwrap_or_default()
+    fn forgotten_property(&self, types: &Env, key: &str) -> Type {
+        let name = key.strip_prefix(PROPERTY);
+        let declared = name.zip(types.get("this"));
+        let declared = declared.and_then(|(name, this)| self.declared_property(this, name));
+        declared.unwrap_or_default()
     }
 
     /// 真を返したときに、最初の引数について確かめたことになる標準の関数。
@@ -564,15 +561,20 @@ impl Analyzer<'_> {
         known(&self.narrow(r#type, &Check::Truthy, true))
     }
 
-    /// 関数の引数。`assert()` の後は、条件が成り立っている。
+    /// 関数の引数と、呼び出しの結果。`assert()` の後は、条件が成り立っている。
     pub(super) fn function_arguments(
         &mut self,
         call: &FunctionCall,
         builtin: Option<&str>,
-    ) -> Vec<Type> {
+        member: &Member<'a>,
+    ) -> (Vec<Type>, Type) {
         let arguments = &call.argument_list;
         if builtin != Some("assert") {
-            return self.arguments(arguments);
+            let types = builtin.and_then(|name| self.callback_arguments(name, arguments));
+            return match types {
+                Some(types) => (types, member.r#type.clone()),
+                None => self.apply(arguments, member),
+            };
         }
         let mut types = Vec::new();
         for argument in &arguments.arguments {
@@ -585,7 +587,7 @@ impl Analyzer<'_> {
                 types.push(self.expression(value));
             }
         }
-        types
+        (types, member.r#type.clone())
     }
 
     /// 評価の途中でほかのコードが動き、プロパティが変わることがあるか。
@@ -736,6 +738,8 @@ impl Analyzer<'_> {
         match (member, wanted) {
             (Type::EnumCase { .. }, Type::EnumCase { .. }) => None,
             (Type::StringLiteral(_), Type::ClassString(_)) => Some(member.clone()),
+            (Type::TypedCallable { .. }, _) => self.meet(&Type::Callable, wanted),
+            (Type::TypedIterable { .. }, _) => self.meet(&Type::Iterable, wanted),
             _ if is_object(member) && is_object(wanted) => {
                 let mut parts = match member {
                     Type::Intersection(parts) => parts.clone(),
@@ -781,7 +785,11 @@ impl Analyzer<'_> {
             | (Type::Callable, Type::Closure { .. })
             | (Type::String, Type::ClassString(_))
             | (Type::ClassString(None), Type::ClassString(_))
-            | (Type::Iterable, Type::Array { .. } | Type::ArrayLiteral(_)) => true,
+            | (
+                Type::Iterable,
+                Type::Array { .. } | Type::ArrayLiteral(_) | Type::TypedIterable { .. },
+            )
+            | (Type::Callable, Type::TypedCallable { .. }) => true,
             (Type::Callable, Type::Class { name, .. }) => &**name == "Closure",
             (Type::Array { value, .. }, _) if **value == Type::Missing => specific.is_array(),
             (Type::ClassString(Some(name)), Type::ClassString(Some(specific))) => {
@@ -814,7 +822,7 @@ impl Analyzer<'_> {
     }
 
     /// `class` が `ancestor` か、その子孫か。たどれない宣言があれば `None`。
-    fn is_a(&self, class: &str, ancestor: &str) -> Option<bool> {
+    pub(super) fn is_a(&self, class: &str, ancestor: &str) -> Option<bool> {
         let mut waiting = vec![class];
         let mut seen = HashSet::new();
         let mut complete = true;

@@ -6,6 +6,7 @@ mod declare;
 mod hierarchy;
 mod members;
 mod narrow;
+mod templates;
 mod words;
 
 use std::collections::HashMap;
@@ -22,7 +23,8 @@ use crate::types::Type;
 
 pub use declare::summarize;
 pub use hierarchy::Ancestors;
-pub use members::Found;
+pub use members::{Accepted, Found};
+pub use templates::{Arguments, is_traversable};
 pub use words::{Words, is_word_byte};
 
 /// 1 つのファイルの宣言。
@@ -75,7 +77,7 @@ pub struct Class {
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClassDocs {
     pub templates: Vec<Template>,
-    /// `@phpstan-type` の別名。`@phpstan-import-type` で取り込んだものは、型が分からない。
+    /// `@phpstan-type` の別名。`@phpstan-import-type` で取り込んだものは [`Type::Alias`]。
     pub aliases: LocalNames,
     /// `@extends`・`@implements`・`@use` に書かれた、型引数の付いたクラス。
     pub ancestors: Vec<Type>,
@@ -100,8 +102,8 @@ pub struct FunctionDocs {
     pub templates: Vec<Template>,
     /// [`Function::returned`] が `@return` の型か。
     pub returns: bool,
-    /// 型宣言の戻り値の型。`@return` と違う名前のクラスがあるときだけ持ち、どちらが詳しいかを、
-    /// 継承を調べて決める。
+    /// 型宣言の戻り値の型。`@return` と違う名前のクラスがあるときと、`@return` が使う場所で決まる
+    /// （[`Type::is_open`]）ときだけ持ち、どちらが詳しいかを後で決める。
     pub declared: Option<Type>,
     pub asserts: Vec<Assert>,
 }
@@ -172,6 +174,10 @@ pub struct Parameter {
     pub r#type: Type,
     /// [`Self::type`] が `@param` の型か。
     pub documented: bool,
+    /// 型宣言の型。[`Self::type`] が使う場所で決まる（[`Type::is_open`]）ときだけ持つ。
+    pub declared: Option<Box<Type>>,
+    /// 既定値の型。リテラルでなければ [`Type::Missing`]。
+    pub default: Option<Box<Type>>,
     pub by_reference: bool,
     pub variadic: bool,
 }
@@ -183,6 +189,8 @@ pub struct Property {
     #[serde(skip)]
     pub range: TextRange,
     pub r#type: Type,
+    /// [`Parameter::declared`] と同じ。
+    pub declared: Option<Box<Type>>,
     pub private: bool,
     /// 読み書きのときに動く処理（フック）がある。
     pub hooked: bool,

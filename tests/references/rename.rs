@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use crate::annotations::{SAMPLES, annotations};
-use crate::marked::{Marked, constant, method, parse_symbol, property, variable};
+use crate::marked::{Marked, variable};
+use crate::symbol::{constant, method, parse_symbol, property};
 use mago_allocator::LocalArena;
 use php_taso_lsp::index::{Index, summarize};
 use php_taso_lsp::infer::Symbol;
@@ -254,6 +255,46 @@ fn classes_are_renamed_without_touching_aliases() {
     let result = check(&Symbol::Class("Foo".into()), "Bar", &files);
     let moved = |name: &str| Path::new("/p/src").join(name);
     assert_eq!(result.files, [(moved("Foo.php"), moved("Bar.php"))]);
+}
+
+#[test]
+fn names_in_docblocks_are_renamed_when_they_are_certain() {
+    check(
+        &Symbol::Class("N\\Foo".into()),
+        "Renamed",
+        &[
+            (
+                "a.php",
+                "<?php namespace N; /** @method ‹Foo› make() Foo */ class «Foo» {}"
+                    .replace("() Foo", "() {?Foo?}")
+                    .as_str(),
+            ),
+            (
+                "b.php",
+                "<?php use N\\‹Foo›; use N\\‹Foo› as Bar; /** @param ‹Foo›|Bar|\\N\\‹Foo›[] $a @see ‹Foo›::run() */ function f($a) {}",
+            ),
+        ],
+    );
+    check(
+        &method("A", "run"),
+        "renamed",
+        &[(
+            "a.php",
+            "<?php class A { function «run»() {} } /** @method int ‹run›() @see A::‹run›() A::{?run?} */ class B extends A {}",
+        )],
+    );
+    // 変えた後の名前を、docblock が別のクラスの名前として使っている。
+    check_conflict(
+        &Symbol::Class("N\\Foo".into()),
+        "Bar",
+        &[
+            ("a.php", "<?php namespace N; class Foo {}"),
+            (
+                "b.php",
+                "<?php namespace M; use N\\Foo; /** @param Bar $a */ function f(Foo $b, $a) {}",
+            ),
+        ],
+    );
 }
 
 #[test]
