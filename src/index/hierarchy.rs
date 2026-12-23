@@ -36,28 +36,29 @@ impl Class {
 /// クラスの祖先。
 #[derive(Debug, Default)]
 pub struct Ancestors<'a> {
-    pub classes: Vec<(&'a Path, &'a Class)>,
+    /// 標準の宣言では、ファイルは `None`。
+    pub classes: Vec<(Option<&'a Path>, &'a Class)>,
     /// 索引にないもの。その先は分からない。
     pub unknown: Vec<&'a str>,
 }
 
 impl Index {
-    /// `name` を、直接か間接に継承・実装・使用するクラスすべて。
+    /// `name` を、直接か間接に継承・実装・使用するクラスすべて。標準の宣言は含まない。
     #[must_use]
     pub fn descendants(&self, name: &str) -> Vec<(&Path, &Class)> {
         let mut found: Vec<(&Path, &Class)> = Vec::new();
-        let mut seen = HashSet::from([name.to_ascii_lowercase()]);
+        let mut seen = HashSet::new();
+        let start = name;
+        let mut followed = HashSet::from([name.to_ascii_lowercase()]);
         let mut pending = vec![name];
         while let Some(name) = pending.pop() {
             for (path, summary, at) in self.locate(&self.children.0, name) {
                 let class = &summary.classes[at];
-                if seen.insert(class.name.to_ascii_lowercase()) {
-                    // 同じ名前の宣言が複数あれば、どれも含める。
-                    found.extend(
-                        self.classes(&class.name)
-                            .filter(|(other, _)| *other != path),
-                    );
+                // 同じ名前の宣言が複数あれば、どれも含める。
+                if !class.name.eq_ignore_ascii_case(start) && seen.insert((path, at)) {
                     found.push((path, class));
+                }
+                if followed.insert(class.name.to_ascii_lowercase()) {
                     pending.push(&class.name);
                 }
             }
