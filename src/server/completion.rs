@@ -54,7 +54,10 @@ pub fn items(
         let is_called = matches!(item.kind, ItemKind::Method | ItemKind::Function);
         let symbol = item.symbol.as_ref();
         let symbol = symbol.filter(|_| is_called && !client.resolves_detail);
-        let written = symbol.and_then(|symbol| declaration(index, &declared(index, symbol)?));
+        let written = symbol.and_then(|symbol| {
+            let (line, _) = call(index, &declared(index, symbol)?, item.supplied)?;
+            Some(line)
+        });
         written.or(item.detail.take())
     };
     let items = found.items.into_iter().enumerate();
@@ -67,7 +70,10 @@ pub fn items(
             new_text: item.text,
         })),
         additional_text_edits: item.import.map(|edit| vec![import(edit)]),
-        data: item.symbol.as_ref().and_then(to_data),
+        data: item
+            .symbol
+            .as_ref()
+            .and_then(|symbol| to_data(symbol, item.supplied)),
         label: item.label,
         ..CompletionItem::default()
     });
@@ -94,12 +100,12 @@ fn kind(kind: ItemKind) -> CompletionItemKind {
 }
 
 /// 相手が [`resolve`] に送り返す印。
-fn to_data(symbol: &Symbol) -> Option<Value> {
+fn to_data(symbol: &Symbol, supplied: usize) -> Option<Value> {
     Some(match symbol {
         Symbol::Class(name) => json!(["class", name]),
         Symbol::Function(name) => json!(["function", name]),
         Symbol::GlobalConstant(name) => json!(["constant", name]),
-        Symbol::Method { class, name } => json!(["method", name, class]),
+        Symbol::Method { class, name } => json!(["method", name, class, supplied]),
         Symbol::Property { class, name } => json!(["property", name, class]),
         Symbol::Constant { class, name } => json!(["class constant", name, class]),
         Symbol::Variable(_) => return None,
@@ -170,7 +176,15 @@ pub fn resolve(snapshot: &Snapshot, mut item: CompletionItem, markdown: bool) ->
     let symbol = data.and_then(from_data);
     let symbol = symbol.and_then(|symbol| declared(&snapshot.index, &symbol));
     if let Some(symbol) = symbol {
-        let line = declaration(&snapshot.index, &symbol);
+        let index = &snapshot.index;
+        let line = match symbol {
+            Symbol::Method { .. } => {
+                let supplied = data.and_then(|data| data.get(3)?.as_u64()).unwrap_or(0);
+                let call = call(index, &symbol, usize::try_from(supplied).unwrap_or(0));
+                call.map(|(line, _)| line)
+            }
+            _ => declaration(index, &symbol),
+        };
         // クラスの名前は、もう書いてある。
         if item.detail.is_none() || !matches!(symbol, Symbol::Class(_)) {
             item.detail = line.or(item.detail);
@@ -252,10 +266,9 @@ fn prose(docblock: &str) -> String {
     lines.collect::<Vec<_>>().join("\n").trim().to_owned()
 }
 
-/// `offset` を囲む呼び出しの案内。
-pub fn signature_help(index: &Index, text: &str, offset: usize) -> Option<Value> {
-    let found = signature(index, text, offset)?;
-    let parameters = match &found.symbol {
+/// 関数かメソッドを呼ぶ形と、書く引数。先頭の `supplied` 個は、フレームワークが渡すので除く。
+fn call(index: &Index, symbol: &Symbol, supplied: usize) -> Option<(String, Vec<String>)> {
+    let mut parameters = match symbol {
         Symbol::Function(name) => {
             let function = index.function(name)?;
             let types = function.parameters.iter().map(|p| p.r#type.clone());
@@ -264,10 +277,21 @@ pub fn signature_help(index: &Index, text: &str, offset: usize) -> Option<Value>
         Symbol::Method { class, name } => method_parameters(index, &index.method(class, name)?),
         _ => return None,
     };
-    let declared = declaration(index, &found.symbol)?;
-    let written = parameters.get(found.supplied..)?;
-    let label = declared.replacen(&parameters.join(", "), &written.join(", "), 1);
-    let parameters = written.iter().cloned().map(|label| ParameterInformation {
+    let declared = declaration(index, symbol)?;
+    if supplied == 0 {
+        return Some((declared, parameters));
+    }
+    let all = parameters.join(", ");
+    parameters.drain(..supplied.min(parameters.len()));
+    let line = declared.replacen(&all, &parameters.join(", "), 1);
+    Some((line, parameters))
+}
+
+/// `offset` を囲む呼び出しの案内。
+pub fn signature_help(index: &Index, text: &str, offset: usize) -> Option<Value> {
+    let found = signature(index, text, offset)?;
+    let (label, parameters) = call(index, &found.symbol, found.supplied)?;
+    let parameters = parameters.into_iter().map(|label| ParameterInformation {
         label: ParameterLabel::Simple(label),
         documentation: None,
     });

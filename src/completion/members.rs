@@ -5,7 +5,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::{Item, ItemKind, starts_with};
+use super::{Item, ItemKind, starts_with, written};
+use crate::framework::Framework;
 use crate::index::{Index, Listed, MemberKind, Visibility};
 use crate::infer::Symbol;
 use crate::types::Type;
@@ -33,12 +34,20 @@ pub fn members(
     from: Option<&str>,
     prefix: &str,
 ) -> Vec<Item> {
-    let mut classes = Vec::new();
-    collect(owner, &mut classes);
+    let mut objects = Vec::new();
+    collect(owner, &mut objects);
+    let framework = Framework::of(index);
     let mut seen = HashSet::new();
     let mut found = Vec::new();
-    for class in classes {
-        for member in index.members(&class) {
+    for (class, object) in objects {
+        // `@method` より詳しいので、先に入れる。
+        for (item, is_own) in ruled(&framework, (class, object), access, from, prefix) {
+            if seen.insert((item.kind, item.label.clone())) {
+                let rank = if is_own { Rank::Own } else { Rank::Ruled };
+                found.push((rank, item));
+            }
+        }
+        for member in index.members(class) {
             let item = item(&member, access);
             if !is_offered(&member, access)
                 || !starts_with(&item.label, prefix)
@@ -48,29 +57,87 @@ pub fn members(
                 continue;
             }
             // 自分のクラスの宣言を先に、`__` で始まるものを後にする。
-            let is_own = member.user.eq_ignore_ascii_case(&class);
-            let key = (member.name.starts_with("__"), !is_own);
-            found.push((key, item));
+            let rank = if member.name.starts_with("__") {
+                Rank::Magic
+            } else if member.user.eq_ignore_ascii_case(class) {
+                Rank::Own
+            } else {
+                Rank::Inherited
+            };
+            found.push((rank, item));
         }
         if access == Access::Class && starts_with("class", prefix) {
             let item = Item::new("class", ItemKind::Keyword);
             if seen.insert((item.kind, item.label.clone())) {
-                found.push(((true, true), item));
+                found.push((Rank::Magic, item));
             }
         }
     }
-    found.sort_by_key(|(key, _)| *key);
+    found.sort_by_key(|(rank, _)| *rank);
     found.into_iter().map(|(_, item)| item).collect()
 }
 
-/// 値のクラスすべて。合併型は、どれかが分からなくても、分かるものを含める。
-fn collect(owner: &Type, classes: &mut Vec<Arc<str>>) {
+/// 並べる順。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    Own,
+    Inherited,
+    /// フレームワークが、ほかのクラスに渡すもの。
+    Ruled,
+    /// `__` で始まるメソッドと、`::class`。
+    Magic,
+}
+
+/// フレームワークの規則でだけ分かるメンバーと、それが自分のクラスのものか。
+fn ruled(
+    framework: &Framework,
+    (class, object): (&Arc<str>, &Type),
+    access: Access,
+    from: Option<&str>,
+    prefix: &str,
+) -> Vec<(Item, bool)> {
+    if !matches!(access, Access::Object | Access::Class) {
+        return Vec::new();
+    }
+    let wanted = |name: &str| starts_with(name, prefix);
+    let through_instance = access == Access::Object;
+    let methods = framework.methods((class, object), through_instance, from, &wanted);
+    let methods = methods.into_iter().map(|(name, method)| {
+        let found = method.found;
+        let symbol = Symbol::Method {
+            class: found.owner.name.clone(),
+            name: found.member.name.clone(),
+        };
+        let item = Item {
+            symbol: Some(symbol),
+            supplied: method.supplied,
+            ..Item::new(&name, ItemKind::Method)
+        };
+        (item, found.user.eq_ignore_ascii_case(class))
+    });
+    let mut items: Vec<_> = methods.collect();
+    if through_instance {
+        let properties = framework.properties((class, object), &wanted).into_iter();
+        items.extend(properties.map(|(name, property)| {
+            // 指すのは関係やアクセサーのメソッドなので、代わりに型を添える。
+            let item = Item {
+                detail: written(&property.r#type),
+                ..Item::new(&name, ItemKind::Property)
+            };
+            (item, true)
+        }));
+    }
+    items
+}
+
+/// 値のクラスと、その型すべて。合併型は、どれかが分からなくても、分かるものを含める。
+fn collect<'a>(owner: &'a Type, objects: &mut Vec<(&'a Arc<str>, &'a Type)>) {
     match owner {
-        Type::Nullable(inner) => collect(inner, classes),
+        Type::Nullable(inner) => collect(inner, objects),
         Type::Union(types) | Type::Intersection(types) => {
-            types.iter().for_each(|r#type| collect(r#type, classes));
+            types.iter().for_each(|r#type| collect(r#type, objects));
         }
-        other => classes.extend(other.class_name().cloned()),
+        other => objects.extend(other.class_name().map(|class| (class, other))),
     }
 }
 

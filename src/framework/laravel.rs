@@ -15,7 +15,7 @@ use mago_syntax::cst::{
 
 use super::facts::{Cast, Casts, ClassFacts, FileFacts};
 use super::{Method, Property};
-use crate::index::{Class, ClassKind, Found, Function, Index};
+use crate::index::{Class, ClassKind, Found, Function, Index, MemberKind, Visibility};
 use crate::infer::Symbol;
 use crate::names::{NameScope, text};
 use crate::parse::TextRange;
@@ -354,13 +354,9 @@ impl<'a> Laravel<'a> {
         if found.as_ref().is_some_and(|found| found.is_declared) {
             return found.map(|found| Method::declared(found, object));
         }
-        let mut parents = self.parents(class);
-        let accessor = parents.find_map(|class| class.framework.as_ref()?.accessor.as_ref());
-        let written = accessor.and_then(|id| self.index.class(id));
-        let classes = accessor.and_then(|id| self.made(id)).into_iter();
-        let mut classes = classes.chain(written.map(|class| &class.name));
-        let behind = classes.find_map(|class| {
-            let found = self.declared(class, name)?;
+        let behind = self.behind(class).find_map(|class| {
+            // 外から呼ぶので、見えないものは `__call` に渡る。
+            let found = self.declared(class, name).filter(is_public)?;
             Some(Method::declared(found, &Type::class(class)))
         });
         let Some(mut method) = behind else {
@@ -376,6 +372,15 @@ impl<'a> Laravel<'a> {
         Some(method)
     }
 
+    /// ファサード `class` の呼び出しを受け取るクラス。先のものを優先する。
+    fn behind(&self, class: &str) -> impl Iterator<Item = &'a Arc<str>> {
+        let mut parents = self.parents(class);
+        let accessor = parents.find_map(|class| class.framework.as_ref()?.accessor.as_ref());
+        let written = accessor.and_then(|id| self.index.class(id));
+        let made = accessor.and_then(|id| self.made(id));
+        made.into_iter().chain(written.map(|class| &class.name))
+    }
+
     /// モデルにないメソッドは、クエリのものとして呼ばれる。
     fn on_model(
         &self,
@@ -386,12 +391,8 @@ impl<'a> Laravel<'a> {
     ) -> Option<Method<'a>> {
         match found {
             Some(found) if found.is_declared => {
-                let is_inside = |from: &str| {
-                    self.index.is_subclass(from, found.user)
-                        || self.index.is_subclass(found.user, from)
-                };
                 // 外からは見えないので、`__callStatic` か `__call` を通る。
-                if is_scope(&found) && !from.is_some_and(is_inside) {
+                if is_scope(&found) && !self.is_inside(from, &found) {
                     return Some(self.scope(found, &self.query(class)));
                 }
                 let mut method = Method::declared(found, object);
@@ -410,6 +411,13 @@ impl<'a> Laravel<'a> {
                     .or_else(|| found.map(|found| Method::declared(found, object)))
             }
         }
+    }
+
+    /// クラス `from` の中から、`protected` のメソッドを使えるか。
+    fn is_inside(&self, from: Option<&str>, found: &Found<Function>) -> bool {
+        from.is_some_and(|from| {
+            self.index.is_subclass(from, found.user) || self.index.is_subclass(found.user, from)
+        })
     }
 
     /// モデルのクエリの型。
@@ -808,6 +816,100 @@ impl<'a> Laravel<'a> {
         class(made.r#type.class_name()?).filter(|name| ***name != *COLLECTION)
     }
 
+    // メンバーの一覧。名前だけを集める。行き先は、1 つずつの名前に答える規則で決めるので、答えのない名前を
+    // 含んでもよい。
+
+    pub(super) fn method_names(
+        &self,
+        (class, object): (&str, &Type),
+        through_instance: bool,
+        from: Option<&str>,
+    ) -> Vec<String> {
+        let mut names = Vec::new();
+        match self.kind(class) {
+            Kind::Facade if !through_instance => {
+                for behind in self.behind(class) {
+                    names.extend(self.public_methods(behind));
+                }
+            }
+            Kind::Model => names.extend(self.query_methods(class)),
+            Kind::Builder | Kind::Relation if through_instance => {
+                if let Some(model) = self.model_of(object) {
+                    names.extend(self.query_methods(&model));
+                    // モデルの `@method` だけにあるもの。宣言のあるものには、規則が答えない。
+                    names.extend(self.public_methods(&model));
+                }
+            }
+            _ => {}
+        }
+        // 宣言のとおりに呼べるものを除く。
+        names.retain(|name| {
+            self.declared(class, name)
+                .is_none_or(|own| !is_public(&own) && !self.is_inside(from, &own))
+        });
+        names
+    }
+
+    /// モデルのクエリで呼べる、スコープと Builder のメソッドの名前。
+    fn query_methods(&self, model: &str) -> Vec<String> {
+        let members = self.index.members(model).into_iter();
+        // `private` のものは、`Model` から呼べない。
+        let methods =
+            members.filter(|m| m.kind == MemberKind::Method && m.visibility != Visibility::Private);
+        let scopes = methods.filter_map(|method| {
+            let name = method.name;
+            match strip_word(name, "scope") {
+                Some(scope) => Some(lower_first(scope)),
+                None => self
+                    .declared(model, name)
+                    .is_some_and(|found| is_scope(&found))
+                    .then(|| name.to_string()),
+            }
+        });
+        let mut names: Vec<_> = scopes.collect();
+        if let Some(builder) = self.query(model).class_name() {
+            names.extend(self.public_methods(builder));
+        }
+        names
+    }
+
+    fn public_methods(&self, class: &str) -> impl Iterator<Item = String> {
+        let members = self.index.members(class).into_iter();
+        let methods =
+            members.filter(|m| m.kind == MemberKind::Method && m.visibility == Visibility::Public);
+        let names = methods.map(|method| method.name.to_string());
+        names.filter(|name| !name.starts_with("__"))
+    }
+
+    pub(super) fn property_names(&self, class: &str) -> Vec<String> {
+        if self.kind(class) != Kind::Model {
+            return Vec::new();
+        }
+        let mut names = Vec::new();
+        for method in self.index.members(class) {
+            // `Model` そのもののメソッドは、関係やアクセサーとして読まれない。
+            if method.kind != MemberKind::Method
+                || method.visibility == Visibility::Private
+                || self.index.is_subclass(MODEL, method.user)
+            {
+                continue;
+            }
+            let symbol = Symbol::Method {
+                class: method.user.clone(),
+                name: method.name.clone(),
+            };
+            // `full_name` と `fullName` のどちらでも読めるものは、列と同じ書き方だけにする。
+            let other = self.other_names(&symbol).into_iter().next();
+            names.push(other.unwrap_or_else(|| method.name.to_string()));
+        }
+        for facts in self.facts(class) {
+            let casts = facts.casts_method.iter().chain(&facts.casts);
+            let entries = casts.flat_map(|casts| &casts.entries);
+            names.extend(entries.map(|(name, _)| name.to_string()));
+        }
+        names
+    }
+
     // 引数の値。
 
     /// `app('db')` や `App::make('db')` で作るもの。
@@ -1059,6 +1161,10 @@ impl<'a> Laravel<'a> {
         names.retain(|other| other != &**name);
         names
     }
+}
+
+fn is_public(found: &Found<Function>) -> bool {
+    !found.member.private && !found.member.protected
 }
 
 /// `#[Scope]` を付けたメソッドか。

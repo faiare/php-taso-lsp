@@ -6,6 +6,7 @@
 pub(crate) mod facts;
 mod laravel;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use mago_syntax::cst::Call;
@@ -92,6 +93,52 @@ impl<'a> Framework<'a> {
     /// `object` のクラス `class` の、実際の宣言のないプロパティ。
     pub(crate) fn property(&self, class: &str, name: &str, object: &Type) -> Option<Property> {
         self.laravel.as_ref()?.property(class, name, object)
+    }
+
+    /// `object` のクラス `class` で呼べる、宣言だけからは分からないメソッド。呼ぶときの名前と、
+    /// [`Self::method`] の答え。`name` が `wanted` のものだけを返す。
+    ///
+    /// `through_instance` なら `->` で、でなければ `::` で呼ぶ。
+    pub(crate) fn methods(
+        &self,
+        (class, object): (&str, &Type),
+        through_instance: bool,
+        from: Option<&str>,
+        wanted: &dyn Fn(&str) -> bool,
+    ) -> Vec<(String, Method<'a>)> {
+        let laravel = self.laravel.as_ref();
+        let mut names = laravel.map_or_else(Vec::new, |laravel| {
+            laravel.method_names((class, object), through_instance, from)
+        });
+        let mut seen = HashSet::new();
+        names.retain(|name| wanted(name) && seen.insert(name.to_lowercase()));
+        let methods = names.into_iter().filter_map(|name| {
+            let found = self.index.method(class, &name);
+            let is_documented = found.is_some();
+            let method = self.method((class, &name), object, from, found)?;
+            // `@method` のとおりにしか分からないなら、書かれているもの。
+            (method.found.is_declared || !is_documented).then_some((name, method))
+        });
+        methods.collect()
+    }
+
+    /// `object` のクラス `class` の、どこにも書かれていないプロパティ。名前と、[`Self::property`] の答え。
+    pub(crate) fn properties(
+        &self,
+        (class, object): (&str, &Type),
+        wanted: &dyn Fn(&str) -> bool,
+    ) -> Vec<(String, Property)> {
+        let laravel = self.laravel.as_ref();
+        let mut names = laravel.map_or_else(Vec::new, |laravel| laravel.property_names(class));
+        let mut seen = HashSet::new();
+        names.retain(|name| {
+            wanted(name) && self.index.property(class, name).is_none() && seen.insert(name.clone())
+        });
+        let properties = names.into_iter().filter_map(|name| {
+            let property = self.property(class, &name, object)?;
+            Some((name, property))
+        });
+        properties.collect()
     }
 
     /// 引数の値で決まる、呼び出しの型。
