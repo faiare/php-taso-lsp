@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::position::Encoding;
 use super::uri;
-use crate::index::{Class, ClassKind, FileSummary, Function, Index, summarize};
+use crate::index::{ClassKind, FileSummary, Found, Function, Index, summarize};
 use crate::infer::{Observer, Symbol, analyze};
 use crate::parse::{TextRange, parse};
 use crate::types::Type;
@@ -393,28 +393,35 @@ fn describe(
         }
         Some(Symbol::Function(name)) => {
             let function = index.function(name)?;
-            let parameters = parameters(function, Type::clone);
+            let types = function.parameters.iter().map(|p| p.r#type.clone());
+            let parameters = parameters(function, types);
             typed(format!("function {name}({parameters})"), &function.returned)
         }
         Some(Symbol::GlobalConstant(name)) => typed(name.to_string(), evaluated),
         Some(symbol @ Symbol::Method { class, name }) => {
             let found = index.method(class, name)?;
-            let parameters = parameters(found.member, |r#type| declared_type(found.owner, r#type));
+            let types = if found.owner.kind == ClassKind::Trait {
+                let parameters = found.member.parameters.iter();
+                parameters.map(|p| p.r#type.clone()).collect()
+            } else {
+                index.parameter_types(found.owner, found.member)
+            };
+            let parameters = parameters(found.member, types);
             typed(
                 format!("{symbol}({parameters})"),
-                &declared_type(found.owner, &found.member.returned),
+                &member_type(&found, &found.member.returned),
             )
         }
         Some(symbol @ Symbol::Property { class, name }) => {
             let found = index.property(class, name)?;
             typed(
                 symbol.to_string(),
-                &declared_type(found.owner, &found.member.r#type),
+                &member_type(&found, &found.member.r#type),
             )
         }
         Some(symbol @ Symbol::Constant { class, name }) => {
             let found = index.constant(class, name)?;
-            let declared = declared_type(found.owner, &found.member.r#type).generalize();
+            let declared = member_type(&found, &found.member.r#type).generalize();
             let r#type = if declared.is_defined() {
                 &declared
             } else {
@@ -426,9 +433,9 @@ fn describe(
 }
 
 /// 引数を、宣言の形で並べる。既定値は索引にないので書かない。
-fn parameters(function: &Function, resolve: impl Fn(&Type) -> Type) -> String {
-    let parameters = function.parameters.iter().map(|parameter| {
-        let r#type = resolve(&parameter.r#type);
+fn parameters(function: &Function, types: impl IntoIterator<Item = Type>) -> String {
+    let parameters = function.parameters.iter().zip(types);
+    let parameters = parameters.map(|(parameter, r#type)| {
         let mut written = String::new();
         if r#type.is_defined() {
             written = format!("{type} ");
@@ -444,14 +451,13 @@ fn parameters(function: &Function, resolve: impl Fn(&Type) -> Type) -> String {
     parameters.collect::<Vec<_>>().join(", ")
 }
 
-/// 宣言に書かれた型。`self` は、使うクラスで変わるトレイトのほかは、宣言したクラスにする。
-fn declared_type(owner: &Class, r#type: &Type) -> Type {
-    let self_class = if owner.kind == ClassKind::Trait {
-        Type::SelfClass
+/// メンバーの型。`self` は、使うクラスで変わるトレイトでは、`declared` に書かれたまま残す。
+fn member_type<T>(found: &Found<T>, declared: &Type) -> Type {
+    if found.owner.kind == ClassKind::Trait {
+        declared.clone()
     } else {
-        Type::class(&owner.name)
-    };
-    r#type.bind(&self_class, &Type::Static)
+        found.r#type.clone()
+    }
 }
 
 #[cfg(test)]
