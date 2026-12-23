@@ -1,4 +1,4 @@
-// Ported from Phpactor (MIT, Copyright (c) 2018 Daniel Leech): lib/Completion/Bridge/TolerantParser/ReferenceFinder/NameSearcherCompletor.php @ 8244fb37
+// Ported from Phpactor (MIT, Copyright (c) 2018 Daniel Leech): lib/Completion/Core/Completor/NameSearcherCompletor.php @ 8244fb37
 
 //! クラス・関数・定数の名前の候補。
 

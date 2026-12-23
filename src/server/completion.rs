@@ -10,10 +10,9 @@ use mago_syntax::comments::docblock::get_docblock_before_position;
 use mago_syntax::cst::{Node, Program};
 use serde_json::{Value, json};
 
+use super::pointed::declarations;
 use super::position::Encoding;
-use super::query::{
-    Snapshot, declarations, declaring_files, describe, method_parameters, parameters, same,
-};
+use super::query::{Snapshot, declaring_files, describe, method_parameters, parameters, same};
 use crate::completion::{Edit, ItemKind, complete, signature};
 use crate::index::{Index, summarize};
 use crate::infer::Symbol;

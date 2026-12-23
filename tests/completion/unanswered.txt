@@ -1,8 +1,6 @@
 laravel/app/Http/Controllers/PostController.php:17 メソッド get
 laravel/app/Http/Controllers/PostController.php:17 メソッド latest
 laravel/app/Http/Controllers/PostController.php:17 静的なメソッド published
-laravel/app/Http/Controllers/PostController.php:46 メソッド create
-laravel/app/Http/Controllers/PostController.php:46 メソッド posts
 laravel/app/Models/Post.php:57 プロパティ status
 laravel/app/Models/Post.php:61 プロパティ slug
 laravel/app/Models/Post.php:70 プロパティ title
@@ -27,8 +25,4 @@ laravel/app/Services/PostReport.php:95 プロパティ title
 symfony/src/Entity/Concerns/Labelled.php:28 プロパティ caption
 symfony/src/Service/Catalog.php:166 プロパティ caption
 symfony/src/Service/Catalog.php:170 メソッド describe
-symfony/src/Service/Catalog.php:33 メソッド format
-symfony/src/Service/Catalog.php:77 メソッド count
 symfony/src/Service/Catalog.php:90 メソッド onShelf
-symfony/src/Service/Lending.php:41 プロパティ loan
-symfony/src/Service/Lending.php:50 メソッド giveBack

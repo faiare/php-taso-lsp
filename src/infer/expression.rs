@@ -85,10 +85,7 @@ impl Analyzer<'_> {
             }
             Expression::Instantiation(new) => {
                 let class = self.instantiated(new.class);
-                if let Some(arguments) = &new.argument_list {
-                    self.arguments(arguments);
-                }
-                class
+                self.constructed(class, new.argument_list.as_ref())
             }
             Expression::AnonymousClass(class) => {
                 if let Some(arguments) = &class.argument_list {

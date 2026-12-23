@@ -1,4 +1,4 @@
-//! 位置を尋ねる要求（定義とホバー）への答え。
+//! 位置を尋ねる要求への答え。定義とホバーはここで、参照を探すものは [`super::search`] で作る。
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -7,19 +7,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use lsp_server::ResponseError;
 use lsp_types::{
-    ClientCapabilities, CompletionItem, GotoDefinitionResponse, Hover, HoverContents, Location,
-    LocationLink, MarkupContent, MarkupKind, Position, Uri,
+    ClientCapabilities, CompletionItem, Hover, HoverContents, Location, LocationLink,
+    MarkupContent, MarkupKind, Position, ResourceOperationKind, Uri,
 };
 use mago_allocator::LocalArena;
-use mago_syntax::cst::{Node, Program};
 use serde_json::{Value, json};
 
+use super::pointed::{Pointed, declarations};
 use super::position::Encoding;
+use super::search::Search;
 use super::{completion, uri};
-use crate::index::{ClassKind, FileSummary, Found, Function, Index, summarize};
-use crate::infer::{Observer, Symbol, analyze};
-use crate::parse::{TextRange, parse};
+use crate::index::{ClassKind, Found, Function, Index, summarize};
+use crate::infer::Symbol;
+use crate::parse::parse;
 use crate::types::Type;
 
 /// 開いているファイル。
@@ -27,26 +29,34 @@ use crate::types::Type;
 pub struct Document {
     /// 相手の書いたままの URI。
     pub uri: Uri,
+    pub version: i32,
     pub text: Arc<str>,
 }
 
 /// ある時点の状態。変わらないので、別のスレッドに渡せる。
 #[derive(Clone, Default)]
 pub struct Snapshot {
+    /// 作業フォルダー。
+    pub root: Option<Arc<Path>>,
     pub index: Arc<Index>,
     pub documents: Arc<HashMap<PathBuf, Document>>,
 }
 
 impl Snapshot {
     /// 開いていればその内容、なければディスクの内容。
-    pub(super) fn source(&self, path: &Path) -> Option<Cow<'_, [u8]>> {
+    pub fn source(&self, path: &Path) -> Option<Cow<'_, [u8]>> {
         match self.documents.get(path) {
             Some(document) => Some(Cow::Borrowed(document.text.as_bytes())),
             None => fs::read(path).ok().map(Cow::Owned),
         }
     }
 
-    fn uri(&self, path: &Path) -> Option<Uri> {
+    /// 開いていれば、その版。
+    pub fn version(&self, path: &Path) -> Option<i32> {
+        Some(self.documents.get(path)?.version)
+    }
+
+    pub fn uri(&self, path: &Path) -> Option<Uri> {
         match self.documents.get(path) {
             Some(document) => Some(document.uri.clone()),
             None => uri::from_path(path),
@@ -60,6 +70,12 @@ pub struct Client {
     pub encoding: Encoding,
     links: bool,
     markdown: bool,
+    /// `prepareRename` を使う。
+    pub prepares_rename: bool,
+    /// 編集を `documentChanges` で受け取る。
+    pub document_changes: bool,
+    /// 編集と一緒に、ファイルの名前を変えられる。
+    pub renames_files: bool,
 }
 
 impl Client {
@@ -75,10 +91,25 @@ impl Client {
         let markdown = document
             .and_then(|document| document.hover.as_ref()?.content_format.as_ref())
             .is_some_and(|formats| formats.contains(&MarkupKind::Markdown));
+        let prepares_rename = document
+            .and_then(|document| document.rename.as_ref()?.prepare_support)
+            .unwrap_or_default();
+        let workspace = capabilities.workspace.as_ref();
+        let edit = workspace.and_then(|workspace| workspace.workspace_edit.as_ref());
+        let document_changes = edit
+            .and_then(|edit| edit.document_changes)
+            .unwrap_or_default();
+        let renames_files = edit
+            .and_then(|edit| edit.resource_operations.as_ref())
+            .is_some_and(|operations| operations.contains(&ResourceOperationKind::Rename));
         Self {
             encoding: Encoding::choose(accepted.unwrap_or_default()),
             links,
             markdown,
+            prepares_rename,
+            document_changes,
+            // 名前の変更は `documentChanges` にしか書けない。
+            renames_files: document_changes && renames_files,
         }
     }
 }
@@ -87,6 +118,13 @@ impl Client {
 pub enum Kind {
     Definition,
     Hover,
+    Highlight,
+    References {
+        include_declaration: bool,
+    },
+    PrepareRename,
+    /// 新しい名前。
+    Rename(String),
     /// `typed` は、打って補完を始めた文字。
     Completion {
         typed: Option<char>,
@@ -94,6 +132,29 @@ pub enum Kind {
     Signature,
     /// 候補に説明を足す。位置は使わない。
     Resolve(Box<CompletionItem>),
+}
+
+impl Kind {
+    /// ほかのファイルも調べるので、時間がかかることがあるか。
+    pub fn is_slow(&self) -> bool {
+        matches!(self, Self::References { .. } | Self::Rename(_))
+    }
+}
+
+/// 要求への答え。
+pub struct Answer {
+    pub value: Value,
+    /// 答えと一緒に、利用者に見せる文。
+    pub notice: Option<String>,
+}
+
+impl From<Value> for Answer {
+    fn from(value: Value) -> Self {
+        Self {
+            value,
+            notice: None,
+        }
+    }
 }
 
 /// 何を、どこについて尋ねているか。
@@ -111,212 +172,141 @@ impl Query {
         snapshot: &Snapshot,
         client: Client,
         cancelled: &AtomicBool,
-    ) -> Option<Value> {
+    ) -> Option<Result<Answer, ResponseError>> {
         let proceed = || (!cancelled.load(Ordering::Relaxed)).then_some(());
         proceed()?;
-        let empty = match &self.kind {
-            Kind::Definition => json!([]),
-            Kind::Hover | Kind::Completion { .. } | Kind::Signature => Value::Null,
-            Kind::Resolve(item) => {
-                let item = CompletionItem::clone(item);
-                return Some(completion::resolve(snapshot, item, client.markdown));
-            }
-        };
+        if let Kind::Resolve(item) = &self.kind {
+            let item = CompletionItem::clone(item);
+            let value = completion::resolve(snapshot, item, client.markdown);
+            return Some(Ok(value.into()));
+        }
         let source = snapshot.source(&self.path);
-        let Some(text) = source
+        let text = source
             .as_deref()
             .and_then(|source| str::from_utf8(source).ok())
-        else {
-            return Some(empty);
-        };
+            .unwrap_or_default();
         let offset = client.encoding.offset(text, self.position);
+        // 書きかけの位置は、名前を指さない。
         let index = &snapshot.index;
-        match self.kind {
-            Kind::Completion { typed } => {
-                let items = completion::items(index, text, offset, typed, client.encoding);
-                return Some(items);
-            }
-            Kind::Signature => {
-                return Some(completion::signature_help(index, text, offset).unwrap_or(empty));
-            }
-            Kind::Definition | Kind::Hover | Kind::Resolve(_) => {}
+        if let Kind::Completion { typed } = self.kind {
+            let items = completion::items(index, text, offset, typed, client.encoding);
+            return Some(Ok(items.into()));
+        }
+        if matches!(self.kind, Kind::Signature) {
+            let help = completion::signature_help(index, text, offset);
+            return Some(Ok(help.unwrap_or_default().into()));
         }
         let arena = LocalArena::new();
         let program = parse(&arena, text.as_bytes());
-        // コメント・空白・文字列の中なら、評価せずに答える。
-        let Some(name) = u32::try_from(offset)
-            .ok()
-            .and_then(|offset| name_at(program, offset))
-        else {
-            return Some(empty);
-        };
-
-        let mut at_name = AtName {
-            name,
-            symbol: None,
-            expression: None,
-            r#type: Type::Missing,
-        };
-        analyze(program, &snapshot.index, &mut at_name);
+        let offset = u32::try_from(offset).unwrap_or(u32::MAX);
+        let pointed = Pointed::at(program, index, offset);
         proceed()?;
-        let symbol = at_name.symbol.or_else(|| {
-            // 宣言している名前そのもの。
-            declarations(&summarize(program))
-                .into_iter()
-                .find_map(|(range, symbol)| (range == name).then_some(symbol))
+        let read = |path: &Path| snapshot.source(path).map(Cow::into_owned);
+        let search = |pointed| Search {
+            snapshot,
+            client,
+            read: &read,
+            cancelled,
+            path: &self.path,
+            text,
+            program,
+            offset,
+            pointed,
+        };
+        let value = match &self.kind {
+            Kind::Definition => self.definition(snapshot, client, text, pointed, &proceed)?,
+            Kind::Hover => hover(snapshot, client, text, pointed),
+            Kind::Highlight => return into_answer(search(pointed).highlights()),
+            Kind::References {
+                include_declaration,
+            } => return into_answer(search(pointed).references(*include_declaration)),
+            Kind::PrepareRename => return into_answer(search(pointed).prepare_rename()),
+            Kind::Rename(new_name) => return search(pointed).rename(new_name),
+            Kind::Completion { .. } | Kind::Signature | Kind::Resolve(_) => Value::Null,
+        };
+        Some(Ok(value.into()))
+    }
+
+    fn definition(
+        &self,
+        snapshot: &Snapshot,
+        client: Client,
+        text: &str,
+        pointed: Option<Pointed>,
+        proceed: &dyn Fn() -> Option<()>,
+    ) -> Option<Value> {
+        let Some(pointed) = pointed else {
+            return Some(json!([]));
+        };
+        let written = &text[pointed.name.start as usize..pointed.name.end as usize];
+        let symbol = if written == "$this" {
+            pointed.r#type.class_name().cloned().map(Symbol::Class)
+        } else {
+            pointed.symbol
+        };
+        let mut found: Vec<Location> = Vec::new();
+        if let Some(Symbol::Variable(range)) = symbol {
+            found.extend(snapshot.uri(&self.path).map(|uri| Location {
+                uri,
+                range: client.encoding.range(text.as_bytes(), range),
+            }));
+        } else if let Some(symbol) = &symbol {
+            for path in declaring_files(&snapshot.index, symbol) {
+                proceed()?;
+                found.extend(declared_in(snapshot, path, symbol, client.encoding));
+            }
+        }
+        if !client.links {
+            return Some(json!(found));
+        }
+        let origin = client.encoding.range(text.as_bytes(), pointed.name);
+        let links = found.into_iter().map(|location| LocationLink {
+            origin_selection_range: Some(origin),
+            target_uri: location.uri,
+            target_range: location.range,
+            target_selection_range: location.range,
         });
-
-        let origin = client.encoding.range(text.as_bytes(), name);
-        match self.kind {
-            Kind::Definition => {
-                let mut found: Vec<Location> = Vec::new();
-                if let Some(Symbol::Variable(range)) = symbol {
-                    found.extend(snapshot.uri(&self.path).map(|uri| Location {
-                        uri,
-                        range: client.encoding.range(text.as_bytes(), range),
-                    }));
-                } else if let Some(symbol) = &symbol {
-                    for path in declaring_files(&snapshot.index, symbol) {
-                        proceed()?;
-                        found.extend(declared_in(snapshot, path, symbol, client.encoding));
-                    }
-                }
-                let response = if client.links {
-                    GotoDefinitionResponse::Link(
-                        found
-                            .into_iter()
-                            .map(|location| LocationLink {
-                                origin_selection_range: Some(origin),
-                                target_uri: location.uri,
-                                target_range: location.range,
-                                target_selection_range: location.range,
-                            })
-                            .collect(),
-                    )
-                } else {
-                    GotoDefinitionResponse::Array(found)
-                };
-                Some(json!(response))
-            }
-            _ => {
-                let written = &text[name.start as usize..name.end as usize];
-                let is_member = matches!(symbol, Some(Symbol::Constant { .. }));
-                // `-$a` のような、名前より長い式の型は、名前の型ではない。
-                let evaluated = if is_member || at_name.expression == Some(name) {
-                    at_name.r#type.generalize()
-                } else {
-                    Type::Missing
-                };
-                let Some(line) = describe(&snapshot.index, written, symbol.as_ref(), &evaluated)
-                else {
-                    return Some(empty);
-                };
-                let (kind, value) = if client.markdown {
-                    (MarkupKind::Markdown, format!("```php\n{line}\n```"))
-                } else {
-                    (MarkupKind::PlainText, line)
-                };
-                Some(json!(Hover {
-                    contents: HoverContents::Markup(MarkupContent { kind, value }),
-                    range: Some(origin),
-                }))
-            }
-        }
+        Some(json!(links.collect::<Vec<_>>()))
     }
 }
 
-/// `offset` にある名前。名前の直後も含める。コメント・空白・文字列の中では `None`。
-fn name_at(program: &Program, offset: u32) -> Option<TextRange> {
-    let mut before = None;
-    find_name(Node::Program(program), offset, &mut before).or(before)
+fn into_answer(
+    value: Option<Result<Value, ResponseError>>,
+) -> Option<Result<Answer, ResponseError>> {
+    Some(value?.map(Answer::from))
 }
 
-/// `offset` を含む名前。すぐ前で終わる名前は `before` に入れる。
-fn find_name(node: Node, offset: u32, before: &mut Option<TextRange>) -> Option<TextRange> {
-    let mut found = None;
-    node.visit_children(|child| {
-        let range = TextRange::of(&child);
-        if found.is_some() || offset < range.start || range.end < offset {
-            return;
-        }
-        if !matches!(
-            child,
-            Node::Identifier(_) | Node::LocalIdentifier(_) | Node::DirectVariable(_)
-        ) {
-            found = find_name(child, offset, before);
-        } else if offset < range.end {
-            found = Some(range);
-        } else if range.start < range.end {
-            *before = Some(range);
-        }
-    });
-    found
-}
-
-/// 1 つの名前について分かったこと。
-struct AtName {
-    name: TextRange,
-    symbol: Option<Symbol>,
-    /// この名前で終わる、いちばん短い式（`$a` や `A::B`）。
-    expression: Option<TextRange>,
-    r#type: Type,
-}
-
-impl Observer for AtName {
-    fn expression(&mut self, range: TextRange, r#type: &Type) {
-        let ends_here = range.end == self.name.end && range.start <= self.name.start;
-        if ends_here
-            && self
-                .expression
-                .is_none_or(|known| range.start >= known.start)
-        {
-            self.expression = Some(range);
-            self.r#type = r#type.clone();
-        }
-    }
-
-    fn reference(&mut self, range: TextRange, symbol: Option<&Symbol>) {
-        // `App\Models\Post` の指すものは、最後の `Post` の範囲で知らせてくる。
-        if range.end == self.name.end && range.start >= self.name.start {
-            self.symbol = symbol.cloned();
-        }
-    }
-}
-
-/// ファイルの宣言の、名前の範囲と記号。
-pub(super) fn declarations(summary: &FileSummary) -> Vec<(TextRange, Symbol)> {
-    let mut found = Vec::new();
-    for function in &summary.functions {
-        found.push((function.range, Symbol::Function(function.name.clone())));
-    }
-    for constant in &summary.constants {
-        let symbol = Symbol::GlobalConstant(constant.name.clone());
-        found.push((constant.range, symbol));
-    }
-    for class in &summary.classes {
-        let owner = || class.name.clone();
-        found.push((class.range, Symbol::Class(owner())));
-        found.extend(class.methods.iter().map(|method| {
-            let name = method.name.clone();
-            let class = owner();
-            (method.range, Symbol::Method { class, name })
-        }));
-        found.extend(class.properties.iter().map(|property| {
-            let name = property.name.clone();
-            let class = owner();
-            (property.range, Symbol::Property { class, name })
-        }));
-        found.extend(class.constants.iter().map(|constant| {
-            let name = constant.name.clone();
-            let class = owner();
-            (constant.range, Symbol::Constant { class, name })
-        }));
-    }
-    found
+/// ホバーの内容。伝えることがなければ `null`。
+fn hover(snapshot: &Snapshot, client: Client, text: &str, pointed: Option<Pointed>) -> Value {
+    let Some(pointed) = pointed else {
+        return Value::Null;
+    };
+    let name = pointed.name;
+    let written = &text[name.start as usize..name.end as usize];
+    let symbol = pointed.symbol.as_ref();
+    let is_member = matches!(symbol, Some(Symbol::Constant { .. }));
+    // `-$a` のような、名前より長い式の型は、名前の型ではない。
+    let evaluated = if is_member || pointed.expression == Some(name) {
+        pointed.r#type.generalize()
+    } else {
+        Type::Missing
+    };
+    let Some(line) = describe(&snapshot.index, written, symbol, &evaluated) else {
+        return Value::Null;
+    };
+    let (kind, value) = if client.markdown {
+        (MarkupKind::Markdown, format!("```php\n{line}\n```"))
+    } else {
+        (MarkupKind::PlainText, line)
+    };
+    json!(Hover {
+        contents: HoverContents::Markup(MarkupContent { kind, value }),
+        range: Some(client.encoding.range(text.as_bytes(), name)),
+    })
 }
 
 /// 同じものを指すか。PHP は、クラスと関数とメソッドと名前空間の大文字と小文字を区別しない。
-pub(super) fn same(left: &Symbol, right: &Symbol) -> bool {
+pub fn same(left: &Symbol, right: &Symbol) -> bool {
     match (left, right) {
         (Symbol::Class(a), Symbol::Class(b)) | (Symbol::Function(a), Symbol::Function(b)) => {
             a.eq_ignore_ascii_case(b)
@@ -338,7 +328,7 @@ pub(super) fn same(left: &Symbol, right: &Symbol) -> bool {
 }
 
 /// `symbol` を宣言しているかもしれないファイル。PHP の標準の宣言には、示せる場所がない。
-pub(super) fn declaring_files<'a>(index: &'a Index, symbol: &Symbol) -> Vec<&'a Path> {
+pub fn declaring_files<'a>(index: &'a Index, symbol: &Symbol) -> Vec<&'a Path> {
     let mut files: Vec<&Path> = match symbol {
         Symbol::Function(name) => index.functions(name).filter_map(|(path, _)| path).collect(),
         Symbol::Class(class)
@@ -383,7 +373,7 @@ fn declared_in(
 /// ホバーに出す 1 行。伝えることがなければ `None`。
 ///
 /// `evaluated` は、その名前を式として評価した型。
-pub(super) fn describe(
+pub fn describe(
     index: &Index,
     written: &str,
     symbol: Option<&Symbol>,
@@ -449,7 +439,7 @@ pub(super) fn describe(
 }
 
 /// メソッドの引数。
-pub(super) fn method_parameters(index: &Index, found: &Found<Function>) -> Vec<String> {
+pub fn method_parameters(index: &Index, found: &Found<Function>) -> Vec<String> {
     let types = if found.owner.kind == ClassKind::Trait {
         let parameters = found.member.parameters.iter();
         parameters.map(|p| p.r#type.clone()).collect()
@@ -459,11 +449,8 @@ pub(super) fn method_parameters(index: &Index, found: &Found<Function>) -> Vec<S
     parameters(found.member, types)
 }
 
-/// 引数それぞれの、宣言の形。既定値は索引にないので書かない。
-pub(super) fn parameters(
-    function: &Function,
-    types: impl IntoIterator<Item = Type>,
-) -> Vec<String> {
+/// 引数それぞれの、宣言の形。既定値は書かない。
+pub fn parameters(function: &Function, types: impl IntoIterator<Item = Type>) -> Vec<String> {
     let parameters = function.parameters.iter().zip(types);
     let parameters = parameters.map(|(parameter, r#type)| {
         let mut written = String::new();
@@ -494,57 +481,6 @@ fn member_type<T>(found: &Found<T>, declared: &Type) -> Type {
 mod tests {
     use super::*;
 
-    const SOURCE: &str = r#"<?php
-// $comment
-# foo
-/** @var Foo $doc */
-$a = 'text $a' . "in $b {$c->d}";
-namespace\foo(/* bar */ $e);
-$f = <<<TXT
-here $g doc
-TXT;
-?> html $h
-"#;
-
-    /// `marker` の先頭から `after` バイト後ろにある名前。
-    fn name(marker: &str, after: usize) -> Option<&'static str> {
-        let arena = LocalArena::new();
-        let offset = SOURCE.find(marker).unwrap() + after;
-        let range = name_at(
-            parse(&arena, SOURCE.as_bytes()),
-            u32::try_from(offset).unwrap(),
-        )?;
-        Some(&SOURCE[range.start as usize..range.end as usize])
-    }
-
-    #[test]
-    fn names_include_their_ends() {
-        assert_eq!(name("$a =", 0), Some("$a"));
-        assert_eq!(name("$a =", 2), Some("$a"));
-        assert_eq!(name("$a =", 3), None);
-        assert_eq!(name("namespace\\foo", 11), Some("namespace\\foo"));
-        // 前の名前の終わりより、後の名前の始まりを選ぶ。
-        assert_eq!(name("$c->d", 4), Some("d"));
-        assert_eq!(name("$c->d", 5), Some("d"));
-    }
-
-    #[test]
-    fn comments_strings_and_html_have_no_names() {
-        for marker in ["comment", "foo\n", "Foo", "doc */", "text", "a' .", "in $b"] {
-            assert_eq!(name(marker, 1), None, "{marker}");
-        }
-        for marker in ["bar", "here", "html", "h\n"] {
-            assert_eq!(name(marker, 0), None, "{marker}");
-        }
-    }
-
-    #[test]
-    fn variables_in_strings_are_names() {
-        assert_eq!(name("$b {", 1), Some("$b"));
-        assert_eq!(name("$c->", 0), Some("$c"));
-        assert_eq!(name("$g", 0), Some("$g"));
-    }
-
     #[test]
     fn a_cancelled_query_is_not_answered() {
         let query = Query {
@@ -555,7 +491,8 @@ TXT;
         let client = Client::new(&ClientCapabilities::default());
         let answer =
             |cancelled| query.answer(&Snapshot::default(), client, &AtomicBool::new(cancelled));
-        assert_eq!(answer(true), None);
-        assert_eq!(answer(false), Some(Value::Null));
+        assert!(answer(true).is_none());
+        let answered = answer(false).unwrap().unwrap();
+        assert_eq!(answered.value, Value::Null);
     }
 }

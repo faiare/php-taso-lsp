@@ -62,6 +62,18 @@ impl NameScope {
         }
     }
 
+    /// docblock に書かれた関数の完全な名前の候補。先のものから探す。
+    #[must_use]
+    pub fn documented_function(&self, written: &str) -> Vec<String> {
+        if written.contains('\\') {
+            return vec![self.documented_class(written)];
+        }
+        match self.functions.get(&written.to_lowercase()) {
+            Some(import) => vec![import.clone()],
+            None => vec![self.qualify(written), written.to_owned()],
+        }
+    }
+
     /// 先頭に `\` のない名前を解決する。
     fn imported(&self, written: &str) -> String {
         if let Some(rest) = strip_relative(written) {

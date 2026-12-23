@@ -285,7 +285,12 @@ impl<'a> Collector<'a> {
                 TagKind::Return(r#type) if !has_return => {
                     has_return = true;
                     let documented = known(r#type.as_ref(), scope);
-                    if let Some(returned) = declared_narrow(&function.returned, &documented) {
+                    if documented.is_open() {
+                        let declared = std::mem::replace(&mut function.returned, documented);
+                        docs.declared = declared.is_defined().then_some(declared);
+                        docs.returns = true;
+                    } else if let Some(returned) = declared_narrow(&function.returned, &documented)
+                    {
                         let same = narrow(&function.returned, &documented, &|_, _| false);
                         let declared = std::mem::replace(&mut function.returned, returned);
                         if same.as_ref() != Some(&function.returned) {
@@ -303,7 +308,12 @@ impl<'a> Collector<'a> {
                         continue;
                     };
                     let documented = known(param.r#type.as_ref(), scope);
-                    if let Some(r#type) = declared_narrow(&parameter.r#type, &documented) {
+                    if documented.is_open() {
+                        // 既定値の null は、使う場所で決まった後に加える。
+                        let declared = std::mem::replace(&mut parameter.r#type, documented);
+                        parameter.declared = kept(declared);
+                        parameter.documented = true;
+                    } else if let Some(r#type) = declared_narrow(&parameter.r#type, &documented) {
                         parameter.r#type = with_default(r#type, syntax);
                         parameter.documented = true;
                     }
@@ -364,10 +374,12 @@ impl<'a> Collector<'a> {
                 ClassLikeMember::Constant(constant) => {
                     let declared = declared_type(constant.hint.as_ref(), names);
                     let docblock = self.docblock(constant);
-                    class
-                        .constants
-                        .extend(constant.items.iter().map(|item| Constant {
-                            r#type: variable_type(&declared, docblock.as_ref(), "", scope),
+                    class.constants.extend(constant.items.iter().map(|item| {
+                        Constant {
+                            // 値はクラスごとに 1 つなので、型引数では決まらない。
+                            r#type: variable_type(&declared, docblock.as_ref(), "", scope)
+                                .0
+                                .replaced(&|_| Some(Type::Missing)),
                             private: constant.modifiers.iter().any(Modifier::is_private),
                             protected: constant.modifiers.iter().any(Modifier::is_protected),
                             ..self.constant(
@@ -376,7 +388,8 @@ impl<'a> Collector<'a> {
                                 item.value,
                                 names,
                             )
-                        }));
+                        }
+                    }));
                 }
                 ClassLikeMember::EnumCase(case) => {
                     let name = match &case.item {
@@ -423,8 +436,11 @@ impl<'a> Collector<'a> {
                             PropertyItem::Concrete(item) => &item.variable,
                         };
                         let name = variable_name(variable);
+                        let (r#type, declared) =
+                            variable_type(&declared, docblock.as_ref(), &name, scope);
                         Property {
-                            r#type: variable_type(&declared, docblock.as_ref(), &name, scope),
+                            r#type,
+                            declared,
                             name: name.into(),
                             range: TextRange::of(variable),
                             hooked,
@@ -472,8 +488,21 @@ impl<'a> Collector<'a> {
             parameters.filter(|(p, _)| !p.modifiers.is_empty() || p.hooks.is_some())
         {
             let docblock = self.docblock(parameter);
+            let hint = declared.declared.as_deref().unwrap_or(&declared.r#type);
+            let (r#type, hint) = match variable_type(hint, docblock.as_ref(), &declared.name, scope)
+            {
+                (r#type, None) if r#type == *hint => {
+                    let mut r#type = declared.r#type.clone();
+                    if r#type.is_open() && declared.default.as_deref() == Some(&Type::Null) {
+                        r#type = Type::union([Type::Null, r#type]).reduce();
+                    }
+                    (r#type, declared.declared.clone())
+                }
+                documented => documented,
+            };
             properties.push(Property {
-                r#type: variable_type(&declared.r#type, docblock.as_ref(), &declared.name, scope),
+                r#type,
+                declared: hint,
                 name: declared.name.clone(),
                 range: TextRange::of(&parameter.variable),
                 hooked: parameter.hooks.is_some(),
@@ -549,6 +578,11 @@ fn declared_parameters(list: &FunctionLikeParameterList, names: &NameScope) -> V
             name: variable_name(&parameter.variable).into(),
             r#type: parameter_type(parameter, names),
             documented: false,
+            declared: None,
+            default: parameter
+                .default_value
+                .as_ref()
+                .map(|default| Box::new(literal_type(default.value))),
             by_reference: parameter.is_reference(),
             variadic: parameter.is_variadic(),
         })
@@ -606,16 +640,45 @@ fn declared_narrow(declared: &Type, documented: &Type) -> Option<Type> {
     narrow(declared, documented, &|_, _| true)
 }
 
-/// プロパティか定数の型。
+/// 使う場所で決まる型の代わりに使うための、型宣言の型。
+fn kept(declared: Type) -> Option<Box<Type>> {
+    declared.is_defined().then(|| Box::new(declared))
+}
+
+/// プロパティか定数の型と、[`Property::declared`]。
 fn variable_type(
     declared: &Type,
     docblock: Option<&Docblock>,
     name: &str,
     scope: DocScope,
-) -> Type {
-    docblock
-        .and_then(|docblock| declared_narrow(declared, &docblock.variable(name, scope)))
-        .unwrap_or_else(|| declared.clone())
+) -> (Type, Option<Box<Type>>) {
+    let documented = docblock.map_or(Type::Missing, |docblock| docblock.variable(name, scope));
+    if documented.is_open() {
+        return (documented, kept(declared.clone()));
+    }
+    let narrowed = declared_narrow(declared, &documented);
+    (narrowed.unwrap_or_else(|| declared.clone()), None)
+}
+
+/// 既定値の型。
+fn literal_type(value: &Expression) -> Type {
+    match value {
+        Expression::Literal(literal) => match literal {
+            Literal::Null(_) => Type::Null,
+            Literal::True(_) => Type::BoolLiteral(true),
+            Literal::False(_) => Type::BoolLiteral(false),
+            Literal::String(literal) => literal
+                .value
+                .map_or(Type::String, |value| Type::string(&text(value))),
+            Literal::Integer(literal) => {
+                let value = literal.value.and_then(|value| i64::try_from(value).ok());
+                value.map_or(Type::Missing, Type::int)
+            }
+            Literal::Float(_) => Type::Float,
+        },
+        Expression::Array(array) if array.elements.is_empty() => Type::ArrayLiteral([].into()),
+        _ => Type::Missing,
+    }
 }
 
 fn templates(text: &str, names: &NameScope, outer: &[(Arc<str>, Type)]) -> Vec<Template> {
@@ -658,16 +721,27 @@ fn class_docs(docblock: &Docblock, names: &NameScope) -> ClassDocs {
     };
     let mut aliases = Vec::new();
     for tag in tags(&docblock.text) {
-        if let TagKind::TypeAlias {
-            name: Some(name), ..
-        }
-        | TagKind::ImportType { name: Some(name) } = tag.kind
-        {
-            docs.aliases.push((name.into(), Type::Missing));
-            aliases.push(match tag.kind {
-                TagKind::TypeAlias { r#type, .. } => r#type,
-                _ => None,
-            });
+        match tag.kind {
+            TagKind::TypeAlias {
+                name: Some(name),
+                r#type,
+            } => {
+                docs.aliases.push((name.into(), Type::Missing));
+                aliases.push(r#type);
+            }
+            TagKind::ImportType {
+                imported: Some(imported),
+                class: Some(class),
+                name: Some(name),
+            } => {
+                let alias = Type::Alias {
+                    class: names.documented_class(class).into(),
+                    name: imported.into(),
+                };
+                docs.aliases.push((name.into(), alias));
+                aliases.push(None);
+            }
+            _ => {}
         }
     }
     // 前の別名は、後の別名の中で使える。
@@ -712,6 +786,7 @@ fn class_docs(docblock: &Docblock, names: &NameScope) -> ClassDocs {
                 name: name.text.into(),
                 range: docblock.range(name),
                 r#type: known(r#type.as_ref(), scope),
+                declared: None,
                 // 読み書きは `__get` と `__set` を通る。
                 hooked: true,
                 private: false,
@@ -741,7 +816,7 @@ fn ancestors(docblock: &Docblock, scope: DocScope, docs: &mut ClassDocs) {
 
 /// `@method` と `@property` のうち、同じクラスに実際の宣言があるものは、型だけを使う。
 fn declare_documented(class: &mut Class, docs: &mut ClassDocs) {
-    docs.methods.retain(|documented| {
+    docs.methods.retain_mut(|documented| {
         let declared = class
             .methods
             .iter_mut()
@@ -749,13 +824,19 @@ fn declare_documented(class: &mut Class, docs: &mut ClassDocs) {
         let Some(declared) = declared else {
             return true;
         };
-        if let Some(returned) = declared_narrow(&declared.returned, &documented.returned) {
+        if documented.returned.is_open() {
+            let documented = std::mem::take(&mut documented.returned);
+            let hint = std::mem::replace(&mut declared.returned, documented);
+            let docs = declared.documented.get_or_insert_default();
+            docs.declared = hint.is_defined().then_some(hint);
+            docs.returns = true;
+        } else if let Some(returned) = declared_narrow(&declared.returned, &documented.returned) {
             declared.returned = returned;
             declared.documented.get_or_insert_default().returns = true;
         }
         false
     });
-    docs.properties.retain(|documented| {
+    docs.properties.retain_mut(|documented| {
         let declared = class
             .properties
             .iter_mut()
@@ -763,7 +844,10 @@ fn declare_documented(class: &mut Class, docs: &mut ClassDocs) {
         let Some(declared) = declared else {
             return true;
         };
-        if let Some(r#type) = declared_narrow(&declared.r#type, &documented.r#type) {
+        if documented.r#type.is_open() {
+            let documented = std::mem::take(&mut documented.r#type);
+            declared.declared = kept(std::mem::replace(&mut declared.r#type, documented));
+        } else if let Some(r#type) = declared_narrow(&declared.r#type, &documented.r#type) {
             declared.r#type = r#type;
         }
         false

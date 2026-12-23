@@ -8,9 +8,6 @@ use crate::types::Type;
 
 /// `declared` の要素を、当てはまる `documented` の要素で詳しくした型。詳しくできなければ `None`。
 ///
-/// 型引数による型（[`Type::Template`]）は、置き換えるまで分からない。広い `declared`（`object` など）を
-/// 答えずに [`Type::Missing`] とする。
-///
 /// `fits(documented, declared)` は、名前の違うクラスの `documented` が `declared` を詳しくするか。
 pub(super) fn narrow(
     declared: &Type,
@@ -19,7 +16,6 @@ pub(super) fn narrow(
 ) -> Option<Type> {
     match (declared, documented) {
         (_, Type::Missing) => return None,
-        (_, Type::Template(_)) => return Some(Type::Missing),
         (Type::Missing | Type::Mixed, _) => return Some(documented.clone()),
         _ => {}
     }
@@ -44,6 +40,20 @@ pub(super) fn narrow(
         }
     }
     found.then(|| Type::union(narrowed).reduce())
+}
+
+/// 使う場所で決まった後の `documented` と、型宣言の型から選ぶ。
+///
+/// 決まらなかったときは、広い `declared`（`object` など）を代わりに答えない。
+pub(super) fn settle(
+    declared: &Type,
+    documented: &Type,
+    fits: &impl Fn(&str, &str) -> bool,
+) -> Type {
+    if *documented == Type::Missing && is_vague(declared) {
+        return Type::Missing;
+    }
+    narrow(declared, documented, fits).unwrap_or_else(|| declared.clone())
 }
 
 /// 合併の要素。合併でなければ、それ自身だけ。
@@ -94,9 +104,18 @@ fn accepts(declared: &Type, documented: &Type, fits: &impl Fn(&str, &str) -> boo
         (Type::Bool, Type::BoolLiteral(_))
         | (Type::Int, Type::IntLiteral { .. })
         | (Type::Float, Type::FloatLiteral(_))
-        | (Type::String, Type::StringLiteral(_) | Type::ClassString(_))
+        | (
+            Type::String,
+            Type::StringLiteral(_) | Type::ClassString(_) | Type::TemplateClassString(_),
+        )
         | (Type::Array { .. }, Type::Array { .. } | Type::ArrayLiteral(_))
-        | (Type::Iterable, Type::Array { .. } | Type::ArrayLiteral(_) | Type::Class { .. })
+        | (
+            Type::Iterable,
+            Type::Array { .. }
+            | Type::ArrayLiteral(_)
+            | Type::TypedIterable { .. }
+            | Type::Class { .. },
+        )
         | (Type::Object, Type::Class { .. } | Type::Closure { .. } | Type::SelfClass | Type::Static)
         | (Type::SelfClass, Type::Class { .. } | Type::Static)
         // 継承していることは、宣言だけでは確かめられない。
@@ -105,7 +124,7 @@ fn accepts(declared: &Type, documented: &Type, fits: &impl Fn(&str, &str) -> boo
             declared.eq_ignore_ascii_case(name) || fits(name, declared)
         }
         (Type::Callable, Type::Class { name, .. }) => **name == *"Closure",
-        (Type::Callable, Type::Closure { .. }) => true,
+        (Type::Callable, Type::Closure { .. } | Type::TypedCallable { .. }) => true,
         (Type::Class { name, .. }, Type::Closure { .. }) => **name == *"Closure",
         _ => false,
     }
