@@ -38,6 +38,8 @@ pub(super) struct Context {
     pub checks_functions: bool,
     /// [`MEMBER_CHECKS`] を使っている。なければ古い版のメソッドを呼ぶことがある。
     pub checks_members: bool,
+    /// `version_compare` を使っている。版によって、渡す引数を変えることがある。
+    pub checks_version: bool,
     /// 小文字にした、名前空間を除いた名前。[`CLASS_CHECKS`] や `isset` で確かめているか、関数の中で宣言している。
     excused: HashSet<String>,
     /// 文字列と `::class` に書かれた名前。
@@ -320,6 +322,7 @@ impl Reader {
                     let name = &&*name;
                     self.context.checks_functions |= FUNCTION_CHECKS.contains(name);
                     self.context.checks_members |= MEMBER_CHECKS.contains(name);
+                    self.context.checks_version |= *name == "version_compare";
                     if CLASS_CHECKS.contains(name) || FUNCTION_CHECKS.contains(name) {
                         self.checked(&call.argument_list);
                     }

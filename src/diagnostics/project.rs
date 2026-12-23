@@ -11,12 +11,13 @@ const STANDALONE: [&str; 3] = ["project", "library", "symfony-bundle"];
 /// `root` の下のファイル `path` が、利用者の書く PHP か。
 ///
 /// Blade のテンプレートは、PHP として読める所のほかでも名前を使う。`vendor` の中には、入れていない任意の
-/// 依存を使うコードが多く、利用者は直さない。
+/// 依存を使うコードが多く、利用者は直さない。`.phpstorm.meta.php` は道具に見せるもので、動かない。
 #[must_use]
 pub fn is_checked(root: Option<&Path>, path: &Path) -> bool {
     let inner = root.and_then(|root| path.strip_prefix(root).ok());
     let mut names = inner.unwrap_or(path).iter();
-    !path.to_string_lossy().ends_with(".blade.php") && !names.any(|name| name == "vendor")
+    !path.to_string_lossy().ends_with(".blade.php")
+        && !names.any(|name| name == "vendor" || name == ".phpstorm.meta.php")
 }
 
 /// `root` の下を索引に入れれば、`path` のファイルが使う宣言が、すべてそろうか。

@@ -3,7 +3,9 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::index::MemberKind;
+use mago_syntax::cst::Argument;
+
+use crate::index::{MemberKind, Parameter};
 use crate::parse::TextRange;
 use crate::types::Type;
 
@@ -91,6 +93,20 @@ pub enum Absent<'a> {
     },
 }
 
+/// 呼び出しと、それを受け取る宣言。
+#[derive(Clone, Copy)]
+pub struct Received<'a> {
+    /// 呼んだ名前。`new` では、クラスを書いた所。
+    pub range: TextRange,
+    pub arguments: &'a [Argument<'a>],
+    /// 関数かメソッド。
+    pub called: &'a Symbol,
+    /// 呼び出しに書く引数。
+    pub parameters: &'a [Parameter],
+    /// 子クラスのものが代わりに呼ばれることはない。
+    pub is_exact: bool,
+}
+
 /// 評価しながら分かったことを受け取る。知らせる順は、評価した順。
 ///
 /// 使うものだけを実装する。
@@ -118,6 +134,9 @@ pub trait Observer {
     /// 変数の名前の場所で、その変数を読むか入れる前に見える変数。`visible` は、名前（`$` は付けない）と型を、
     /// 後に宣言したものから順に作る。名前の分からない変数は含まない。
     fn scope(&mut self, _variable: TextRange, _visible: &dyn Fn() -> Vec<(String, Type)>) {}
+
+    /// 引数を受け取る宣言が、1 つに決まる呼び出し。
+    fn received(&mut self, _received: Received) {}
 
     /// 関数の呼び出し。`name` は書かれたとおりの名前（先頭の `\` は除く）。
     fn call(&mut self, _range: TextRange, _name: &str, _arguments: &[Type]) {}

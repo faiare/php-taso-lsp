@@ -3,11 +3,13 @@
 //! 誤りと言い切れるものだけを答える。名前とメンバーは、推論が見つからないと知らせたもの（[`Absent`]）から、
 //! ほかの所で宣言しているかもしれないものを除いて残す。
 
+mod arguments;
 mod context;
 mod imports;
 mod members;
 mod project;
 mod syntax;
+mod variables;
 
 use std::path::Path;
 
@@ -15,7 +17,8 @@ use foldhash::HashSet;
 use mago_syntax::cst::Program;
 
 use crate::index::{Index, MemberKind};
-use crate::infer::{Absent, Observer, Symbol, analyze};
+use crate::infer::{Absent, Observer, Received, Symbol, analyze};
+use crate::names::text;
 use crate::parse::TextRange;
 use crate::stubs;
 use crate::types::Type;
@@ -42,6 +45,8 @@ pub enum Kind {
     UndefinedMethod,
     UndefinedProperty,
     UndefinedClassConstant,
+    UndefinedVariable,
+    MissingArgument,
     UnusedImport,
 }
 
@@ -63,6 +68,15 @@ pub fn diagnose(
     let mut missing = Missing::default();
     analyze(program, index, &mut missing);
     let mut found = missing.certain(program, index, read, knows_every_name);
+    let undefined = variables::undefined(program, &missing.by_value()).into_iter();
+    found.extend(undefined.map(|range| {
+        let name = text(&program.source_text[range.start as usize..range.end as usize]);
+        Diagnostic {
+            range,
+            kind: Kind::UndefinedVariable,
+            message: format!("変数 `{name}` に値を入れている所がありません"),
+        }
+    }));
     found.extend(imports::unused(program));
     found.sort_by_key(|diagnostic| diagnostic.range);
     found
@@ -74,6 +88,19 @@ struct Missing {
     names: Vec<(TextRange, Wanted)>,
     /// 指すものの分かった名前の始まり。同じ所を、違う型で 2 度評価することがある。
     known: Vec<u32>,
+    /// 引数の足りない呼び出し。
+    calls: Vec<Call>,
+    /// 値で渡す引数と、参照で渡す引数の始まり。
+    values: HashSet<u32>,
+    references: HashSet<u32>,
+}
+
+struct Call {
+    range: TextRange,
+    called: Symbol,
+    is_exact: bool,
+    /// 足りない引数の名前。
+    argument: String,
 }
 
 enum Wanted {
@@ -94,6 +121,25 @@ impl Observer for Missing {
         }
     }
 
+    fn received(&mut self, received: Received) {
+        for (argument, is_reference) in arguments::passed(&received) {
+            let start = TextRange::of(argument.value()).start;
+            if is_reference {
+                self.references.insert(start);
+            } else {
+                self.values.insert(start);
+            }
+        }
+        if let Some(argument) = arguments::missing(&received) {
+            self.calls.push(Call {
+                range: received.range,
+                called: received.called.clone(),
+                is_exact: received.is_exact,
+                argument,
+            });
+        }
+    }
+
     fn absent(&mut self, range: TextRange, absent: Absent) {
         let wanted = match absent {
             Absent::Class(name) => Wanted::Class(name.to_owned()),
@@ -110,6 +156,31 @@ impl Observer for Missing {
 }
 
 impl Missing {
+    fn by_value(&self) -> HashSet<u32> {
+        self.values.difference(&self.references).copied().collect()
+    }
+
+    /// 必ず引数が足りない呼び出し。
+    fn calls(&self, context: &Context, index: &Index) -> Vec<Diagnostic> {
+        if context.checks_functions || context.checks_members || context.checks_version {
+            // 入れた版に合わせて、渡す引数を変えていることがある。
+            return Vec::new();
+        }
+        let certain = self.calls.iter().filter(|call| {
+            !context.is_uncertain(call.range)
+                && arguments::is_certain(index, &call.called, call.is_exact)
+        });
+        let found = certain.map(|call| Diagnostic {
+            range: call.range,
+            kind: Kind::MissingArgument,
+            message: format!(
+                "`{}` に渡す引数 `${}` がありません",
+                call.called, call.argument
+            ),
+        });
+        found.collect()
+    }
+
     /// 本当にないと言い切れるもの。
     fn certain(
         &self,
@@ -159,6 +230,10 @@ impl Missing {
                 kind,
                 message,
             });
+        }
+        if !self.calls.is_empty() {
+            let context = context.get_or_insert_with(|| Context::of(program));
+            found.extend(self.calls(context, index));
         }
         found
     }

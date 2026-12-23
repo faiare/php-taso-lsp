@@ -185,7 +185,7 @@ fn undefined_members_are_reported() {
     check(
         "final class A { const X = 1; public $p; static $s; function f(?B $b) {
             $this->f(null); $this->gone(); $this->p; $this->lost; self::X; self::Y; self::$s; self::$t;
-            static::away(); $b?->nope(); $b->f();
+            static::away(); $b?->nope(); $b->f(null);
         } }
         class B extends A { }
         (new DateTime)->gone();
@@ -421,6 +421,7 @@ fn templates_and_dependencies_are_not_checked() {
     assert!(is_checked("app/A.php"));
     assert!(!is_checked("vendor/a/b/C.php"));
     assert!(!is_checked("resources/views/a.blade.php"));
+    assert!(!is_checked(".phpstorm.meta.php"));
 }
 
 #[test]
@@ -448,4 +449,117 @@ fn projects_are_complete_only_with_their_dependencies() {
     std::os::unix::fs::symlink("/", vendor.join("linked")).unwrap();
     assert!(!is_complete(installed), "ほかの場所のパッケージ");
     fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn variables_without_a_value_are_reported() {
+    use Kind::UndefinedVariable as Undefined;
+    check(
+        "function f($a) { echo $a, $b; $c = 1; return \"$c {$d->x}\"; }",
+        &[(Undefined, "$b"), (Undefined, "$d")],
+    );
+    check(
+        "class A { public $p; function m() { return fn($x) => $x + $y + $this->p + $p; } }",
+        &[(Undefined, "$y"), (Undefined, "$p")],
+    );
+    check(
+        "$g = 1; function f() { $h = 1; return function ($a) use ($i) { return $g + $h + $i; }; }",
+        &[(Undefined, "$i"), (Undefined, "$g"), (Undefined, "$h")],
+    );
+    // 値で渡すと分かっている。
+    check(
+        "class A { function __construct(int $a) {} function m($a, &$b) {} }
+        function f(A $o, $n) { strlen($a); $o->m($b, $c); new A($d); $o->m(b: $e, a: $f); }",
+        &[
+            (Undefined, "$a"),
+            (Undefined, "$b"),
+            (Undefined, "$d"),
+            (Undefined, "$f"),
+        ],
+    );
+    check(
+        "function f() { while (true) { g($a); $b->c = 1; } } function g($x) {}",
+        &[(Undefined, "$a"), (Undefined, "$b")],
+    );
+    message(
+        "function f() { return $total; }",
+        "変数 `$total` に値を入れている所がありません",
+    );
+}
+
+#[test]
+fn variables_that_may_have_a_value_are_left_alone() {
+    // 後ろか、条件の中で入れる。
+    silent("function f($a) { if ($a) { $b = 1; } while ($a) { echo $c; $c = 1; } return $b; }");
+    silent(
+        "function f($l) { [$a, 'k' => [$b]] = $l; list(, $c) = $l; $d[] = 1; $e['x']['y'] = 1;
+        foreach ($l as $k => [$v]) {} foreach ($l as &$r) {} $n++; $s .= 'a'; $q ??= 1;
+        try {} catch (Exception $x) {} static $t, $u = 1; global $w; $z = &$y;
+        return [$a, $b, $c, $d, $e, $k, $v, $r, $n, $s, $q, $x, $t, $u, $w, $y, $z]; }",
+    );
+    // なくてもよいと分かって読む。
+    silent(
+        "function f() { if (isset($a, $b['x']) || empty($c)) { echo $a, $b, $c; }
+        echo $d ?? 1, @$e; unset($i); }",
+    );
+    // 参照で渡すか、受け取るものが分からない。
+    silent(
+        "function f($o) { preg_match('/a/', 'a', $m); $o->x($n); $o($p); echo $m, $n, $p;
+        $q = [&$r]; echo $r; exec('a', $out[0]); echo $out; }",
+    );
+    // 名前の分からない変数ができる。
+    silent("function f($l) { extract($l); echo $a; }");
+    silent("function f() { include 'a.php'; echo $a; }");
+    silent("function f($n) { $$n = 1; echo $a; }");
+    silent("function f($s) { eval($s); echo $a; }");
+    // 関数の外と、PHP が入れるもの。
+    silent("echo $a; $f = fn() => $b; echo $b;");
+    silent("class A { function m() { echo $this::class, $_GET['a'], $GLOBALS['b']; } }");
+    silent(
+        "class A { public int $p { set { $this->p = $value; } } static $s; }
+        function f() { return A::$s; }",
+    );
+    silent("function f() { $g = function () use (&$a) { $a = 1; }; $g(); return $a; }");
+    silent("function f() { /** @var int $a */ return $a; }");
+}
+
+#[test]
+fn calls_without_enough_arguments_are_reported() {
+    use Kind::MissingArgument as Missing;
+    check(
+        "class A { function __construct(int $a) {} function m($a, $b = 1, ...$c) {}
+            static function s($a, $b) {} }
+        final class B extends A {}
+        function f($a, $b) {}
+        f(1); f(1, 2); new A; new A(); new B(1); (new B(1))->m(); A::s(1); A::s(b: 1); A::s(b: 1, a: 2);",
+        &[
+            (Missing, "f"),
+            (Missing, "A"),
+            (Missing, "A"),
+            (Missing, "m"),
+            (Missing, "s"),
+            (Missing, "s"),
+        ],
+    );
+    message(
+        "class A { function m($a, $b) {} } (new A)->m(1);",
+        "`A::m` に渡す引数 `$b` がありません",
+    );
+}
+
+#[test]
+fn calls_that_may_have_enough_arguments_are_left_alone() {
+    silent("function f($a, $b) {} f(...[1, 2]); f(1, ...[2]); $g = f(...);");
+    silent("function f(?int $a = null, ...$b) {} f();");
+    // 子クラスは、引数を省けるように変えている。
+    silent(
+        "class A { function m($a) {} } class B extends A { function m($a = 1) {} }
+        function f(A $a) { $a->m(); }",
+    );
+    // どちらの宣言が使われるか分からない。
+    silent("if (PHP_VERSION_ID > 80000) { function f() {} } else { function f($a) {} } f();");
+    // 標準の宣言には、省けるかの書き誤りがある。
+    silent("array_push(); new DateTimeZone;");
+    silent("function f($a) {} function g($a) {} if (function_exists('f')) { g(); }");
+    silent("function f($a) {} if (version_compare('1', '2', '>=')) { f(1); } else { f(); }");
 }

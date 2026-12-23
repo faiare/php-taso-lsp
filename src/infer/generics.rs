@@ -10,14 +10,15 @@
 
 use std::cell::RefCell;
 
-use mago_syntax::cst::{Argument, ArgumentList, Expression};
+use mago_syntax::cst::{Argument, ArgumentList, Expression, Instantiation};
 
-use super::Analyzer;
-use super::member::Member;
+use super::member::{Member, is_named};
+use super::{Analyzer, Received, Symbol};
 use crate::index::{
     Arguments, Assert, Class, ClassKind, Function, Index, Parameter, Template, is_traversable,
 };
 use crate::names::text;
+use crate::parse::TextRange;
 use crate::types::{Conditional, Type};
 
 /// `getIterator` をたどる深さ。自分自身を返すものなどで止まらないようにする。
@@ -343,6 +344,26 @@ impl<'a> Analyzer<'a> {
             ..assert.clone()
         });
         asserts.collect()
+    }
+
+    /// `new` の引数を受け取るコンストラクターを知らせる。
+    pub(super) fn receive_new(&mut self, new: &Instantiation, class: &Type) {
+        let Type::Class { name, .. } = class else {
+            return;
+        };
+        if let Some(found) = self.index.method(name, "__construct") {
+            let list = new.argument_list.as_ref();
+            self.observer.received(Received {
+                range: TextRange::of(new.class),
+                arguments: list.map_or(&[], |list| list.arguments.as_slice()),
+                called: &Symbol::Method {
+                    class: found.owner.name.clone(),
+                    name: found.member.name.clone(),
+                },
+                parameters: &found.member.parameters,
+                is_exact: is_named(new.class),
+            });
+        }
     }
 
     /// `new` で作ったもの。クラスの型引数を、コンストラクターの引数から決める。

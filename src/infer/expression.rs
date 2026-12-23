@@ -90,6 +90,7 @@ impl Analyzer<'_> {
             }
             Expression::Instantiation(new) => {
                 let class = self.instantiated(new.class);
+                self.receive_new(new, &class);
                 self.constructed(class, new.argument_list.as_ref())
             }
             Expression::AnonymousClass(class) => {

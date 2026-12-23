@@ -10,7 +10,7 @@ use mago_syntax::cst::{
 use super::functions::Arguments;
 use super::generics::{Receiver, Signature};
 use super::narrow::{Assertion, PROPERTY};
-use super::{Absent, Analyzer, Symbol};
+use super::{Absent, Analyzer, Received, Symbol};
 use crate::index::{Class, ClassKind, Found, MemberKind, Parameter};
 use crate::names::{text, variable_name, written};
 use crate::parse::TextRange;
@@ -85,6 +85,7 @@ impl<'a> Analyzer<'a> {
                     reference = self.builtin_reference(name, &arguments);
                     assertions.extend(self.builtin_assertion(name, &arguments));
                 }
+                self.receive(TextRange::of(name), list, &member, true);
                 self.pass_references(list, &member, reference.as_ref());
                 return (returned, assertions);
             }
@@ -110,6 +111,13 @@ impl<'a> Analyzer<'a> {
         let (arguments, returned) = self.apply(list, &member);
         let made = self.framework.returned(called, &arguments);
         let returned = made.unwrap_or(returned);
+        let (selector, is_exact) = match call {
+            Call::StaticMethod(call) => (&call.method, is_named(call.class)),
+            Call::Method(call) => (&call.method, false),
+            Call::NullSafeMethod(call) => (&call.method, false),
+            Call::Function(_) => return (returned, Vec::new()),
+        };
+        self.receive(TextRange::of(selector), list, &member, is_exact);
         self.pass_references(list, &member, None);
         if let Some(object) = null_safe_object {
             // 呼ばれないことがあるので、何も確かめたことにならない。
@@ -121,6 +129,18 @@ impl<'a> Analyzer<'a> {
         };
         let assertions = self.asserted(&member, object, list, &arguments);
         (returned, assertions)
+    }
+
+    fn receive(&mut self, range: TextRange, list: &ArgumentList, member: &Member, is_exact: bool) {
+        if let (Some(called), Some(signature)) = (&member.symbol, &member.signature) {
+            self.observer.received(Received {
+                range,
+                arguments: list.arguments.as_slice(),
+                called,
+                parameters: signature.parameters(),
+                is_exact,
+            });
+        }
     }
 
     /// `@phpstan-assert` などのうち、呼び出した側の変数で確かめられること。`object` は、メソッドを呼んだもの。
@@ -452,10 +472,7 @@ impl<'a> Analyzer<'a> {
                     return Type::ClassString(class.class_name().filter(|_| exact).cloned());
                 }
                 // `static::` と `$object::` は、子クラスの定数のことがある。
-                let exact = matches!(
-                    access.class,
-                    Expression::Identifier(_) | Expression::Self_(_) | Expression::Parent(_)
-                );
+                let exact = is_named(access.class);
                 let member = each_class(&class, &|class, object| {
                     let found = self.index.constant(class, &written)?;
                     let r#type = if exact {
@@ -510,6 +527,14 @@ impl From<Type> for Member<'_> {
             ..Self::default()
         }
     }
+}
+
+/// クラスを名前で書いているか。`static` は、子クラスのことがある。
+pub(super) fn is_named(class: &Expression) -> bool {
+    matches!(
+        class,
+        Expression::Identifier(_) | Expression::Self_(_) | Expression::Parent(_)
+    )
 }
 
 /// `object` のクラスのそれぞれで `find` を呼び、結果を合わせる。
