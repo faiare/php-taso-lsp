@@ -671,7 +671,27 @@ fn arguments_that_may_be_accepted_are_left_alone() {
         "class A { function m(int $a) {} } class B extends A { function m(int|array $a) {} }
         function f(A $a) { $a->m([]); }",
     );
+    silent(
+        "interface I { function m(int $a); } class A implements I { function m($b) {} }
+        function f(I $i) { $i->m([]); }",
+    );
     // 標準の関数は、null を警告だけで受け取る。`strtr` は、配列も受け取る。
     silent("strlen(null); strtr('a', ['a' => 'b']); random_int(PHP_INT_MIN, 0);");
     silent("function f(?parent $a = null) {} f(new Exception);");
+}
+
+/// 子クラスで上書きしても、同じ誤りになるなら知らせる。
+#[test]
+fn overrides_that_refuse_too_are_reported() {
+    check(
+        "interface I { function m(int $a, $b); }
+        class A implements I { function m(?int $a, $b, $c = 1) {} }
+        abstract class B implements I { function m(int|string $a, $b) {} }
+        function f(I $i) { $i->m([], 1); $i->m(1); $i->m('x', 1); }",
+        &[(Kind::ArgumentType, "[]"), (Kind::MissingArgument, "m")],
+    );
+    silent(
+        "interface I { function m($a); } class A implements I { function m($a = 1) {} }
+        function f(I $i) { $i->m(); }",
+    );
 }

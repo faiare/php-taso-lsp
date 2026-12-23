@@ -2,7 +2,7 @@
 
 use mago_syntax::cst::Argument;
 
-use crate::index::{Class, Index, Parameter};
+use crate::index::{Class, Function, Index, Parameter};
 use crate::infer::{Received, Symbol};
 use crate::names::text;
 
@@ -45,27 +45,40 @@ pub(super) fn pairs<'a>(
     })
 }
 
+/// `function` も、引数 `name` を省けないか。
+pub(super) fn requires(function: &Function, name: &str) -> bool {
+    let mut parameters = function.parameters.iter();
+    parameters.any(|parameter| *parameter.name == *name && is_required(parameter))
+}
+
 fn is_required(parameter: &Parameter) -> bool {
     parameter.default.is_none() && !parameter.variadic
 }
 
-/// 呼び出しが、必ずこの宣言に届くか。
+/// 呼び出しが、必ず誤りになるか。
 ///
-/// 子クラスは、引数を省けるようにも、ほかの型を受け取るようにも変えられる。
-pub(super) fn is_certain(index: &Index, called: &Symbol, is_exact: bool) -> bool {
+/// 子クラスは、引数を省けるようにも、ほかの型を受け取るようにも変えられる。上書きしたメソッドでも誤りになるかは、
+/// `refuses` が決める。
+pub(super) fn is_certain(
+    index: &Index,
+    called: &Symbol,
+    is_exact: bool,
+    refuses: impl Fn(&Class, &Function) -> bool,
+) -> bool {
     match called {
         Symbol::Function(name) => index.functions(name).count() == 1,
         Symbol::Method { class, name } => {
-            let overrides = |class: &Class| {
+            let accepts = |class: &Class| {
                 let mut methods = class.methods.iter();
-                methods.any(|method| method.name.eq_ignore_ascii_case(name))
+                methods
+                    .any(|method| method.name.eq_ignore_ascii_case(name) && !refuses(class, method))
             };
             index.classes(class).count() == 1
                 && (is_exact
                     || !index
                         .descendants(class)
                         .iter()
-                        .any(|(_, class)| overrides(class)))
+                        .any(|(_, class)| accepts(class)))
         }
         _ => false,
     }

@@ -185,14 +185,16 @@ impl<'a> Missing<'a> {
             !context.is_uncertain(call.range)
                 // 標準の宣言は、省ける引数を省けないと書いているものがある。
                 && !arguments::is_builtin(index, &call.called)
-                && arguments::is_certain(index, &call.called, call.is_exact)
+                && arguments::is_certain(index, &call.called, call.is_exact, |_, method| {
+                    arguments::requires(method, &call.argument)
+                })
         });
         let suspects = self.mismatches.found.iter().filter(|found| {
             !context.is_uncertain(found.call)
                 && !context.is_unstable(found.range)
                 // 入れた版に合わせて、渡すものを変えていることがある。
                 && !found.classes().any(|class| context.excuses(class))
-                && arguments::is_certain(index, &found.called, found.is_exact)
+                && self.mismatches.is_certain(found)
         });
         let suspects: HashSet<TextRange> = suspects.map(|found| found.range).collect();
         let mut rejected = Vec::new();
@@ -201,7 +203,9 @@ impl<'a> Missing<'a> {
             let mut proof = Mismatches::new(program, index);
             analyze_checked(program, index, &mut proof);
             rejected = proof.found;
-            rejected.retain(|found| suspects.contains(&found.range));
+            rejected.retain(|found| {
+                suspects.contains(&found.range) && self.mismatches.is_certain(found)
+            });
         }
         let found = certain.map(|call| Diagnostic {
             range: call.range,

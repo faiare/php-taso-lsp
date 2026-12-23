@@ -5,7 +5,7 @@
 use mago_syntax::cst::{Expression, Literal, Program, Statement};
 
 use super::{Diagnostic, Kind, arguments, is_made_by};
-use crate::index::{Class, ClassKind, Index};
+use crate::index::{Class, ClassKind, Index, Parameter};
 use crate::infer::{Observer, Received, Symbol};
 use crate::parse::TextRange;
 use crate::types::Type;
@@ -16,8 +16,8 @@ pub(super) struct Mismatch {
     pub range: TextRange,
     /// 呼んだ名前の範囲。
     pub call: TextRange,
-    pub called: Symbol,
-    pub is_exact: bool,
+    called: Symbol,
+    is_exact: bool,
     parameter: String,
     accepted: Type,
     given: Type,
@@ -44,7 +44,10 @@ impl Mismatch {
             kind: Kind::ArgumentType,
             message: format!(
                 "`{}` の引数 `${}` は `{}` なので、`{}` は渡せません",
-                self.called, self.parameter, self.accepted, self.given
+                self.called,
+                self.parameter,
+                self.accepted,
+                self.given.generalize()
             ),
         }
     }
@@ -70,24 +73,16 @@ impl<'a> Mismatches<'a> {
 
 impl Observer for Mismatches<'_> {
     fn received(&mut self, received: Received) {
-        let judge = Judge {
-            index: self.index,
-            is_strict: self.is_strict,
-        };
+        let owner = self.owner(received.called);
         for ((argument, parameter), given) in arguments::pairs(&received).zip(received.types) {
             let Some(parameter) = parameter.filter(|p| !p.by_reference) else {
-                continue;
-            };
-            let Some(accepted) = parameter.checked().filter(|_| given.is_defined()) else {
                 continue;
             };
             if *given == Type::Null && arguments::is_builtin(self.index, received.called) {
                 // 標準の関数は、警告だけで受け取る。
                 continue;
             }
-            let owner = self.owner(received.called);
-            let accepted = accepted.bind(&owner, &owner);
-            if judge.rejects(&accepted, given) {
+            if let Some(accepted) = self.rejects(parameter, &owner, given) {
                 self.found.push(Mismatch {
                     range: TextRange::of(argument.value()),
                     call: received.range,
@@ -95,7 +90,7 @@ impl Observer for Mismatches<'_> {
                     is_exact: received.is_exact,
                     parameter: parameter.name.to_string(),
                     accepted: accepted.reduce(),
-                    given: given.generalize(),
+                    given: given.clone(),
                 });
             }
         }
@@ -103,14 +98,50 @@ impl Observer for Mismatches<'_> {
 }
 
 impl Mismatches<'_> {
-    /// 宣言の中の `self` の指すクラス。トレイトでは、使うクラスなので分からない。
+    /// 上書きしたメソッドが呼ばれても、拒まれるか。
+    pub(super) fn is_certain(&self, found: &Mismatch) -> bool {
+        arguments::is_certain(
+            self.index,
+            &found.called,
+            found.is_exact,
+            |class, method| {
+                let mut parameters = method.parameters.iter();
+                let parameter = parameters.find(|parameter| *parameter.name == *found.parameter);
+                parameter.is_some_and(|parameter| {
+                    self.rejects(parameter, &bound(class), &found.given)
+                        .is_some()
+                })
+            },
+        )
+    }
+
+    /// `given` を必ず拒むなら、受け取る型。`owner` は、宣言の中の `self` の指すクラス。
+    fn rejects(&self, parameter: &Parameter, owner: &Type, given: &Type) -> Option<Type> {
+        if !given.is_defined() {
+            return None;
+        }
+        let judge = Judge {
+            index: self.index,
+            is_strict: self.is_strict,
+        };
+        let accepted = parameter.checked()?.bind(owner, owner);
+        judge.rejects(&accepted, given).then_some(accepted)
+    }
+
     fn owner(&self, called: &Symbol) -> Type {
         let Symbol::Method { class, .. } = called else {
             return Type::Missing;
         };
-        let class = self.index.class(class);
-        let class = class.filter(|class| class.kind != ClassKind::Trait);
-        class.map_or(Type::Missing, |class| Type::class(&class.name))
+        self.index.class(class).map_or(Type::Missing, bound)
+    }
+}
+
+/// `class` の中の `self` の指すクラス。トレイトでは、使うクラスなので分からない。
+fn bound(class: &Class) -> Type {
+    if class.kind == ClassKind::Trait {
+        Type::Missing
+    } else {
+        Type::class(&class.name)
     }
 }
 
