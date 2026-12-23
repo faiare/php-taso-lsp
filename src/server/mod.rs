@@ -39,9 +39,9 @@ use lsp_types::request::{
 use lsp_types::{
     CompletionOptions, DiagnosticOptions, DiagnosticServerCapabilities,
     DidChangeWatchedFilesRegistrationOptions, FileSystemWatcher, GlobPattern,
-    HoverProviderCapability, InitializeParams, InitializeResult, MessageType, NumberOrString,
-    OneOf, Position, ProgressParams, ProgressParamsValue, Registration, RegistrationParams,
-    RenameOptions, ServerCapabilities, ServerInfo, ShowMessageParams, SignatureHelpOptions,
+    HoverProviderCapability, InitializeResult, MessageType, NumberOrString, OneOf, Position,
+    ProgressParams, ProgressParamsValue, Registration, RegistrationParams, RenameOptions,
+    ServerCapabilities, ServerInfo, ShowMessageParams, SignatureHelpOptions,
     TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind,
     TextDocumentSyncOptions, Uri, VersionedTextDocumentIdentifier, WatchKind, WorkDoneProgress,
     WorkDoneProgressBegin, WorkDoneProgressCreateParams, WorkDoneProgressEnd,
@@ -151,10 +151,10 @@ fn serve(
     incoming: &Receiver<Event>,
     outgoing: Sender<Message>,
 ) -> io::Result<ExitCode> {
-    let Some((id, params, refreshes)) = await_initialize(incoming, &outgoing) else {
+    let Some((id, params)) = await_initialize(incoming, &outgoing) else {
         return Ok(ExitCode::FAILURE);
     };
-    let mut server = Server::new(&params, refreshes, events, outgoing)?;
+    let mut server = Server::new(&params, events, outgoing)?;
     let result = serde_json::to_value(server.initialize_result())?;
     server.respond(id, Ok(result));
     server.start_indexing();
@@ -166,21 +166,22 @@ fn serve(
     Ok(ExitCode::FAILURE)
 }
 
-/// `initialize` を待つ。その前に終わったら `None`。診断を尋ね直すように頼めるかも返す。
+/// `initialize` を待つ。その前に終わったら `None`。
+///
+/// パラメーターは、届いたままの形で返す。`lsp-types` は 3.17 までで、3.18 の値を断ってしまう。使わない
+/// 項目のために話を始められなくならないよう、要るものだけを読む。
 fn await_initialize(
     incoming: &Receiver<Event>,
     outgoing: &Sender<Message>,
-) -> Option<(RequestId, InitializeParams, bool)> {
+) -> Option<(RequestId, Value)> {
     for event in incoming {
         let (id, code, message) = match event {
             Event::Message(Message::Request(request)) if request.method == Initialize::METHOD => {
-                // `lsp-types` は、仕様の `diagnostics` を `diagnostic` という名前で読む。
-                let workspace = &request.params["capabilities"]["workspace"];
-                let refreshes = workspace["diagnostics"]["refreshSupport"] == true;
-                match serde_json::from_value(request.params) {
-                    Ok(params) => return Some((request.id, params, refreshes)),
-                    Err(error) => (request.id, ErrorCode::InvalidParams, error.to_string()),
+                if request.params["capabilities"].is_object() {
+                    return Some((request.id, request.params));
                 }
+                let message = "capabilities がない".into();
+                (request.id, ErrorCode::InvalidParams, message)
             }
             Event::Message(Message::Request(request)) => (
                 request.id,
@@ -200,14 +201,10 @@ fn await_initialize(
 /// 索引を作るディレクトリ。最初の作業フォルダーで、なければ `rootUri`。
 ///
 /// どちらもなければ、どこかを推測せず、開いたファイルだけを扱う。
-#[allow(deprecated)] // `rootUri` しか送らない相手のため。
-fn root(params: &InitializeParams) -> Option<PathBuf> {
-    let folder = params
-        .workspace_folders
-        .as_ref()
-        .and_then(|folders| folders.first());
-    let uri = folder.map_or(params.root_uri.as_ref(), |folder| Some(&folder.uri));
-    uri::to_path(uri?)
+fn root(params: &Value) -> Option<PathBuf> {
+    let folder = &params["workspaceFolders"][0]["uri"];
+    let uri = folder.as_str().or(params["rootUri"].as_str())?;
+    uri::to_path(&uri.parse().ok()?)
 }
 
 /// まだ応えていない要求。
@@ -276,17 +273,11 @@ struct Server {
 }
 
 impl Server {
-    fn new(
-        params: &InitializeParams,
-        refreshes: bool,
-        events: Sender<Event>,
-        outgoing: Sender<Message>,
-    ) -> io::Result<Self> {
-        let window = params.capabilities.window.as_ref();
-        let workspace = params.capabilities.workspace.as_ref();
-        let watched = workspace.and_then(|workspace| workspace.did_change_watched_files.as_ref());
+    fn new(params: &Value, events: Sender<Event>, outgoing: Sender<Message>) -> io::Result<Self> {
+        let capabilities = &params["capabilities"];
+        let workspace = &capabilities["workspace"];
         Ok(Self {
-            client: Client::new(&params.capabilities),
+            client: Client::new(capabilities),
             events,
             outgoing,
             responders: pool("responder", RESPONDERS)?,
@@ -304,14 +295,10 @@ impl Server {
             applied: 0,
             reading: None,
             changed: Vec::new(),
-            registers_watchers: watched
-                .and_then(|watched| watched.dynamic_registration)
-                .unwrap_or_default(),
-            shows_progress: window
-                .and_then(|window| window.work_done_progress)
-                .unwrap_or_default(),
+            registers_watchers: workspace["didChangeWatchedFiles"]["dynamicRegistration"] == true,
+            shows_progress: capabilities["window"]["workDoneProgress"] == true,
             reporting: Reporting::Off,
-            refreshing: if refreshes {
+            refreshing: if workspace["diagnostics"]["refreshSupport"] == true {
                 Refreshing::Idle
             } else {
                 Refreshing::Off
@@ -447,12 +434,12 @@ impl Server {
             SignatureHelpRequest::METHOD => params::<SignatureHelpRequest>(request.params)
                 .map(|params| (Kind::Signature, params.text_document_position_params)),
             ResolveCompletionItem::METHOD => {
-                match params::<ResolveCompletionItem>(request.params) {
-                    Ok(item) => {
-                        let kind = Kind::Resolve(Box::new(item));
-                        self.start(id, kind, PathBuf::new(), Position::default());
-                    }
-                    Err(error) => self.respond(id, Err(error)),
+                let item = request.params;
+                if item["label"].is_string() {
+                    self.start(id, Kind::Resolve(item), PathBuf::new(), Position::default());
+                } else {
+                    let error = error(ErrorCode::InvalidParams, "label がない");
+                    self.respond(id, Err(error));
                 }
                 return;
             }
@@ -477,6 +464,10 @@ impl Server {
                 }
                 return;
             }
+            Initialize::METHOD => Err(error(
+                ErrorCode::InvalidRequest,
+                "initialize は 1 度だけ送れる",
+            )),
             Shutdown::METHOD => {
                 self.shut_down = true;
                 return self.respond(id, Ok(Value::Null));
@@ -1011,7 +1002,7 @@ mod tests {
 
     #[test]
     fn the_root_is_the_first_folder_or_the_root_uri() {
-        let root = |params: Value| super::root(&serde_json::from_value(params).unwrap());
+        let root = |params: Value| super::root(&params);
         let capabilities = serde_json::json!({});
         let folders = serde_json::json!([
             {"uri": "file:///a", "name": "a"}, {"uri": "file:///b", "name": "b"}

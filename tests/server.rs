@@ -1,14 +1,11 @@
 //! 実際の実行ファイルを起動し、標準入出力で話して確かめる。
 
 use std::collections::{BTreeSet, HashMap};
-use std::fmt::Write as _;
-use std::io::{BufReader, Read as _, Write as _};
+use std::fs;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{Receiver, channel};
-use std::time::Duration;
-use std::{fs, thread};
 
 use mago_allocator::LocalArena;
 use php_taso_lsp::index::Index;
@@ -19,271 +16,19 @@ use php_taso_lsp::references::{Location, Project, find};
 use serde_json::{Value, json};
 
 use annotations::{SAMPLES, annotations};
+use client::{Client, at, place, project, uri, write_file};
 use symbol::parse_symbol;
 
 #[allow(dead_code, reason = "一部の項目だけを使う")]
 mod annotations;
+#[allow(dead_code, reason = "一部の項目だけを使う")]
+mod client;
 #[path = "annotations/symbol.rs"]
 mod symbol;
 
 const REQUEST_CANCELLED: i64 = -32800;
 const CONTENT_MODIFIED: i64 = -32801;
 const REQUEST_FAILED: i64 = -32803;
-
-/// 言語サーバーの相手。
-struct Client {
-    process: Child,
-    input: ChildStdin,
-    incoming: Receiver<Value>,
-    /// 応答を待つ間に届いた、ほかのメッセージ。
-    others: Vec<Value>,
-    last_id: i64,
-}
-
-impl Client {
-    fn start() -> Self {
-        let mut process = Command::new(env!("CARGO_BIN_EXE_php-taso-lsp"))
-            // 配布したときと同じスタックの大きさで試す（`.cargo/config.toml`）。
-            .env_remove("RUST_MIN_STACK")
-            // 標準の宣言のファイルを、利用者の一時ディレクトリに置かない。
-            .env("TMPDIR", env!("CARGO_TARGET_TMPDIR"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let input = process.stdin.take().unwrap();
-        let mut output = BufReader::new(process.stdout.take().unwrap());
-        let (sender, incoming) = channel();
-        thread::spawn(move || {
-            while let Some(message) = read(&mut output) {
-                if sender.send(message).is_err() {
-                    break;
-                }
-            }
-        });
-        Self {
-            process,
-            input,
-            incoming,
-            others: Vec::new(),
-            last_id: 0,
-        }
-    }
-
-    /// `root` を開いて、`initialize` を済ませる。
-    fn open(root: &Path, capabilities: &Value) -> Self {
-        let mut client = Self::start();
-        client.initialize(root, capabilities);
-        client
-    }
-
-    fn initialize(&mut self, root: &Path, capabilities: &Value) -> Value {
-        let result = self.request(
-            "initialize",
-            &json!({
-                "processId": null,
-                "rootUri": uri(root),
-                "workspaceFolders": [{"uri": uri(root), "name": "test"}],
-                "capabilities": capabilities,
-            }),
-        );
-        self.notify("initialized", &json!({}));
-        result
-    }
-
-    fn write(&mut self, body: &str) {
-        write!(self.input, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-        self.input.flush().unwrap();
-    }
-
-    fn notify(&mut self, method: &str, params: &Value) {
-        self.write(&json!({"jsonrpc": "2.0", "method": method, "params": params}).to_string());
-    }
-
-    /// 要求を送り、番号を返す。
-    fn send(&mut self, method: &str, params: &Value) -> i64 {
-        self.last_id += 1;
-        let id = self.last_id;
-        self.write(
-            &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string(),
-        );
-        id
-    }
-
-    fn receive(&mut self) -> Value {
-        self.incoming
-            .recv_timeout(Duration::from_secs(60))
-            .expect("サーバーが応えない")
-    }
-
-    /// `id` への応答の全体。
-    fn response(&mut self, id: i64) -> Value {
-        let is_answer = |message: &Value| message["id"] == id && message.get("method").is_none();
-        // 後に送った要求の答えが、先に届いていることがある。
-        if let Some(at) = self.others.iter().position(is_answer) {
-            return self.others.remove(at);
-        }
-        loop {
-            let message = self.receive();
-            if is_answer(&message) {
-                return message;
-            }
-            self.others.push(message);
-        }
-    }
-
-    fn request(&mut self, method: &str, params: &Value) -> Value {
-        let id = self.send(method, params);
-        let response = self.response(id);
-        assert!(response.get("error").is_none(), "{method}: {response}");
-        response["result"].clone()
-    }
-
-    fn did_open(&mut self, path: &Path, text: &str) {
-        self.notify(
-            "textDocument/didOpen",
-            &json!({"textDocument": {
-                "uri": uri(path), "languageId": "php", "version": 1, "text": text
-            }}),
-        );
-    }
-
-    fn did_change(&mut self, path: &Path, changes: &Value) {
-        self.notify(
-            "textDocument/didChange",
-            &json!({
-                "textDocument": {"uri": uri(path), "version": 2},
-                "contentChanges": changes,
-            }),
-        );
-    }
-
-    fn did_close(&mut self, path: &Path) {
-        self.notify(
-            "textDocument/didClose",
-            &json!({"textDocument": {"uri": uri(path)}}),
-        );
-    }
-
-    /// `kind` は、作成が 1、変更が 2、削除が 3。
-    fn file_changed(&mut self, path: &Path, kind: u32) {
-        self.notify(
-            "workspace/didChangeWatchedFiles",
-            &json!({"changes": [{"uri": uri(path), "type": kind}]}),
-        );
-    }
-
-    fn definition(&mut self, path: &Path, (line, column): (usize, usize)) -> Value {
-        self.request("textDocument/definition", &at(path, line, column))
-    }
-
-    /// 定義の、ファイルの名前と行。
-    fn defined(&mut self, path: &Path, place: (usize, usize)) -> Vec<(String, u64)> {
-        let found = self.definition(path, place);
-        let mut places: Vec<_> = found
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|location| {
-                let uri = location["uri"].as_str().unwrap();
-                let name = uri.rsplit('/').next().unwrap().to_owned();
-                (name, location["range"]["start"]["line"].as_u64().unwrap())
-            })
-            .collect();
-        places.sort();
-        places
-    }
-
-    /// ホバーの文。なければ空。
-    fn hover(&mut self, path: &Path, (line, column): (usize, usize)) -> String {
-        let hover = self.request("textDocument/hover", &at(path, line, column));
-        hover["contents"]["value"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned()
-    }
-
-    fn exit_code(&mut self) -> Option<i32> {
-        for _ in 0..500 {
-            if let Some(status) = self.process.try_wait().unwrap() {
-                return status.code();
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        panic!("サーバーが終わらない");
-    }
-}
-
-impl Drop for Client {
-    fn drop(&mut self) {
-        self.process.kill().ok();
-        self.process.wait().ok();
-    }
-}
-
-fn read(output: &mut impl std::io::BufRead) -> Option<Value> {
-    let mut length = 0;
-    loop {
-        let mut line = String::new();
-        if output.read_line(&mut line).ok()? == 0 {
-            return None;
-        }
-        match line.trim_end() {
-            "" => break,
-            header => length = header.strip_prefix("Content-Length: ")?.parse().ok()?,
-        }
-    }
-    let mut body = vec![0; length];
-    output.read_exact(&mut body).ok()?;
-    serde_json::from_slice(&body).ok()
-}
-
-/// Taso Code と同じ書き方の URI。
-fn uri(path: &Path) -> String {
-    let mut uri = String::from("file://");
-    for byte in path.to_str().unwrap().bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
-            uri.push(char::from(byte));
-        } else {
-            write!(uri, "%{byte:02X}").unwrap();
-        }
-    }
-    uri
-}
-
-fn at(path: &Path, line: usize, column: usize) -> Value {
-    json!({
-        "textDocument": {"uri": uri(path)},
-        "position": {"line": line, "character": column},
-    })
-}
-
-/// `text` の中の `needle` の先頭（ASCII だけの行で使う）。
-fn place(text: &str, needle: &str) -> (usize, usize) {
-    let offset = text.find(needle).unwrap_or_else(|| panic!("{needle}"));
-    let before = &text[..offset];
-    let line = before.matches('\n').count();
-    (line, offset - before.rfind('\n').map_or(0, |at| at + 1))
-}
-
-/// `files` だけのプロジェクト。
-fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("server")
-        .join(name);
-    fs::remove_dir_all(&root).ok();
-    fs::create_dir_all(&root).unwrap();
-    for (name, text) in files {
-        write_file(&root.join(name), text);
-    }
-    root
-}
-
-fn write_file(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-}
 
 fn laravel() -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/laravel");
@@ -947,17 +692,19 @@ fn signatures_come_with_the_items_when_detail_is_not_resolved() {
     };
     let send = "App\\Base::send(string $to, int ...$times): array<int,string>";
     let wrap = "function App\\wrap(string $text, int $width): string";
-    // 説明だけを後から受け取る相手にも、最初から付ける。
+    // 説明だけを後から受け取る相手には、プロパティなどの `detail` も最初から付ける。
     let documentation = json!({"textDocument": {"completion": {"completionItem": {
         "resolveSupport": {"properties": ["documentation"]},
     }}}});
-    for capabilities in [json!({}), documentation] {
+    for (capabilities, is_final) in [(json!({}), false), (documentation, true)] {
         let [members, functions] = details(capabilities);
         let method = members.iter().find(|(label, ..)| label == "send").unwrap();
         assert_eq!(method.1.as_deref(), Some(send));
         assert_eq!(method.1, method.2);
         let property = members.iter().find(|(label, ..)| label == "size").unwrap();
-        assert_eq!(property.1, None);
+        let size = Some("App\\Base::$size: int");
+        assert_eq!(property.1.as_deref(), size.filter(|_| is_final));
+        assert_eq!(property.2.as_deref(), size);
         let function = functions.iter().find(|(label, ..)| label == "wrap");
         let function = function.unwrap();
         assert_eq!(function.1.as_deref(), Some(wrap));
@@ -2514,7 +2261,10 @@ fn diagnostics_are_described() {
             ("src/A.php", text),
         ],
     );
-    let mut client = Client::open(&root, &json!({}));
+    let mut client = Client::open(
+        &root,
+        &json!({"textDocument": {"diagnostic": {"tagSupport": {"valueSet": [1, 2]}}}}),
+    );
     let params = json!({"textDocument": {"uri": uri(&root.join("src/A.php"))}});
     let report = client.request("textDocument/diagnostic", &params);
     let range = |start: usize, end: usize| {

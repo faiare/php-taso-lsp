@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use lsp_server::ResponseError;
 use lsp_types::{
-    ClientCapabilities, CompletionItem, Hover, HoverContents, Location, LocationLink,
-    MarkupContent, MarkupKind, Position, ResourceOperationKind, Uri,
+    DiagnosticTag, Hover, HoverContents, Location, LocationLink, MarkupContent, MarkupKind,
+    Position, Uri,
 };
 use mago_allocator::LocalArena;
 use mago_syntax::cst::Program;
@@ -88,8 +88,17 @@ pub struct Client {
     pub encoding: Encoding,
     links: bool,
     markdown: bool,
-    /// 候補の `detail` を、`completionItem/resolve` で受け取る。
+    /// 候補の説明を Markdown で受け取る。
+    pub markdown_documentation: bool,
+    /// 候補の `detail` を `completionItem/resolve` で受け取ると、はっきり宣言している。
     pub resolves_detail: bool,
+    /// `completionItem/resolve` で足してよいもの。何も宣言していない相手には、どちらも足せる。
+    pub accepts_late_detail: bool,
+    pub accepts_late_documentation: bool,
+    /// `Reference` より後に加わった候補の種類を知っている。
+    pub knows_every_kind: bool,
+    /// 診断の、要らないコードの印を受け取る。
+    pub unnecessary_tag: bool,
     /// `prepareRename` を使う。
     pub prepares_rename: bool,
     /// 編集を `documentChanges` で受け取る。
@@ -99,44 +108,47 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(capabilities: &ClientCapabilities) -> Self {
-        let accepted = capabilities
-            .general
-            .as_ref()
-            .and_then(|general| general.position_encodings.as_deref());
-        let document = capabilities.text_document.as_ref();
-        let links = document
-            .and_then(|document| document.definition?.link_support)
-            .unwrap_or_default();
-        let markdown = document
-            .and_then(|document| document.hover.as_ref()?.content_format.as_ref())
-            .is_some_and(|formats| formats.contains(&MarkupKind::Markdown));
-        let resolves_detail = document
-            .and_then(|document| document.completion.as_ref()?.completion_item.as_ref())
-            .and_then(|item| item.resolve_support.as_ref())
-            .is_some_and(|support| support.properties.iter().any(|name| name == "detail"));
-        let prepares_rename = document
-            .and_then(|document| document.rename.as_ref()?.prepare_support)
-            .unwrap_or_default();
-        let workspace = capabilities.workspace.as_ref();
-        let edit = workspace.and_then(|workspace| workspace.workspace_edit.as_ref());
-        let document_changes = edit
-            .and_then(|edit| edit.document_changes)
-            .unwrap_or_default();
-        let renames_files = edit
-            .and_then(|edit| edit.resource_operations.as_ref())
-            .is_some_and(|operations| operations.contains(&ResourceOperationKind::Rename));
+    /// `capabilities` は、相手の宣言した機能の、届いたままの形。
+    pub fn new(capabilities: &Value) -> Self {
+        let document = &capabilities["textDocument"];
+        let completion = &document["completion"];
+        let item = &completion["completionItem"];
+        let resolved = item["resolveSupport"]["properties"].as_array();
+        let resolves = |name| resolved.map(|names| names.contains(&json!(name)));
+        // 3.18 は `diagnostic` の下にも書く。3.17 は `publishDiagnostics` の下だけ。
+        let unnecessary_tag = ["diagnostic", "publishDiagnostics"].iter().any(|feature| {
+            let tags = &document[feature]["tagSupport"]["valueSet"];
+            includes(tags, &json!(DiagnosticTag::UNNECESSARY))
+        });
+        let edit = &capabilities["workspace"]["workspaceEdit"];
+        let document_changes = edit["documentChanges"] == true;
         Self {
-            encoding: Encoding::choose(accepted.unwrap_or_default()),
-            links,
-            markdown,
-            resolves_detail,
-            prepares_rename,
+            encoding: Encoding::choose(&capabilities["general"]["positionEncodings"]),
+            links: document["definition"]["linkSupport"] == true,
+            markdown: prefers_markdown(&document["hover"]["contentFormat"]),
+            markdown_documentation: prefers_markdown(&item["documentationFormat"]),
+            resolves_detail: resolves("detail") == Some(true),
+            accepts_late_detail: resolves("detail") != Some(false),
+            accepts_late_documentation: resolves("documentation") != Some(false),
+            knows_every_kind: completion["completionItemKind"]["valueSet"].is_array(),
+            unnecessary_tag,
+            prepares_rename: document["rename"]["prepareSupport"] == true,
             document_changes,
             // 名前の変更は `documentChanges` にしか書けない。
-            renames_files: document_changes && renames_files,
+            renames_files: document_changes
+                && includes(&edit["resourceOperations"], &json!("rename")),
         }
     }
+}
+
+/// 配列 `list` に `value` があるか。
+pub fn includes(list: &Value, value: &Value) -> bool {
+    list.as_array().is_some_and(|list| list.contains(value))
+}
+
+/// 形式は、相手の望む順に並んでいる。
+fn prefers_markdown(formats: &Value) -> bool {
+    formats[0] == "markdown"
 }
 
 #[derive(Clone)]
@@ -158,7 +170,7 @@ pub enum Kind {
     /// ファイル全体の誤り。位置は使わない。
     Diagnostics,
     /// 候補に説明を足す。位置は使わない。
-    Resolve(Box<CompletionItem>),
+    Resolve(Value),
     /// 移すファイルの、前と後のパス。位置は使わない。
     WillRename(Vec<(PathBuf, PathBuf)>),
 }
@@ -208,12 +220,12 @@ impl Query {
         let proceed = || (!cancelled.load(Ordering::Relaxed)).then_some(());
         proceed()?;
         if let Kind::Resolve(item) = &self.kind {
-            let item = CompletionItem::clone(item);
-            let value = completion::resolve(snapshot, item, client.markdown);
+            let item = item.clone();
+            let value = completion::resolve(snapshot, item, client);
             return Some(Ok(value.into()));
         }
         if matches!(self.kind, Kind::Diagnostics) {
-            let report = diagnostics::report(snapshot, &self.path, client.encoding);
+            let report = diagnostics::report(snapshot, &self.path, client);
             return Some(Ok(report.into()));
         }
         let read = |path: &Path| snapshot.source(path).map(Cow::into_owned);
@@ -607,7 +619,7 @@ mod tests {
             path: "/none.php".into(),
             position: Position::default(),
         };
-        let client = Client::new(&ClientCapabilities::default());
+        let client = Client::new(&Value::Null);
         let answer =
             |cancelled| query.answer(&Snapshot::default(), client, &AtomicBool::new(cancelled));
         assert!(answer(true).is_none());
