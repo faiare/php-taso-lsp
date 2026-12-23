@@ -96,7 +96,11 @@ impl Analyzer<'_> {
                 if let Some(arguments) = &class.argument_list {
                     self.partial_arguments(arguments);
                 }
-                self.class_like("class@anonymous", class.members.as_slice());
+                self.class_like(
+                    "class@anonymous",
+                    class.attribute_lists.as_slice(),
+                    class.members.as_slice(),
+                );
                 // 親やインターフェースの型とすると、ここで宣言したメンバーを取り違える。
                 Type::Object
             }

@@ -35,6 +35,8 @@ lsp-server = "0.10"
 lsp-types = "0.97"
 serde_json = "1"
 serde = { version = "1.0", features = ["derive", "rc"] }
+# 標準の宣言のソースを展開する。依存は adler2 だけ。
+miniz_oxide = "0.9"
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 
 # 構文解析は、最適化しないとテストが遅い。

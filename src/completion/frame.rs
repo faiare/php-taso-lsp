@@ -463,7 +463,8 @@ impl<'a> Frames<'a> {
         let mut closers = String::new();
         // 内側の括弧を閉じた後に、外側の書きかけの文に要るもの。
         let mut rest = "";
-        for frame in self.inner_first() {
+        let mut frames = self.inner_first().peekable();
+        while let Some(frame) = frames.next() {
             closers += rest;
             let has = |kind| frame.head.iter().any(|token| token.kind == kind);
             let is_arrow = || {
@@ -498,7 +499,10 @@ impl<'a> Frames<'a> {
                 Around::Array => closers += "]",
                 Around::Attribute => {
                     closers += "]";
-                    rest = " function f() {}";
+                    rest = match frames.peek().map(|outer| outer.around) {
+                        Some(Around::Parameters { .. }) => " $_",
+                        _ => " function f() {}",
+                    };
                 }
                 Around::Foreach if !has(T::As) => {
                     closers += " as $_)";

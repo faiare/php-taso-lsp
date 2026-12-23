@@ -14,6 +14,7 @@ use mago_syntax::cst::{
     FunctionLikeReturnTypeHint, Literal, NamespaceBody, PartialArgument, Program, Property,
     Statement, TriviaKind,
 };
+use miniz_oxide::deflate::compress_to_vec;
 use php_taso_lsp::index::{Constant, FileSummary, Index, summarize};
 use php_taso_lsp::infer::{Observer, analyze};
 use php_taso_lsp::names::NameScope;
@@ -21,6 +22,9 @@ use php_taso_lsp::parse::{TextRange, parse};
 use php_taso_lsp::project::php_files;
 use php_taso_lsp::stubs::name_hash;
 use php_taso_lsp::types::Type;
+
+/// 圧縮の段階。最も小さくなるもの。
+const BEST: u8 = 10;
 
 /// 最新の PHP の版。
 const LATEST: Version = (8, 6);
@@ -101,21 +105,37 @@ const EXTENSIONS: [&str; 67] = [
 /// PHP の予約語と同じ名前に、元のデータが付けている印。
 const RESERVED: &[u8] = b"PS_UNRESERVE_PREFIX_";
 
+/// 書き換えに使い終えると、読む人には要らない属性の名前空間。
+const INTERNAL: &str = "JetBrains\\PhpStorm\\Internal\\";
+
 /// PHP にはない、元のデータの説明用のクラスの名前空間。
 const HELPERS: &str = "___PHPSTORM_HELPERS\\";
 
 type Version = (u32, u32);
 
+/// 保存する形にしたもの。
+pub struct Converted {
+    /// 要約（`src/stubs/php.postcard`）。
+    pub summary: Vec<u8>,
+    /// 読むためのソース（`src/stubs/sources.postcard`）。
+    pub sources: Vec<u8>,
+    /// 入れていない宣言の名前の表（`src/stubs/elsewhere.hashes`）。
+    pub elsewhere: Vec<u8>,
+}
+
 /// 元のデータ（`root`）を変換して、保存する形にする。
-pub fn convert(root: &Path) -> Vec<u8> {
+pub fn convert(root: &Path) -> Converted {
     let mut merged = FileSummary::default();
+    let mut sources = Vec::new();
     for extension in EXTENSIONS {
         for path in php_files(&root.join(extension)).unwrap() {
             let source = fs::read(&path).unwrap();
             let arena = LocalArena::new();
             let program = parse(&arena, &source);
             assert!(!program.has_errors(), "{path:?}: {:?}", program.errors);
-            let latest = latest(program);
+            let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+            let latest = noted(name, latest(program));
+            sources.push((name.to_owned(), compress_to_vec(&latest, BEST)));
             let program = parse(&arena, &latest);
             assert!(!program.has_errors(), "{path:?}: {:?}", program.errors);
             let summary = summarize(program);
@@ -138,13 +158,28 @@ pub fn convert(root: &Path) -> Vec<u8> {
         .constants
         .retain(|constant| seen.insert(constant.name.to_string()));
     evaluate_constants(&mut merged);
-    postcard::to_allocvec(&merged).unwrap()
+    let summary = postcard::to_allocvec(&merged).unwrap();
+    Converted {
+        elsewhere: elsewhere(root, &summary),
+        summary,
+        sources: postcard::to_allocvec(&sources).unwrap(),
+    }
 }
 
-/// `php`（[`convert`] の結果）にない宣言の名前の表（`stubs::is_known_elsewhere`）。
+/// 元のデータを書き換えたことを、先頭に記したソース（Apache-2.0 の 4 条 b）。
+fn noted(name: &str, source: Vec<u8>) -> Vec<u8> {
+    let (major, minor) = LATEST;
+    let rest = source.strip_prefix(b"<?php").unwrap();
+    let note = format!(
+        "<?php\n// {name} of jetbrains/phpstorm-stubs (Apache-2.0), modified by php-taso-lsp for PHP {major}.{minor}."
+    );
+    [note.as_bytes(), rest].concat()
+}
+
+/// 要約 `php` にない宣言の名前の表（`stubs::is_known_elsewhere`）。
 ///
 /// 入れていない拡張と、最新の版で消えたもの。拡張の名前空間は、`Swoole\\` のように、それだけでも入れる。
-pub fn elsewhere(root: &Path, php: &[u8]) -> Vec<u8> {
+fn elsewhere(root: &Path, php: &[u8]) -> Vec<u8> {
     let index = Index::with_php(postcard::from_bytes(php).unwrap());
     let mut names = BTreeSet::new();
     for path in php_files(root).unwrap() {
@@ -270,6 +305,7 @@ impl Rewriter<'_> {
                 if !self.removed(statement, attributes, names) {
                     let (parameters, hint) = (&function.parameter_list, &function.return_type_hint);
                     self.returned(attributes, parameters, hint.as_ref(), names);
+                    self.resolved(attributes, names);
                 }
                 return;
             }
@@ -284,6 +320,7 @@ impl Rewriter<'_> {
             _ => return,
         };
         if !self.removed(statement, attributes.as_slice(), names) {
+            self.resolved(attributes.as_slice(), names);
             for member in members {
                 self.member(member, names);
             }
@@ -303,6 +340,7 @@ impl Rewriter<'_> {
         if self.removed(member, attributes, names) {
             return;
         }
+        self.resolved(attributes, names);
         match member {
             ClassLikeMember::Method(method) => {
                 if method.name.value.starts_with(RESERVED) {
@@ -325,6 +363,19 @@ impl Rewriter<'_> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// 版の違いを表すだけの属性を消す。
+    fn resolved(&mut self, attributes: &[AttributeList], names: &NameScope) {
+        for list in attributes {
+            let mut names = list.attributes.iter().map(|a| names.class(&a.name));
+            if names.all(|name| name.starts_with(INTERNAL)) {
+                let mut range = range(list);
+                let rest = &self.program.source_text[range.end..];
+                range.end += rest.len() - rest.trim_ascii_start().len();
+                self.edits.push((range, String::new()));
+            }
         }
     }
 
