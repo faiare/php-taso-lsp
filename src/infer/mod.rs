@@ -650,6 +650,7 @@ impl Analyzer<'_> {
                     Some(known.clone()).filter(|known| !matches!(known, Type::Template(_)))
                 }
                 Type::StaticOf(_) => Some(class.clone()),
+                Type::Alias { class, name } => Some(self.index.alias(class, name)),
                 Type::Conditional(conditional) => {
                     let either = [&conditional.then, &conditional.otherwise];
                     Some(Type::known_union(either.map(|t| self.in_body(t))))

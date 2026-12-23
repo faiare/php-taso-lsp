@@ -76,7 +76,7 @@ pub enum Type {
     Intersection(Vec<Type>),
     /// docblock の型引数（`@template T` の `T`）。同じ名前のクラスとは別のもの。
     ///
-    /// これと、`TemplateClassString`・`StaticOf`・`Conditional` は、使う場所で決まるもの（[`Type::replaced`]）。
+    /// これと、`TemplateClassString`・`StaticOf`・`Conditional`・`Alias` は、使う場所で決まるもの（[`Type::replaced`]）。
     /// 索引の中だけにあり、推論した型には残さない。
     Template(Arc<str>),
     /// `class-string<T>` の `T`。
@@ -85,6 +85,11 @@ pub enum Type {
     StaticOf(Vec<Type>),
     /// `($x is A ? B : C)`。
     Conditional(Box<Conditional>),
+    /// `class` の docblock で宣言した別名（`@phpstan-import-type`）。
+    Alias {
+        class: Arc<str>,
+        name: Arc<str>,
+    },
     /// `iterable<K, V>`。
     TypedIterable {
         key: Option<Box<Type>>,
@@ -297,7 +302,8 @@ impl Type {
             Self::Template(_)
             | Self::TemplateClassString(_)
             | Self::StaticOf(_)
-            | Self::Conditional(_) => true,
+            | Self::Conditional(_)
+            | Self::Alias { .. } => true,
             Self::Class { arguments, .. } => any(arguments),
             Self::Closure {
                 parameters,
@@ -321,14 +327,16 @@ impl Type {
     #[must_use]
     pub fn is_open(&self) -> bool {
         match self {
-            Self::Template(_) | Self::StaticOf(_) | Self::Conditional(_) => true,
+            Self::Template(_) | Self::StaticOf(_) | Self::Conditional(_) | Self::Alias { .. } => {
+                true
+            }
             Self::Nullable(inner) => inner.is_open(),
             Self::Union(types) | Self::Intersection(types) => types.iter().any(Self::is_open),
             _ => false,
         }
     }
 
-    /// 使う場所で決まるもの（`Template`・`StaticOf`・`Conditional`）を `with` の答えに置き換える。`None` なら残す。
+    /// 使う場所で決まるもの（`Template`・`StaticOf`・`Conditional`・`Alias`）を `with` の答えに置き換える。`None` なら残す。
     ///
     /// 分からない部分（[`Type::Missing`]）は、含む側の形に合わせて除く。合併は、1 つでも分からなければ
     /// 全体が分からない。
@@ -341,7 +349,7 @@ impl Type {
             r#type.filter(Self::is_defined).map(Box::new)
         };
         match self {
-            Self::Template(_) => with(self).unwrap_or_else(|| self.clone()),
+            Self::Template(_) | Self::Alias { .. } => with(self).unwrap_or_else(|| self.clone()),
             Self::StaticOf(arguments) => {
                 with(self).unwrap_or_else(|| Self::StaticOf(all(arguments)))
             }
@@ -884,7 +892,7 @@ impl fmt::Display for Type {
             Self::Nullable(inner) => write!(f, "?{inner}"),
             Self::Union(types) => write_joined(f, types, "|"),
             Self::Intersection(types) => write_joined(f, types, "&"),
-            Self::Template(name) => f.write_str(name),
+            Self::Template(name) | Self::Alias { name, .. } => f.write_str(name),
             Self::TemplateClassString(name) => write!(f, "class-string<{name}>"),
             Self::StaticOf(arguments) => {
                 f.write_str("static<")?;

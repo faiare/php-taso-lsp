@@ -105,6 +105,7 @@ impl Context<'_, '_> {
             Type::Conditional(conditional) if self.inferred.is_some() => {
                 Some(self.decide(conditional))
             }
+            Type::Alias { class, name } => Some(self.analyzer.index.alias(class, name)),
             _ => None,
         }
     }
@@ -306,7 +307,13 @@ impl<'a> Analyzer<'a> {
             return class;
         };
         let accepted = index.constructor_types(declared, constructor.owner, constructor.member);
-        let accepted: Vec<_> = accepted.iter().map(|t| t.bind(&class, &class)).collect();
+        let accepted = accepted.iter().map(|t| {
+            t.bind(&class, &class).replaced(&|open| match open {
+                Type::Alias { class, name } => Some(index.alias(class, name)),
+                _ => None,
+            })
+        });
+        let accepted: Vec<_> = accepted.collect();
         let own = index.function_templates(None, constructor.member);
         let all: Vec<_> = templates.iter().chain(own).collect();
         let parameters = &constructor.member.parameters;
@@ -339,37 +346,25 @@ impl<'a> Analyzer<'a> {
             is_closure(arguments[at].value()).then(|| callable_parameters(accepted))?
         };
         // 後の引数から決まる型引数を受け取るクロージャは、後で評価する（`array_map` など）。
-        let mut waiting = Vec::new();
-        for (at, argument) in arguments.iter().enumerate() {
-            let expected = expected(at);
-            let is_open = expected.is_some_and(|t| t.iter().any(Type::has_placeholders));
+        let waits = |at: &usize| {
+            let is_open = expected(*at).is_some_and(|t| t.iter().any(Type::has_placeholders));
             let mut later = arguments[at + 1..].iter();
-            if is_open && later.any(|argument| !is_closure(argument.value())) {
-                waiting.push((at, argument, expected));
-                continue;
+            is_open && later.any(|argument| !is_closure(argument.value()))
+        };
+        let mut order: Vec<usize> = (0..arguments.len()).collect();
+        order.sort_by_key(waits);
+        for at in order {
+            if let Some(expected) = expected(at) {
+                let inferred = self.infer(
+                    &positions, &types, complete, parameters, accepted, templates,
+                );
+                let mut context = self.context(None, None);
+                context.templates = templates.to_vec();
+                context.inferred = Some(inferred);
+                let expected = expected.iter().map(|t| context.resolve(t)).collect();
+                self.expected = expected;
             }
-            types[at] = Some(self.argument(
-                argument,
-                expected,
-                &|this| {
-                    this.infer(
-                        &positions, &types, complete, parameters, accepted, templates,
-                    )
-                },
-                templates,
-            ));
-        }
-        for (at, argument, expected) in waiting {
-            types[at] = Some(self.argument(
-                argument,
-                expected,
-                &|this| {
-                    this.infer(
-                        &positions, &types, complete, parameters, accepted, templates,
-                    )
-                },
-                templates,
-            ));
+            types[at] = Some(self.expression(arguments[at].value()));
         }
         let inferred = self.infer(
             &positions, &types, complete, parameters, accepted, templates,
@@ -390,29 +385,7 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    /// 引数 1 つを評価する。クロージャには、受け取る値の型（`expected`）を教える。
-    fn argument(
-        &mut self,
-        argument: &Argument,
-        expected: Option<&[Type]>,
-        infer: &dyn Fn(&Self) -> Vec<Type>,
-        templates: &[&'a Template],
-    ) -> Type {
-        if let Some(expected) = expected {
-            let inferred = if expected.iter().any(Type::has_placeholders) {
-                infer(self)
-            } else {
-                Vec::new()
-            };
-            let mut context = self.context(None, None);
-            context.templates = templates.to_vec();
-            context.inferred = Some(inferred);
-            let expected = expected.iter().map(|t| context.resolve(t)).collect();
-            self.expected = expected;
-        }
-        self.expression(argument.value())
-    }
-
+    /// ここまでに評価した引数（`types`）から決まる、`templates` の型。
     fn infer(
         &self,
         positions: &[Option<usize>],

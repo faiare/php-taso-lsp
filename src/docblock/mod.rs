@@ -48,8 +48,10 @@ pub enum TagKind<'a> {
         name: Option<&'a str>,
         r#type: Option<TypeSyntax<'a>>,
     },
-    /// `@phpstan-import-type`。ほかのクラスの別名を、`name` で使う。
+    /// `@phpstan-import-type`。`class` の別名 `imported` を、`name` で使う。
     ImportType {
+        imported: Option<&'a str>,
+        class: Option<&'a str>,
         name: Option<&'a str>,
     },
     Assert {

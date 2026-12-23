@@ -1401,3 +1401,36 @@ fn members_of_a_union_keep_their_own_templates() {
         ],
     );
 }
+
+#[test]
+fn type_aliases_are_known_where_they_are_imported() {
+    check(
+        "class Book {}
+        /** @phpstan-type Row array{id: int, book: Book}
+          * @phpstan-type Rows Row[]
+          * @phpstan-import-type Again from User */
+        class Table {
+            /** @return Rows */ function rows() {}
+            /** @return Again */ function again() {}
+        }
+        /** @phpstan-import-type Rows from Table
+          * @phpstan-import-type Row from Table as Line
+          * @phpstan-import-type Gone from Table
+          * @phpstan-import-type Again from Table */
+        class User {
+            /** @param Line $line
+              * @param Gone $gone */
+            function run(array $line, $gone) { show($line, $gone); /** @var Rows $rows */ show($rows); }
+            /** @return Rows */ function rows() {}
+        }
+        show((new Table)->rows(), (new User)->rows(), (new Table)->again());",
+        &[
+            "array{id:int,book:Book}",
+            "<missing>",
+            "array{id:int,book:Book}[]",
+            "array{id:int,book:Book}[]",
+            "array{id:int,book:Book}[]",
+            "<missing>",
+        ],
+    );
+}

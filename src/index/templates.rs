@@ -70,6 +70,9 @@ fn is_class(r#type: &Type) -> bool {
     }
 }
 
+/// 別名が指す別名をたどる深さ。
+const MAX_ALIASES: usize = 8;
+
 /// `foreach` で回せる、PHP の標準のクラス。型引数は、キーと値の順。
 #[must_use]
 pub fn is_traversable(class: &str) -> bool {
@@ -94,6 +97,28 @@ impl Index {
     #[must_use]
     pub fn class_templates(&self, class: &str) -> &[Template] {
         self.class(class).map_or(&[], Class::templates)
+    }
+
+    /// `class` の docblock で宣言した別名の型。
+    #[must_use]
+    pub fn alias(&self, class: &str, name: &str) -> Type {
+        self.follow_alias(class, name, 0)
+    }
+
+    fn follow_alias(&self, class: &str, name: &str, depth: usize) -> Type {
+        let docs = self
+            .class(class)
+            .and_then(|class| class.documented.as_ref());
+        let mut aliases = docs.into_iter().flat_map(|docs| &docs.aliases);
+        let found = aliases.find(|(alias, _)| **alias == *name);
+        found.map_or(Type::Missing, |(_, r#type)| {
+            r#type.replaced(&|open| match open {
+                Type::Alias { class, name } if depth < MAX_ALIASES => {
+                    Some(self.follow_alias(class, name, depth + 1))
+                }
+                _ => Some(Type::Missing),
+            })
+        })
     }
 
     /// 関数かメソッドの型引数。メソッドになければ、docblock を継承する元のもの。

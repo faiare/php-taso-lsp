@@ -76,7 +76,7 @@ pub struct Class {
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClassDocs {
     pub templates: Vec<Template>,
-    /// `@phpstan-type` の別名。`@phpstan-import-type` で取り込んだものは、型が分からない。
+    /// `@phpstan-type` の別名。`@phpstan-import-type` で取り込んだものは [`Type::Alias`]。
     pub aliases: LocalNames,
     /// `@extends`・`@implements`・`@use` に書かれた、型引数の付いたクラス。
     pub ancestors: Vec<Type>,

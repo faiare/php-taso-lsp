@@ -650,16 +650,27 @@ fn class_docs(docblock: &Docblock, names: &NameScope) -> ClassDocs {
     };
     let mut aliases = Vec::new();
     for tag in tags(&docblock.text) {
-        if let TagKind::TypeAlias {
-            name: Some(name), ..
-        }
-        | TagKind::ImportType { name: Some(name) } = tag.kind
-        {
-            docs.aliases.push((name.into(), Type::Missing));
-            aliases.push(match tag.kind {
-                TagKind::TypeAlias { r#type, .. } => r#type,
-                _ => None,
-            });
+        match tag.kind {
+            TagKind::TypeAlias {
+                name: Some(name),
+                r#type,
+            } => {
+                docs.aliases.push((name.into(), Type::Missing));
+                aliases.push(r#type);
+            }
+            TagKind::ImportType {
+                imported: Some(imported),
+                class: Some(class),
+                name: Some(name),
+            } => {
+                let alias = Type::Alias {
+                    class: names.documented_class(class).into(),
+                    name: imported.into(),
+                };
+                docs.aliases.push((name.into(), alias));
+                aliases.push(None);
+            }
+            _ => {}
         }
     }
     // 前の別名は、後の別名の中で使える。
