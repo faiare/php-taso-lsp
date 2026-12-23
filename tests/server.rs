@@ -1849,3 +1849,26 @@ fn generated_classes_do_not_hide_the_real_ones() {
         [("Request.php".to_owned(), 2)]
     );
 }
+
+/// 大きなファイルの構文木に使ったメモリを、抱え続けない。
+#[cfg(target_os = "macos")]
+#[test]
+fn memory_of_large_files_is_returned() {
+    let widths = "1234=>1000,".repeat(100_000);
+    let font = format!("<?php $cw = array({widths});");
+    let names: Vec<_> = (0..12).map(|at| format!("font{at}.php")).collect();
+    let files: Vec<_> = names.iter().map(|name| (&**name, &*font)).collect();
+    let root = project("large", &files);
+    let mut client = Client::open(&root, &json!({}));
+    let path = root.join("a.php");
+    client.did_open(&path, "<?php\nclass A {}\nnew A;\n");
+    // 索引ができるまで待つ。
+    client.defined(&path, (2, 4));
+    let resident = Command::new("ps")
+        .args(["-o", "rss=", "-p", &client.process.id().to_string()])
+        .output()
+        .unwrap();
+    let resident = String::from_utf8(resident.stdout).unwrap();
+    let megabytes = resident.trim().parse::<u64>().unwrap() / 1024;
+    assert!(megabytes < 150, "{megabytes} MB");
+}
