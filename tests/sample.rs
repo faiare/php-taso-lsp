@@ -20,38 +20,14 @@ use annotations::{Annotation, SAMPLES, annotations};
 mod annotations;
 
 /// まだ直していない誤りと、その理由。直したら除く。
-const KNOWN_WRONG: [(&str, &str); 11] = [
-    (
-        "app/Services/PostPublisher.php:43 $item type: App\\Models\\Post",
-        "instanceof で抜けた後の、型の絞り込みがない",
-    ),
-    (
-        "src/Controller/BookController.php:56 $book type: App\\Entity\\Book",
-        "null のときだけ代入した後の、型の絞り込みがない",
-    ),
+const KNOWN_WRONG: [(&str, &str); 5] = [
     (
         "src/Entity/Member.php:36 $current type: App\\Entity\\Loan|null",
         "docblock の総称型を読まず、宣言の mixed を答える",
     ),
     (
-        "src/Repository/BookRepository.php:36 $genre type: App\\Enum\\Genre",
-        "null でないことを確かめた後の、型の絞り込みがない",
-    ),
-    (
         "src/Repository/BookRepository.php:49 $book type: App\\Entity\\Book|null",
         "docblock の総称型を読まず、宣言の object を答える",
-    ),
-    (
-        "src/Security/BookVoter.php:32 $user type: App\\Entity\\Member",
-        "&& の左の instanceof による、型の絞り込みがない",
-    ),
-    (
-        "src/Service/Catalog.php:58 $exporter type: App\\Export\\Exporter",
-        "null のときだけ代入した後の、型の絞り込みがない",
-    ),
-    (
-        "src/Service/Catalog.php:121 $item type: App\\Entity\\Loan",
-        "match (true) の条件による、型の絞り込みがない",
     ),
     (
         "src/Service/Catalog.php:151 $captions type: array<string, string>",
