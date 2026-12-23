@@ -25,8 +25,8 @@ fn docblocks_only_refine_the_declared_types() {
         ("imageloadfont", "GdFont|false"),
         ("dom_import_simplexml", "DOMAttr|DOMElement"),
         ("get_included_files", "string[]"),
-        // docblock は型引数。置き換えられるまで、`mixed` とも答えない。
-        ("array_find", "<missing>"),
+        // 型引数は、使う場所で決まるまで残す。
+        ("array_find", "?TValue"),
     ] {
         assert_eq!(returned(&index, name).as_deref(), Some(expected), "{name}");
     }
@@ -105,7 +105,7 @@ fn functions_and_classes_of_php_are_known() {
     assert_eq!(method("BackedEnum", "from"), of("BackedEnum", "static"));
     assert_eq!(method("BackedEnum", "cases"), of("UnitEnum", "static[]"));
     // 元のデータでは、予約語を避けた別の名前になっている。戻り値の型は型引数。
-    assert_eq!(method("Generator", "throw"), of("Generator", "<missing>"));
+    assert_eq!(method("Generator", "throw"), of("Generator", "TYield"));
 }
 
 #[test]
