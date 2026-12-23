@@ -115,10 +115,11 @@ function check(string $sample, string $way): void
     register_shutdown_function(fn () => run(['rm', '-rf', $copy], '/'));
     // 書き換えない vendor も、パスから探されるので複製する。APFS では、内容を共有して速い。
     succeed(['cp', '-cR', $origin, $copy], '/', $sample);
+    // 起動すると、Symfony が `config/reference.php` を作る。
+    $files = sources($copy, $directories);
     $boot = [PHP_BINARY, ...$boot];
     succeed($boot, $copy, "$sample: 移す前");
 
-    $files = sources($copy, $directories);
     $before = compiled($copy, $files, $sample);
     $psr4 = json_decode(file_get_contents("$copy/composer.json"), true)['autoload']['psr-4'];
     $count = 0;
