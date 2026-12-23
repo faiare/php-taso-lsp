@@ -1,0 +1,131 @@
+//! docblock の構文。タグと型を読むだけで、名前の指すものは知らない。
+//!
+//! 読めない型は [`TypeSyntax::Unsupported`] として残し、読めた所までを型とみなさない。
+
+mod lexer;
+mod parser;
+
+use std::ops::Range;
+
+pub use parser::tags;
+
+/// タグ 1 つ。
+#[derive(Debug, PartialEq)]
+pub struct Tag<'a> {
+    /// `@` から、読めた所まで（後ろの説明は含まない）。
+    pub range: Range<usize>,
+    pub kind: TagKind<'a>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum TagKind<'a> {
+    Param(Typed<'a>),
+    Var(Typed<'a>),
+    Return(Option<TypeSyntax<'a>>),
+    /// `@property`・`@property-read`・`@property-write`。
+    Property {
+        r#type: Option<TypeSyntax<'a>>,
+        name: Option<Name<'a>>,
+    },
+    Method {
+        returned: Option<TypeSyntax<'a>>,
+        name: Option<Name<'a>>,
+        parameters: Vec<Typed<'a>>,
+    },
+    Mixin(Option<TypeSyntax<'a>>),
+    Template {
+        name: Option<&'a str>,
+        bound: Option<TypeSyntax<'a>>,
+    },
+    Extends(Option<TypeSyntax<'a>>),
+    Implements(Vec<TypeSyntax<'a>>),
+    Use(Option<TypeSyntax<'a>>),
+    /// `@phpstan-type`。
+    TypeAlias {
+        name: Option<&'a str>,
+        r#type: Option<TypeSyntax<'a>>,
+    },
+    /// `@phpstan-import-type`。ほかのクラスの別名を、`name` で使う。
+    ImportType {
+        name: Option<&'a str>,
+    },
+    Assert {
+        /// `!` か `=`。
+        operator: Option<char>,
+        r#type: Option<TypeSyntax<'a>>,
+        name: Option<&'a str>,
+    },
+    Throws(Option<TypeSyntax<'a>>),
+    Deprecated,
+    Unknown,
+}
+
+/// 型と変数の組。変数の名前に `$` は付けない。
+#[derive(Debug, PartialEq)]
+pub struct Typed<'a> {
+    pub r#type: Option<TypeSyntax<'a>>,
+    pub name: Option<&'a str>,
+}
+
+/// docblock が宣言するメンバーの名前（`$` は付けない）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Name<'a> {
+    pub text: &'a str,
+    /// docblock の先頭からの位置。
+    pub start: usize,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum TypeSyntax<'a> {
+    /// クラスか、`int` や `non-empty-string` などの決まった名前。
+    Name(&'a str),
+    This,
+    /// 引用符を含む。
+    String(&'a str),
+    Integer(&'a str),
+    Float(&'a str),
+    Nullable(Box<Self>),
+    Parenthesized(Box<Self>),
+    /// `Foo[]`。
+    List(Box<Self>),
+    Generic {
+        name: &'a str,
+        arguments: Vec<Self>,
+    },
+    /// `array{...}`。`sealed` は、末尾に `...` がないこと。
+    Shape {
+        name: &'a str,
+        items: Vec<ShapeItem<'a>>,
+        sealed: bool,
+    },
+    Callable {
+        name: &'a str,
+        parameters: Vec<Self>,
+        returned: Option<Box<Self>>,
+    },
+    /// `Foo::BAR`・`Foo::BAR_*`。
+    Constant {
+        class: &'a str,
+        constant: &'a str,
+    },
+    Conditional(Box<Conditional<'a>>),
+    Union(Vec<Self>),
+    Intersection(Vec<Self>),
+    /// 書きかけか、知らない書き方。
+    Unsupported,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ShapeItem<'a> {
+    /// 書かれたとおりのキー（引用符を含む）。
+    pub key: Option<&'a str>,
+    pub value: TypeSyntax<'a>,
+}
+
+/// `$subject is Foo ? Bar : Baz`。
+#[derive(Debug, PartialEq)]
+pub struct Conditional<'a> {
+    pub subject: &'a str,
+    pub is: Option<TypeSyntax<'a>>,
+    pub branches: Option<(TypeSyntax<'a>, TypeSyntax<'a>)>,
+}

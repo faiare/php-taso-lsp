@@ -1,5 +1,6 @@
 //! Taso Code の PHP 言語サーバー。
 
+pub mod docblock;
 pub mod hint;
 pub mod index;
 pub mod infer;
