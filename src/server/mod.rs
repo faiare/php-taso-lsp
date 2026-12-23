@@ -1,0 +1,789 @@
+//! 標準入出力で話す言語サーバー。
+//!
+//! 状態を変えるのはメインループだけで、入力と裏の仕事の結果を 1 本の列（[`Event`]）で受け取る。
+//! 要求には、その時点の写し（[`Snapshot`]）を渡し、専用のスレッドで答えを作る。
+
+mod position;
+mod query;
+mod uri;
+
+use std::collections::{HashMap, HashSet};
+use std::io::{self, BufReader};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread;
+
+use lsp_server::{ErrorCode, Message, Notification, Request, RequestId, Response, ResponseError};
+use lsp_types::notification::{
+    Cancel, DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument,
+    DidOpenTextDocument, Exit, Initialized, Notification as _, Progress,
+};
+use lsp_types::request::{
+    GotoDefinition, HoverRequest, Initialize, Request as _, Shutdown, WorkDoneProgressCreate,
+};
+use lsp_types::{
+    HoverProviderCapability, InitializeParams, InitializeResult, NumberOrString, OneOf,
+    ProgressParams, ProgressParamsValue, ServerCapabilities, ServerInfo,
+    TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind,
+    TextDocumentSyncOptions, Uri, WorkDoneProgress, WorkDoneProgressBegin,
+    WorkDoneProgressCreateParams, WorkDoneProgressEnd, WorkDoneProgressReport,
+};
+use mago_allocator::LocalArena;
+use rayon::{ThreadPool, ThreadPoolBuilder};
+use serde_json::Value;
+
+use crate::index::{FileSummary, Index};
+use crate::project::{index_files, php_files, php_files_at, summarize_files, summarize_source};
+use query::{Client, Document, Kind, Query, Snapshot};
+
+/// 深く入れ子になった式に備える。あふれるとプロセスごと落ちる。
+const STACK: usize = 64 << 20;
+
+/// 操作への応答に使うスレッドの数。ホバーと定義を同時に尋ねられても待たせない。
+const RESPONDERS: usize = 2;
+
+/// 索引作りの進み具合の印。知らせる前の要求の番号にも使う。
+const INDEXING: &str = "php-taso-lsp/indexing";
+
+/// メインループが受け取るもの。
+enum Event {
+    Message(Message),
+    /// 標準入力が閉じた。
+    Disconnected,
+    /// 索引作りの進み具合（百分率）。
+    Indexing(u32),
+    Indexed(Index),
+    Reloaded(Vec<Reloaded>),
+    Answered {
+        ticket: u64,
+        answer: Result<Value, ResponseError>,
+    },
+}
+
+/// 読み直したパスと、いまそこにあるファイル。
+struct Reloaded {
+    path: PathBuf,
+    files: Vec<(PathBuf, FileSummary)>,
+}
+
+/// 標準入出力で、終わるまで話す。
+///
+/// # Errors
+///
+/// スレッドを作れないとき。
+pub fn run() -> io::Result<ExitCode> {
+    let (events, incoming) = channel();
+    let (outgoing, messages) = channel::<Message>();
+    let input = events.clone();
+    thread::Builder::new()
+        .name("reader".into())
+        .spawn(move || read(&input))?;
+    let writer = thread::Builder::new()
+        .name("writer".into())
+        .spawn(move || {
+            let mut output = io::stdout().lock();
+            messages
+                .into_iter()
+                .try_for_each(|message| message.write(&mut output))
+        })?;
+    let main = thread::Builder::new()
+        .name("main loop".into())
+        .stack_size(STACK)
+        .spawn(move || serve(events, &incoming, outgoing))?;
+    let code = main
+        .join()
+        .map_err(|_| io::Error::other("メインループが落ちた"))??;
+    // 残りの応答を書き終えてから終わる。相手が先に閉じていれば、書けなくてよい。
+    writer.join().ok();
+    Ok(code)
+}
+
+fn read(events: &Sender<Event>) {
+    let mut input = BufReader::new(io::stdin());
+    loop {
+        let event = match Message::read(&mut input) {
+            Ok(Some(message)) => Event::Message(message),
+            // 壊れたメッセージは飛ばす。番号も読めないので、応えようがない。
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                eprintln!("読めないメッセージを飛ばした: {error}");
+                continue;
+            }
+            Ok(None) | Err(_) => Event::Disconnected,
+        };
+        let ended = matches!(event, Event::Disconnected);
+        if events.send(event).is_err() || ended {
+            return;
+        }
+    }
+}
+
+fn serve(
+    events: Sender<Event>,
+    incoming: &Receiver<Event>,
+    outgoing: Sender<Message>,
+) -> io::Result<ExitCode> {
+    let Some((id, params)) = await_initialize(incoming, &outgoing) else {
+        return Ok(ExitCode::FAILURE);
+    };
+    let mut server = Server::new(&params, events, outgoing)?;
+    let result = serde_json::to_value(server.initialize_result())?;
+    server.respond(id, Ok(result));
+    server.start_indexing();
+    for event in incoming {
+        if let Some(code) = server.handle(event) {
+            return Ok(code);
+        }
+    }
+    Ok(ExitCode::FAILURE)
+}
+
+/// `initialize` を待つ。その前に終わったら `None`。
+fn await_initialize(
+    incoming: &Receiver<Event>,
+    outgoing: &Sender<Message>,
+) -> Option<(RequestId, InitializeParams)> {
+    for event in incoming {
+        let (id, code, message) = match event {
+            Event::Message(Message::Request(request)) if request.method == Initialize::METHOD => {
+                match serde_json::from_value(request.params) {
+                    Ok(params) => return Some((request.id, params)),
+                    Err(error) => (request.id, ErrorCode::InvalidParams, error.to_string()),
+                }
+            }
+            Event::Message(Message::Request(request)) => (
+                request.id,
+                ErrorCode::ServerNotInitialized,
+                "initialize の前の要求".into(),
+            ),
+            Event::Message(Message::Notification(sent)) if sent.method == Exit::METHOD => break,
+            Event::Disconnected => break,
+            _ => continue,
+        };
+        let response = Response::new_err(id, code as i32, message);
+        outgoing.send(response.into()).ok();
+    }
+    None
+}
+
+/// 索引を作るディレクトリ。最初の作業フォルダーで、なければ `rootUri`。
+///
+/// どちらもなければ、どこかを推測せず、開いたファイルだけを扱う。
+#[allow(deprecated)] // `rootUri` しか送らない相手のため。
+fn root(params: &InitializeParams) -> Option<PathBuf> {
+    let folder = params
+        .workspace_folders
+        .as_ref()
+        .and_then(|folders| folders.first());
+    let uri = folder.map_or(params.root_uri.as_ref(), |folder| Some(&folder.uri));
+    uri::to_path(uri?)
+}
+
+/// まだ応えていない要求。
+struct Pending {
+    id: RequestId,
+    query: Query,
+    /// 届いた時点で知らされていた、ファイルの変更の回。
+    needs: u64,
+    /// 答えを作り始めたときの状態の版。待っていれば `None`。
+    revision: Option<u64>,
+    cancelled: Arc<AtomicBool>,
+}
+
+/// 索引作りの進み具合を、相手に見せてよいか。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reporting {
+    /// 知らせないか、もう終わった。
+    Off,
+    /// 相手の了承を待っている。
+    Asked,
+    Begun,
+}
+
+struct Server {
+    client: Client,
+    root: Option<PathBuf>,
+    events: Sender<Event>,
+    outgoing: Sender<Message>,
+    responders: ThreadPool,
+    background: ThreadPool,
+
+    snapshot: Snapshot,
+    /// `snapshot` が変わるたびに増やす。
+    revision: u64,
+
+    requests: HashMap<u64, Pending>,
+    next_ticket: u64,
+
+    /// ディスクから読む回。最初の索引作りが 1 回目。
+    received: u64,
+    applied: u64,
+    /// 読んでいる回。1 度に 1 つずつ読み、古い内容で上書きしない。
+    reading: Option<u64>,
+    /// 次の回で読み直すパス。
+    changed: Vec<PathBuf>,
+
+    shows_progress: bool,
+    reporting: Reporting,
+    shut_down: bool,
+}
+
+impl Server {
+    fn new(
+        params: &InitializeParams,
+        events: Sender<Event>,
+        outgoing: Sender<Message>,
+    ) -> io::Result<Self> {
+        let window = params.capabilities.window.as_ref();
+        Ok(Self {
+            client: Client::new(&params.capabilities),
+            root: root(params),
+            events,
+            outgoing,
+            responders: pool("responder", RESPONDERS)?,
+            // 0 は、CPU の数だけ。
+            background: pool("background", 0)?,
+            snapshot: Snapshot::default(),
+            revision: 0,
+            requests: HashMap::new(),
+            next_ticket: 0,
+            received: 0,
+            applied: 0,
+            reading: None,
+            changed: Vec::new(),
+            shows_progress: window
+                .and_then(|window| window.work_done_progress)
+                .unwrap_or_default(),
+            reporting: Reporting::Off,
+            shut_down: false,
+        })
+    }
+
+    fn initialize_result(&self) -> InitializeResult {
+        InitializeResult {
+            capabilities: ServerCapabilities {
+                position_encoding: Some(self.client.encoding.kind()),
+                text_document_sync: Some(TextDocumentSyncCapability::Options(
+                    TextDocumentSyncOptions {
+                        open_close: Some(true),
+                        change: Some(TextDocumentSyncKind::INCREMENTAL),
+                        ..TextDocumentSyncOptions::default()
+                    },
+                )),
+                definition_provider: Some(OneOf::Left(true)),
+                hover_provider: Some(HoverProviderCapability::Simple(true)),
+                ..ServerCapabilities::default()
+            },
+            server_info: Some(ServerInfo {
+                name: env!("CARGO_PKG_NAME").into(),
+                version: Some(env!("CARGO_PKG_VERSION").into()),
+            }),
+        }
+    }
+
+    /// 起きたことを 1 つ扱う。終わるときは、終了コードを返す。
+    fn handle(&mut self, event: Event) -> Option<ExitCode> {
+        match event {
+            Event::Message(Message::Request(request)) => self.request(request),
+            Event::Message(Message::Notification(sent)) if sent.method != Exit::METHOD => {
+                self.notified(sent);
+            }
+            Event::Message(Message::Response(response)) => self.answered_by_client(&response),
+            Event::Message(Message::Notification(_)) | Event::Disconnected => {
+                return Some(if self.shut_down {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                });
+            }
+            Event::Indexing(percentage) => {
+                if self.reporting == Reporting::Begun {
+                    self.report(WorkDoneProgress::Report(WorkDoneProgressReport {
+                        percentage: Some(percentage),
+                        ..WorkDoneProgressReport::default()
+                    }));
+                }
+            }
+            Event::Indexed(index) => self.indexed(index),
+            Event::Reloaded(reloaded) => self.reloaded(reloaded),
+            Event::Answered { ticket, answer } => self.answered(ticket, answer),
+        }
+        None
+    }
+
+    fn send(&self, message: impl Into<Message>) {
+        // 相手が閉じていれば、まもなく `Disconnected` が届く。
+        self.outgoing.send(message.into()).ok();
+    }
+
+    fn respond(&self, id: RequestId, response_result: Result<Value, ResponseError>) {
+        self.send(Response {
+            id,
+            response_result,
+        });
+    }
+
+    // 要求。
+
+    fn request(&mut self, request: Request) {
+        let id = request.id;
+        if self.shut_down {
+            let error = error(ErrorCode::InvalidRequest, "shutdown の後の要求");
+            return self.respond(id, Err(error));
+        }
+        let asked = match request.method.as_str() {
+            GotoDefinition::METHOD => params::<GotoDefinition>(request.params)
+                .map(|params| (Kind::Definition, params.text_document_position_params)),
+            HoverRequest::METHOD => params::<HoverRequest>(request.params)
+                .map(|params| (Kind::Hover, params.text_document_position_params)),
+            Shutdown::METHOD => {
+                self.shut_down = true;
+                return self.respond(id, Ok(Value::Null));
+            }
+            method => Err(error(
+                ErrorCode::MethodNotFound,
+                &format!("扱わない要求: {method}"),
+            )),
+        };
+        match asked {
+            Ok((kind, at)) => self.ask(id, kind, &at),
+            Err(error) => self.respond(id, Err(error)),
+        }
+    }
+
+    fn ask(&mut self, id: RequestId, kind: Kind, at: &TextDocumentPositionParams) {
+        let Some(path) = uri::to_path(&at.text_document.uri) else {
+            // 保存していないファイルなど。
+            return self.respond(id, Ok(Value::Null));
+        };
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        self.requests.insert(
+            ticket,
+            Pending {
+                id,
+                query: Query {
+                    kind,
+                    path,
+                    position: at.position,
+                },
+                needs: self.received,
+                revision: None,
+                cancelled: Arc::default(),
+            },
+        );
+        self.start_ready();
+    }
+
+    /// 待っていた変更が索引に入った要求の、答えを作り始める。
+    fn start_ready(&mut self) {
+        for (ticket, request) in &mut self.requests {
+            if request.revision.is_some() || request.needs > self.applied {
+                continue;
+            }
+            request.revision = Some(self.revision);
+            let ticket = *ticket;
+            let query = request.query.clone();
+            let cancelled = request.cancelled.clone();
+            let snapshot = self.snapshot.clone();
+            let client = self.client;
+            let events = self.events.clone();
+            self.responders.spawn(move || {
+                let answer = guarded(|| query.answer(&snapshot, client, &cancelled));
+                // 写しを先に手放し、メインループが索引を複製せずに書き換えられるようにする。
+                drop(snapshot);
+                if let Some(answer) = answer.transpose() {
+                    events.send(Event::Answered { ticket, answer }).ok();
+                }
+            });
+        }
+    }
+
+    fn answered(&mut self, ticket: u64, answer: Result<Value, ResponseError>) {
+        // 取り消したか、内容が変わったもの。応え終えている。
+        let Some(request) = self.requests.get_mut(&ticket) else {
+            return;
+        };
+        if request.revision != Some(self.revision) {
+            // ほかのファイルが変わった。尋ねられた位置は変わらないので、作り直す。
+            request.revision = None;
+            return self.start_ready();
+        }
+        if let Some(request) = self.requests.remove(&ticket) {
+            self.respond(request.id, answer);
+        }
+    }
+
+    /// `matches` に当たる要求をやめ、`code` で応える。
+    fn abandon(&mut self, code: ErrorCode, message: &str, matches: impl Fn(&Pending) -> bool) {
+        let abandoned: Vec<Pending> = self
+            .requests
+            .extract_if(|_, request| matches(request))
+            .map(|(_, request)| request)
+            .collect();
+        for request in abandoned {
+            request.cancelled.store(true, Ordering::Relaxed);
+            self.respond(request.id, Err(error(code, message)));
+        }
+    }
+
+    // 知らせ。
+
+    fn notified(&mut self, sent: Notification) {
+        let method = sent.method.clone();
+        if let Err(error) = self.notification(sent) {
+            eprintln!("{method} を読めない: {error}");
+        }
+    }
+
+    fn notification(&mut self, sent: Notification) -> serde_json::Result<()> {
+        fn params<N: lsp_types::notification::Notification>(
+            sent: Notification,
+        ) -> serde_json::Result<N::Params> {
+            serde_json::from_value(sent.params)
+        }
+
+        match sent.method.as_str() {
+            Initialized::METHOD => self.ask_to_report(),
+            Cancel::METHOD => {
+                let id = match params::<Cancel>(sent)?.id {
+                    NumberOrString::Number(id) => id.into(),
+                    NumberOrString::String(id) => id.into(),
+                };
+                self.abandon(ErrorCode::RequestCanceled, "取り消された", |request| {
+                    request.id == id
+                });
+            }
+            DidOpenTextDocument::METHOD => {
+                let document = params::<DidOpenTextDocument>(sent)?.text_document;
+                self.edit(&document.uri, |_| Some(document.text));
+            }
+            DidChangeTextDocument::METHOD => {
+                let params = params::<DidChangeTextDocument>(sent)?;
+                let encoding = self.client.encoding;
+                self.edit(&params.text_document.uri, |before| {
+                    let mut text = before?.to_owned();
+                    for change in &params.content_changes {
+                        encoding.apply(&mut text, change);
+                    }
+                    Some(text)
+                });
+            }
+            DidCloseTextDocument::METHOD => {
+                let uri = params::<DidCloseTextDocument>(sent)?.text_document.uri;
+                if let Some(path) = uri::to_path(&uri)
+                    && Arc::make_mut(&mut self.snapshot.documents)
+                        .remove(&path)
+                        .is_some()
+                {
+                    self.content_changed(&path);
+                    self.reload([path]);
+                }
+            }
+            DidChangeWatchedFiles::METHOD => {
+                let changes = params::<DidChangeWatchedFiles>(sent)?.changes;
+                self.reload(
+                    changes
+                        .iter()
+                        .filter_map(|change| uri::to_path(&change.uri)),
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// 開いているファイルの内容を、`edit` の返すものにする。
+    fn edit(&mut self, uri: &Uri, edit: impl FnOnce(Option<&str>) -> Option<String>) {
+        let Some(path) = uri::to_path(uri) else {
+            return;
+        };
+        let before = self.snapshot.documents.get(&path);
+        let before = before.map(|document| &*document.text);
+        let Some(text) = edit(before) else {
+            return;
+        };
+        // Taso Code は、索引ができると全体を送り直してくる。答えを作っている要求を捨てない。
+        if before == Some(&text) {
+            return;
+        }
+        let document = Document {
+            uri: uri.clone(),
+            text: text.into(),
+        };
+        let summary = summary(&document);
+        Arc::make_mut(&mut self.snapshot.documents).insert(path.clone(), document);
+        Arc::make_mut(&mut self.snapshot.index).set(path.clone(), summary);
+        self.content_changed(&path);
+    }
+
+    /// 開いているファイルの内容が変わった。前の内容の位置を尋ねた要求には、もう答えられない。
+    fn content_changed(&mut self, path: &Path) {
+        self.revision += 1;
+        self.abandon(
+            ErrorCode::ContentModified,
+            "内容が変わった",
+            |request| request.query.path == path,
+        );
+    }
+
+    // ディスクの内容。
+
+    fn start_indexing(&mut self) {
+        let root = self.root.clone();
+        self.received += 1;
+        self.reading = Some(self.received);
+        let events = self.events.clone();
+        self.background.spawn(move || {
+            // 作業フォルダーがなくても、PHP の標準の宣言は要る。
+            let files = root.map_or_else(Vec::new, |root| {
+                php_files(&root).unwrap_or_else(|error| {
+                    eprintln!("{} を読めない: {error}", root.display());
+                    Vec::new()
+                })
+            });
+            let total = files.len();
+            let done = AtomicUsize::new(0);
+            let index = index_files(files, || {
+                let done = done.fetch_add(1, Ordering::Relaxed) + 1;
+                // 1 割ごとに知らせる。
+                let tenths = done * 10 / total;
+                if tenths > (done - 1) * 10 / total
+                    && let Ok(tenths) = u32::try_from(tenths)
+                {
+                    events.send(Event::Indexing(tenths * 10)).ok();
+                }
+            });
+            events.send(Event::Indexed(index)).ok();
+        });
+    }
+
+    fn indexed(&mut self, mut index: Index) {
+        for (path, document) in &*self.snapshot.documents {
+            index.set(path.clone(), summary(document));
+        }
+        self.snapshot.index = Arc::new(index);
+        if self.reporting == Reporting::Begun {
+            self.end_report();
+        }
+        self.finish_reading();
+    }
+
+    /// `paths` をディスクから読み直す。
+    fn reload(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        let before = self.changed.len();
+        self.changed.extend(paths);
+        if self.changed.len() > before {
+            self.received += 1;
+            self.start_reading();
+        }
+    }
+
+    fn start_reading(&mut self) {
+        if self.reading.is_some() || self.changed.is_empty() {
+            return;
+        }
+        self.reading = Some(self.received);
+        let changed: HashSet<PathBuf> = self.changed.drain(..).collect();
+        let root = self.root.clone();
+        let events = self.events.clone();
+        self.background.spawn(move || {
+            let reloaded = changed
+                .into_iter()
+                .map(|path| {
+                    // 開いたファイルがプロジェクトの外にあれば、閉じたら索引に残さない。
+                    let inside = root.as_ref().is_some_and(|root| path.starts_with(root));
+                    let files = if inside {
+                        php_files_at(&path)
+                    } else {
+                        Vec::new()
+                    };
+                    Reloaded {
+                        path,
+                        files: summarize_files(files, || {}),
+                    }
+                })
+                .collect();
+            events.send(Event::Reloaded(reloaded)).ok();
+        });
+    }
+
+    fn reloaded(&mut self, reloaded: Vec<Reloaded>) {
+        let documents = self.snapshot.documents.clone();
+        let index = Arc::make_mut(&mut self.snapshot.index);
+        // 索引にない名前は、消えたディレクトリかもしれないので、その下も除く。
+        let mut directories = HashSet::new();
+        for Reloaded { path, files } in &reloaded {
+            if index.file(path).is_some() {
+                if !documents.contains_key(path) {
+                    index.remove(path);
+                }
+            } else if !matches!(&files[..], [(file, _)] if file == path) {
+                directories.insert(path.as_path());
+            }
+        }
+        if !directories.is_empty() {
+            let gone: Vec<PathBuf> = index
+                .paths()
+                .filter(|path| path.ancestors().any(|above| directories.contains(above)))
+                .filter(|path| !documents.contains_key(*path))
+                .map(Path::to_owned)
+                .collect();
+            for path in gone {
+                index.remove(&path);
+            }
+        }
+        for (path, summary) in reloaded.into_iter().flat_map(|reloaded| reloaded.files) {
+            if !documents.contains_key(&path) {
+                index.set(path, summary);
+            }
+        }
+        self.finish_reading();
+    }
+
+    fn finish_reading(&mut self) {
+        self.revision += 1;
+        if let Some(read) = self.reading.take() {
+            self.applied = read;
+        }
+        self.start_reading();
+        self.start_ready();
+    }
+
+    // 索引作りの進み具合。
+
+    fn ask_to_report(&mut self) {
+        if !self.shows_progress {
+            return;
+        }
+        self.reporting = Reporting::Asked;
+        self.send(Request::new(
+            INDEXING.to_owned().into(),
+            WorkDoneProgressCreate::METHOD.into(),
+            WorkDoneProgressCreateParams {
+                token: NumberOrString::String(INDEXING.into()),
+            },
+        ));
+    }
+
+    /// こちらから送る要求は、進み具合を見せてよいかだけ。
+    fn answered_by_client(&mut self, response: &Response) {
+        if self.reporting != Reporting::Asked || response.id != INDEXING.to_owned().into() {
+            return;
+        }
+        if response.response_result.is_err() {
+            self.reporting = Reporting::Off;
+            return;
+        }
+        self.reporting = Reporting::Begun;
+        self.report(WorkDoneProgress::Begin(WorkDoneProgressBegin {
+            title: "Indexing workspace".into(),
+            percentage: Some(0),
+            ..WorkDoneProgressBegin::default()
+        }));
+        // 了承より先に、索引ができていた。
+        if self.applied > 0 {
+            self.end_report();
+        }
+    }
+
+    fn end_report(&mut self) {
+        self.report(WorkDoneProgress::End(WorkDoneProgressEnd::default()));
+        self.reporting = Reporting::Off;
+    }
+
+    fn report(&self, progress: WorkDoneProgress) {
+        self.send(Notification::new(
+            Progress::METHOD.into(),
+            ProgressParams {
+                token: NumberOrString::String(INDEXING.into()),
+                value: ProgressParamsValue::WorkDone(progress),
+            },
+        ));
+    }
+}
+
+fn pool(name: &'static str, threads: usize) -> io::Result<ThreadPool> {
+    ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(move |number| format!("{name} {number}"))
+        .stack_size(STACK)
+        .build()
+        .map_err(io::Error::other)
+}
+
+/// 開いているファイルの宣言。解析が落ちたら、宣言がないものとする。
+fn summary(document: &Document) -> FileSummary {
+    summarize_source(&LocalArena::new(), document.text.as_bytes()).unwrap_or_default()
+}
+
+fn error(code: ErrorCode, message: &str) -> ResponseError {
+    ResponseError {
+        code: code as i32,
+        message: message.into(),
+        data: None,
+    }
+}
+
+fn params<R: lsp_types::request::Request>(params: Value) -> Result<R::Params, ResponseError> {
+    serde_json::from_value(params)
+        .map_err(|cause| error(ErrorCode::InvalidParams, &cause.to_string()))
+}
+
+/// `work` が落ちても、サーバーを続ける。落ちた場所は標準エラーに出る。
+fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, ResponseError> {
+    catch_unwind(AssertUnwindSafe(work))
+        .map_err(|_| error(ErrorCode::InternalError, "答えを作る途中で落ちた"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_becomes_an_error_and_the_thread_survives() {
+        let (sender, results) = channel();
+        let pool = pool("test", 1).unwrap();
+        for panics in [true, false] {
+            let sender = sender.clone();
+            pool.spawn(move || {
+                let result = guarded(|| {
+                    assert!(!panics, "わざと落とす");
+                    1
+                });
+                sender.send(result.map_err(|error| error.code)).unwrap();
+            });
+        }
+        assert_eq!(
+            results.recv().unwrap(),
+            Err(ErrorCode::InternalError as i32)
+        );
+        assert_eq!(results.recv().unwrap(), Ok(1));
+    }
+
+    #[test]
+    fn the_root_is_the_first_folder_or_the_root_uri() {
+        let root = |params: Value| super::root(&serde_json::from_value(params).unwrap());
+        let capabilities = serde_json::json!({});
+        let folders = serde_json::json!([
+            {"uri": "file:///a", "name": "a"}, {"uri": "file:///b", "name": "b"}
+        ]);
+        assert_eq!(
+            root(serde_json::json!({
+                "capabilities": capabilities, "rootUri": "file:///c", "workspaceFolders": folders
+            })),
+            Some("/a".into())
+        );
+        assert_eq!(
+            root(serde_json::json!({"capabilities": capabilities, "rootUri": "file:///c"})),
+            Some("/c".into())
+        );
+        assert_eq!(
+            root(serde_json::json!({"capabilities": capabilities, "rootUri": null})),
+            None
+        );
+    }
+}
