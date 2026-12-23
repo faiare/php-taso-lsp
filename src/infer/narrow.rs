@@ -113,6 +113,11 @@ impl Assertion {
     }
 }
 
+/// 合わせた型に並べる値の数。超えたら `string` などに広げる。
+///
+/// `break` のない `case` が続くと 1 つずつ増え、合わせるたびにすべての組を比べることになる。
+const MAX_VALUES: usize = 32;
+
 /// 1 つの値について確かめること。
 enum Check {
     /// 型に属する。`exact` は、属する値なら必ず成り立つか（成り立たなければ、その型を除ける）。
@@ -667,6 +672,17 @@ impl<'a> Analyzer<'a> {
         let mut types = members(left);
         for r#type in members(right) {
             self.add(&mut types, r#type);
+        }
+        if types.len() > MAX_VALUES {
+            for r#type in std::mem::take(&mut types) {
+                let is_value = is_single_value(&r#type);
+                let widened = if is_value {
+                    r#type.generalize()
+                } else {
+                    r#type
+                };
+                self.add(&mut types, widened);
+            }
         }
         unite(types)
     }
