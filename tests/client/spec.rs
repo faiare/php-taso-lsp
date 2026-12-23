@@ -16,7 +16,7 @@ static MODEL: LazyLock<Value> = LazyLock::new(|| {
 type Checked = Result<(), String>;
 
 /// 配列の中の、名前が `name` のもの。
-fn named(list: &'static str, key: &str, name: &str) -> Option<&'static Value> {
+pub fn named(list: &'static str, key: &str, name: &str) -> Option<&'static Value> {
     MODEL[list]
         .as_array()
         .unwrap()
@@ -56,7 +56,7 @@ fn reference(name: &str) -> Value {
 }
 
 /// 継承したものも含むプロパティ。同じ名前なら、自分のものが優先する。
-fn properties(structure: &'static Value) -> Vec<&'static Value> {
+pub fn properties(structure: &'static Value) -> Vec<&'static Value> {
     let mut found: Vec<&Value> = structure["properties"].as_array().unwrap().iter().collect();
     for key in ["extends", "mixins"] {
         for parent in structure[key].as_array().into_iter().flatten() {
@@ -366,7 +366,10 @@ fn check_use(method: &str, params: &Value, result: &Value, capabilities: &Value)
             })
         }
         "completionItem/resolve" => {
-            check_item(result, &document["completion"])?;
+            // 相手が前から付けていたものは、サーバーのせいではない。
+            if check_item(params, &document["completion"]).is_ok() {
+                check_item(result, &document["completion"])?;
+            }
             // 宣言がなければ、後から足せるのは `detail` と `documentation` だけ。
             let resolves = at_path(
                 document,

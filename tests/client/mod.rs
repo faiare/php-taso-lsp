@@ -201,7 +201,11 @@ impl Client {
 
     /// `id` への応答の全体。
     pub fn response(&mut self, id: i64) -> Value {
-        let is_answer = |message: &Value| message["id"] == id && message.get("method").is_none();
+        self.response_to(&json!(id))
+    }
+
+    pub fn response_to(&mut self, id: &Value) -> Value {
+        let is_answer = |message: &Value| message["id"] == *id && message.get("method").is_none();
         // 後に送った要求の答えが、先に届いていることがある。
         if let Some(at) = self.others.iter().position(is_answer) {
             return self.others.remove(at);

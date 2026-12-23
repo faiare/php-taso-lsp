@@ -5,6 +5,9 @@
 
 use lsp_types::{Position, PositionEncodingKind, Range, TextDocumentContentChangeEvent};
 
+use serde_json::{Value, json};
+
+use super::query::includes;
 use crate::parse::TextRange;
 
 /// 列の数え方。
@@ -16,8 +19,10 @@ pub enum Encoding {
 
 impl Encoding {
     /// 相手が受け付ければ、変換の軽い UTF-8。だめなら、必ず使える UTF-16。
-    pub fn choose(accepted: &[PositionEncodingKind]) -> Self {
-        if accepted.contains(&PositionEncodingKind::UTF8) {
+    ///
+    /// `accepted` は、相手の宣言した `positionEncodings`。
+    pub fn choose(accepted: &Value) -> Self {
+        if includes(accepted, &json!(PositionEncodingKind::UTF8)) {
             Self::Utf8
         } else {
             Self::Utf16
@@ -179,12 +184,9 @@ mod tests {
 
     #[test]
     fn utf8_is_chosen_only_when_accepted() {
-        use PositionEncodingKind as Kind;
-        assert_eq!(Encoding::choose(&[]), Encoding::Utf16);
-        assert_eq!(
-            Encoding::choose(&[Kind::UTF32, Kind::UTF16]),
-            Encoding::Utf16
-        );
-        assert_eq!(Encoding::choose(&[Kind::UTF16, Kind::UTF8]), Encoding::Utf8);
+        let choose = |accepted| Encoding::choose(&accepted);
+        assert_eq!(choose(Value::Null), Encoding::Utf16);
+        assert_eq!(choose(json!(["utf-32", "utf-16"])), Encoding::Utf16);
+        assert_eq!(choose(json!(["utf-16", "utf-8"])), Encoding::Utf8);
     }
 }

@@ -1,9 +1,9 @@
 //! 補完と引数の案内を、LSP の形にする。
 
 use lsp_types::{
-    CompletionItem, CompletionItemKind, CompletionList, CompletionTextEdit, Documentation,
-    MarkupContent, MarkupKind, ParameterInformation, ParameterLabel, SignatureHelp,
-    SignatureInformation, TextEdit,
+    CompletionItem, CompletionItemKind, CompletionList, CompletionTextEdit, MarkupContent,
+    MarkupKind, ParameterInformation, ParameterLabel, SignatureHelp, SignatureInformation,
+    TextEdit,
 };
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -225,29 +225,34 @@ fn declaration(index: &Index, symbol: &Symbol) -> Option<String> {
 }
 
 /// 候補に、宣言の形と docblock の説明を足す。
-pub fn resolve(snapshot: &Snapshot, mut item: CompletionItem, client: Client) -> Value {
-    let data = item.data.as_ref();
-    let symbol = data.and_then(from_data);
+///
+/// ほかの項目は変えてはいけない。`lsp-types` の知らない項目も落とさないよう、届いたままの形で扱う。
+pub fn resolve(snapshot: &Snapshot, mut item: Value, client: Client) -> Value {
+    let data = &item["data"];
+    let symbol = from_data(data);
     let symbol = symbol.and_then(|symbol| declared(&snapshot.index, &symbol));
     if let Some(symbol) = symbol {
         let index = &snapshot.index;
         if client.accepts_late_detail {
-            let supplied = data.and_then(|data| data.get(3)?.as_u64()).unwrap_or(0);
+            let supplied = data.get(3).and_then(Value::as_u64).unwrap_or(0);
             let supplied = usize::try_from(supplied).unwrap_or(0);
-            item.detail = detailed(index, &symbol, supplied, item.detail);
+            let before = item["detail"].as_str().map(str::to_owned);
+            if let Some(detail) = detailed(index, &symbol, supplied, before) {
+                item["detail"] = detail.into();
+            }
         }
-        if client.accepts_late_documentation {
-            item.documentation = documentation::description(snapshot, &symbol).map(|value| {
-                let kind = if client.markdown_documentation {
-                    MarkupKind::Markdown
-                } else {
-                    MarkupKind::PlainText
-                };
-                Documentation::MarkupContent(MarkupContent { kind, value })
-            });
+        if client.accepts_late_documentation
+            && let Some(value) = documentation::description(snapshot, &symbol)
+        {
+            let kind = if client.markdown_documentation {
+                MarkupKind::Markdown
+            } else {
+                MarkupKind::PlainText
+            };
+            item["documentation"] = json!(MarkupContent { kind, value });
         }
     }
-    json!(item)
+    item
 }
 
 /// 宣言の形で詳しくした `detail`。`before` は、候補を並べたときに付けたもの。
