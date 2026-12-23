@@ -1,17 +1,34 @@
 //! 実際の実行ファイルを起動し、標準入出力で話して確かめる。
 
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::{BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 use std::{fs, thread};
 
+use mago_allocator::LocalArena;
+use php_taso_lsp::index::Index;
+use php_taso_lsp::infer::{Observer, Symbol, analyze};
+use php_taso_lsp::parse::{TextRange, parse};
+use php_taso_lsp::project::{index_directory, php_files};
+use php_taso_lsp::references::{Location, Project, find};
 use serde_json::{Value, json};
+
+use annotations::{SAMPLES, annotations};
+use symbol::parse_symbol;
+
+#[allow(dead_code, reason = "一部の項目だけを使う")]
+mod annotations;
+#[path = "annotations/symbol.rs"]
+mod symbol;
 
 const REQUEST_CANCELLED: i64 = -32800;
 const CONTENT_MODIFIED: i64 = -32801;
+const REQUEST_FAILED: i64 = -32803;
 
 /// 言語サーバーの相手。
 struct Client {
@@ -98,9 +115,14 @@ impl Client {
 
     /// `id` への応答の全体。
     fn response(&mut self, id: i64) -> Value {
+        let is_answer = |message: &Value| message["id"] == id && message.get("method").is_none();
+        // 後に送った要求の答えが、先に届いていることがある。
+        if let Some(at) = self.others.iter().position(is_answer) {
+            return self.others.remove(at);
+        }
         loop {
             let message = self.receive();
-            if message["id"] == id && message.get("method").is_none() {
+            if is_answer(&message) {
                 return message;
             }
             self.others.push(message);
@@ -283,7 +305,10 @@ fn only_what_is_used_is_announced() {
                 "positionEncoding": null,
                 "textDocumentSync": {"openClose": true, "change": 2},
                 "definitionProvider": true,
+                "documentHighlightProvider": true,
                 "hoverProvider": true,
+                "referencesProvider": true,
+                "renameProvider": true,
             })
         );
         encoding
@@ -731,14 +756,14 @@ class B {}
 
 #[test]
 fn comments_blanks_and_strings_have_no_answer() {
-    let text = "<?php\nclass A {}\n// A\n/** @var A */\n$s = 'A' . \"A\";\n\n";
+    let text = "<?php\nclass A {}\n// A\n/** about A */\n$s = 'A' . \"A\";\n\n";
     let root = project("no_names", &[("a.php", text)]);
     let path = root.join("a.php");
     let mut client = Client::open(&root, &json!({}));
     client.did_open(&path, text);
     for place in [
         (2, 3),
-        (3, 9),
+        (3, 10),
         (4, 6),
         (4, 12),
         (4, 3),
@@ -916,4 +941,666 @@ fn a_closed_input_ends_the_server() {
     stdout.read_to_string(&mut output).unwrap();
     assert_eq!(output, "");
     assert_eq!(process.wait().unwrap().code(), Some(1));
+}
+
+/// 改名を、何でも受け取れる相手。
+fn renames() -> Value {
+    json!({
+        "textDocument": {"rename": {"prepareSupport": true}},
+        "workspace": {"workspaceEdit": {
+            "documentChanges": true, "resourceOperations": ["create", "rename"]
+        }},
+    })
+}
+
+impl Client {
+    /// `ファイル:行:列`。答えの順のまま。
+    fn references(&mut self, path: &Path, place: (usize, usize), declaration: bool) -> Vec<String> {
+        let mut params = at(path, place.0, place.1);
+        params["context"] = json!({"includeDeclaration": declaration});
+        let found = self.request("textDocument/references", &params);
+        let found = found.as_array().unwrap().iter();
+        found
+            .map(|location| {
+                let uri = location["uri"].as_str().unwrap();
+                format!(
+                    "{}:{}",
+                    uri.rsplit('/').next().unwrap(),
+                    start(&location["range"])
+                )
+            })
+            .collect()
+    }
+
+    fn rename(&mut self, path: &Path, place: (usize, usize), name: &str) -> Value {
+        let mut params = at(path, place.0, place.1);
+        params["newName"] = json!(name);
+        let id = self.send("textDocument/rename", &params);
+        self.response(id)
+    }
+
+    /// 改名を断った文。`prepareRename` も同じ文で断ること。
+    fn refusal(&mut self, path: &Path, place: (usize, usize)) -> String {
+        let refused = self.rename(path, place, "renamed")["error"].clone();
+        assert_eq!(refused["code"], REQUEST_FAILED, "{refused}");
+        let id = self.send("textDocument/prepareRename", &at(path, place.0, place.1));
+        assert_eq!(self.response(id)["error"], refused);
+        refused["message"].as_str().unwrap().to_owned()
+    }
+
+    /// 利用者に見せた文。
+    fn shown(&mut self) -> Vec<String> {
+        let messages = std::mem::take(&mut self.others);
+        let shown = messages
+            .iter()
+            .filter(|message| message["method"] == "window/showMessage");
+        shown
+            .map(|message| message["params"]["message"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+fn start(range: &Value) -> String {
+    format!("{}:{}", range["start"]["line"], range["start"]["character"])
+}
+
+#[test]
+fn references_include_uncertain_ones_after_certain_ones() {
+    let a = "<?php\nclass A { function run() {} }\n(new A)->run();\n";
+    let b = "<?php\n$x->run();\n(new A)->run();\n/** @see A::run() */\n";
+    let root = project("references", &[("a.php", a), ("b.php", b)]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    let certain = ["a.php:2:9", "b.php:2:9", "b.php:3:12"];
+    // 使った場所からも、宣言の名前からも、docblock の中からも同じ。
+    for (path, place) in [
+        (&path, (2, 9)),
+        (&path, (1, 19)),
+        (&root.join("b.php"), (3, 13)),
+    ] {
+        let found = client.references(path, place, false);
+        assert_eq!(found[..3], certain);
+        assert_eq!(found[3..], ["b.php:1:4"]);
+        let all = client.references(path, place, true);
+        assert_eq!(all[0], "a.php:1:19");
+        assert_eq!(all[1..], found);
+    }
+    // 指すものが分からないものと、名前のない所。
+    assert_eq!(
+        client.references(&root.join("b.php"), (1, 5), true),
+        [""; 0]
+    );
+    assert_eq!(client.references(&path, (0, 0), true), [""; 0]);
+
+    // 編集中の内容から探す。
+    client.did_open(&root.join("b.php"), "<?php\n\n\n(new A)->run();\n");
+    assert_eq!(
+        client.references(&path, (2, 9), false),
+        ["a.php:2:9", "b.php:3:9"]
+    );
+}
+
+#[test]
+fn searches_start_from_any_place_a_name_is_written() {
+    let text = "<?php
+namespace N;
+use function N\\helper;
+use const N\\LIMIT;
+define('N\\NAME', 'x');
+const LIMIT = 1;
+function helper() { return LIMIT . NAME; }
+helper();
+class P { public function __construct(private int $size) { echo $size; } function f() { return $this->size; } }
+new P(size: 1);
+function g() { yield $late = 1; $late; }
+";
+    let root = project("starts", &[("a.php", text)]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    let find = |client: &mut Client, needle: &str, skip: usize| {
+        let (line, column) = place(text, needle);
+        client.references(&path, (line, column + skip), true)
+    };
+    for (starts, expected) in [
+        (
+            &[
+                ("N\\helper;", 3),
+                ("function helper", 10),
+                ("helper();\n", 0),
+            ][..],
+            &["a.php:6:9", "a.php:2:15", "a.php:7:0"][..],
+        ),
+        (
+            &[("N\\LIMIT;", 2), ("LIMIT = 1", 0), ("LIMIT . NAME", 5)],
+            &["a.php:5:6", "a.php:3:12", "a.php:6:27"],
+        ),
+        (
+            &[("'N\\NAME", 4), ("NAME; }", 0)],
+            &["a.php:4:10", "a.php:6:35"],
+        ),
+        // 引数とプロパティの両方を宣言している。
+        (
+            &[("$size)", 1)],
+            &["a.php:8:51", "a.php:8:65", "a.php:8:102", "a.php:9:6"],
+        ),
+        (
+            &[("$late =", 0), ("$late;", 1)],
+            &["a.php:10:22", "a.php:10:33"],
+        ),
+    ] {
+        for (needle, skip) in starts {
+            assert_eq!(find(&mut client, needle, *skip), expected, "{needle}");
+        }
+    }
+}
+
+#[test]
+fn highlights_stay_in_the_file() {
+    let text = "<?php
+class C { use T { run as go; } }
+(new C)->run(); (new C)->go(); $x->go(); (new Other)->go();
+";
+    let root = project(
+        "highlights",
+        &[
+            ("a.php", text),
+            (
+                "t.php",
+                "<?php trait T { function run() {} } (new C)->go();",
+            ),
+            (
+                "d.php",
+                "<?php class D { use T { run as other; } } class Other { function go() {} }",
+            ),
+        ],
+    );
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    assert_eq!(client.defined(&path, (1, 18)), [("t.php".into(), 0)]);
+    let highlights = client.request("textDocument/documentHighlight", &at(&path, 2, 25));
+    let starts: Vec<String> = highlights
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|highlight| start(&highlight["range"]))
+        .collect();
+    assert_eq!(starts, ["1:18", "1:25", "2:9", "2:25", "2:35"]);
+    assert_eq!(
+        client.request("textDocument/documentHighlight", &at(&path, 0, 0)),
+        json!([])
+    );
+}
+
+#[test]
+fn renaming_a_class_renames_its_file() {
+    let class = "<?php\nnamespace N;\nclass Foo {}\n";
+    let user = "<?php\nuse N\\Foo;\n/** @var Foo $a */\n$a = new Foo;\n// 😀\n$b = 'N\\Foo';\n";
+    let root = project("rename_class", &[("src/Foo.php", class), ("use.php", user)]);
+    let (declared, using) = (root.join("src/Foo.php"), root.join("use.php"));
+    let edit = |line: u32, column: u32| {
+        json!({
+            "range": {
+                "start": {"line": line, "character": column},
+                "end": {"line": line, "character": column + 3},
+            },
+            "newText": "Bar",
+        })
+    };
+    let warning = "同じ名前で、指すものが分からない 1 か所は変えていません: use.php:6";
+
+    let mut client = Client::open(&root, &renames());
+    client.did_open(&using, user);
+    let prepared = client.request("textDocument/prepareRename", &at(&using, 1, 7));
+    assert_eq!(
+        prepared,
+        json!({"range": edit(1, 6)["range"], "placeholder": "Foo"})
+    );
+    let renamed = client.rename(&using, (1, 7), "Bar");
+    assert_eq!(
+        renamed["result"],
+        json!({"documentChanges": [
+            {
+                "textDocument": {"uri": uri(&declared), "version": null},
+                "edits": [edit(2, 6)],
+            },
+            {
+                "textDocument": {"uri": uri(&using), "version": 1},
+                "edits": [edit(1, 6), edit(2, 9), edit(3, 9)],
+            },
+            {
+                "kind": "rename",
+                "oldUri": uri(&declared),
+                "newUri": uri(&root.join("src/Bar.php")),
+            },
+        ]})
+    );
+    assert_eq!(client.shown(), [warning]);
+
+    // 受け取れない相手には、ファイルの名前が残ることを知らせる。
+    let mut client = Client::open(&root, &json!({}));
+    let renamed = client.rename(&declared, (2, 6), "Bar");
+    assert_eq!(
+        renamed["result"],
+        json!({"changes": {
+            uri(&declared): [edit(2, 6)],
+            uri(&using): [edit(1, 6), edit(2, 9), edit(3, 9)],
+        }})
+    );
+    assert_eq!(
+        client.shown(),
+        [format!(
+            "{warning}\nファイルの名前は変えていません: src/Foo.php → Bar.php"
+        )]
+    );
+}
+
+#[test]
+fn renaming_tells_what_is_left() {
+    let uses: String = (0..7).map(|_| "$x->run();\n").collect();
+    let text =
+        format!("<?php\nclass A extends Lost {{ function run() {{ $a = 1; $a; }} }}\n{uses}");
+    let root = project("rename_left", &[("a.php", &text)]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &renames());
+    let renamed = client.rename(&path, place(&text, "run()"), "go");
+    let changes = &renamed["result"]["documentChanges"];
+    assert_eq!(changes.as_array().unwrap().len(), 1);
+    assert_eq!(changes[0]["edits"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        client.shown(),
+        [
+            "同じ名前で、指すものが分からない 7 か所は変えていません: a.php:3、a.php:4、a.php:5、a.php:6、a.php:7、ほか 2 行\n\
+          Lost が見つからないので、上書きの関係を確かめられませんでした"
+        ]
+    );
+    // 残るものがなければ、何も見せない。`$` は、付けても付けなくてもよい。
+    for name in ["$b", "b"] {
+        let renamed = client.rename(&path, place(&text, "$a;"), name);
+        let edits = &renamed["result"]["documentChanges"][0]["edits"];
+        assert_eq!(edits.as_array().unwrap().len(), 2);
+        assert_eq!(edits[0]["newText"], "b");
+        assert_eq!(edits[0]["range"]["start"]["character"], 41);
+    }
+    assert_eq!(client.shown(), [""; 0]);
+}
+
+#[test]
+fn renaming_is_refused_with_a_reason() {
+    let text = "<?php
+namespace App\\Models;
+use App\\Models\\Post as Article;
+trait T { function run() {} }
+class Post extends \\V { use T { run as go; } function __toString() { $this->go(); $x->run(); return self::class; } function mine() {} }
+/** @param Article $a */ function f(Article $a) {}
+strlen('');
+";
+    let vendor = "<?php class V { function outer() {} } (new V)->outer();";
+    let root = project("refused", &[("a.php", text), ("vendor/v.php", vendor)]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &renames());
+    for (needle, skip, reason) in [
+        (
+            "go();",
+            1,
+            "go は App\\Models\\T::run の別の書き方なので、ここからは名前を変えられない",
+        ),
+        (
+            "self::",
+            0,
+            "self は App\\Models\\Post の別の書き方なので、ここからは名前を変えられない",
+        ),
+        (
+            "Article;",
+            0,
+            "Article は App\\Models\\Post の別の書き方なので、ここからは名前を変えられない",
+        ),
+        (
+            "Article $a) {",
+            0,
+            "Article は App\\Models\\Post の別の書き方なので、ここからは名前を変えられない",
+        ),
+        (
+            "Article $a */",
+            0,
+            "Article は App\\Models\\Post の別の書き方なので、ここからは名前を変えられない",
+        ),
+        ("Models\\Post", 0, "名前空間の名前は変えられない"),
+        (
+            "$this",
+            0,
+            "$this は、PHP が意味を決めている名前なので変えられない",
+        ),
+        (
+            "run(); return",
+            0,
+            "run の指すものが分からないので変えられない",
+        ),
+        (
+            "__toString",
+            0,
+            "__toString は、PHP が意味を決めている名前なので変えられない",
+        ),
+        (
+            "strlen",
+            0,
+            "プロジェクトの外の strlen も変えることになるので変えられない（PHP の標準の宣言）",
+        ),
+    ] {
+        let (line, column) = place(text, needle);
+        assert_eq!(client.refusal(&path, (line, column + skip)), reason);
+    }
+    let outer = client.refusal(
+        &root.join("vendor/v.php"),
+        (0, vendor.find("outer").unwrap()),
+    );
+    assert!(
+        outer.starts_with("プロジェクトの外の V::outer も"),
+        "{outer}"
+    );
+
+    // 新しい名前で決まるもの。
+    for (name, reason) in [
+        ("1a", "1a は、PHP の名前として使えない"),
+        ("run", "App\\Models\\T::run は、すでに使われている"),
+    ] {
+        let refused = client.rename(&path, place(text, "mine()"), name);
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with(reason), "{message}");
+    }
+    // 名前のない所では、始めさせない。
+    assert_eq!(
+        client.request("textDocument/prepareRename", &at(&path, 0, 0)),
+        Value::Null
+    );
+    assert_eq!(client.shown(), [""; 0]);
+}
+
+#[test]
+fn definitions_of_the_surrounding_class_and_names_in_docblocks() {
+    let text = "<?php
+namespace N;
+class Base { const X = 1; function __construct() {} }
+#[\\Attribute]
+class Mark {}
+/**
+ * @method Base make()
+ * @see Child::own()
+ * @see Child::$all
+ */
+#[Mark]
+class Child extends Base {
+    /** @var Base[] about Mark */
+    public $all;
+    /** @param Mark $x @return self */
+    function own($x): static { $this->all; new parent; self::X; new static; }
+    function other(): self { return new class { function f(): self { return $this; } }; }
+}
+trait T { function f(): self { return $this; } }
+new Base;
+";
+    let root = project("surrounding", &[("a.php", text)]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    for (needle, skip, expected) in [
+        ("static {", 0, Some(11)),
+        ("$this->all", 0, Some(11)),
+        ("parent;", 0, Some(2)),
+        ("self::X", 0, Some(11)),
+        ("static;", 0, Some(11)),
+        ("self { return new class", 0, Some(11)),
+        // 無名クラスには、名前がない。
+        ("self { return $this; } }; }", 0, None),
+        ("$this; } }; }", 0, None),
+        ("self { return $this; } }\n", 0, Some(18)),
+        ("$this; } }\n", 0, Some(18)),
+        // コンストラクターではなく、クラス。
+        ("Base;", 0, Some(2)),
+        ("Mark]", 0, Some(4)),
+        ("Base make", 0, Some(2)),
+        ("Child::own", 0, Some(11)),
+        ("own()", 1, Some(15)),
+        ("$all\n", 1, Some(13)),
+        ("Base[]", 4, Some(2)),
+        ("Mark $x", 0, Some(4)),
+        // 実際の宣言のないメンバーと、文章の中の名前。
+        ("make()", 0, None),
+        ("Mark */", 0, None),
+    ] {
+        let (line, column) = place(text, needle);
+        let expected: Vec<_> = expected
+            .map(|line| ("a.php".to_owned(), line))
+            .into_iter()
+            .collect();
+        assert_eq!(
+            client.defined(&path, (line, column + skip)),
+            expected,
+            "{needle}"
+        );
+    }
+    assert_eq!(
+        client.hover(&path, place(text, "$this->all")),
+        "$this: N\\Child"
+    );
+    assert_eq!(client.hover(&path, place(text, "Mark $x")), "class N\\Mark");
+}
+
+/// 検索に時間のかかるプロジェクト。どのファイルも `A::run` を 1 回使う。
+fn heavy(name: &str, files: usize) -> PathBuf {
+    let body = "$a = [1, 2, 3]; foreach ($a as $b) { $c = $b + 1; if ($c) { $a[] = $c; } }\n";
+    let used = format!("<?php\n(new A)->run();\n{}", body.repeat(200));
+    let names: Vec<String> = (0..files).map(|number| format!("u{number}.php")).collect();
+    let mut sources = vec![("a.php", "<?php\nclass A { function run() {} }\n")];
+    sources.extend(names.iter().map(|name| (&**name, &*used)));
+    project(name, &sources)
+}
+
+#[test]
+fn long_searches_do_not_delay_other_requests() {
+    let root = heavy("long_search", 400);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    client.hover(&path, (1, 6));
+    let mut params = at(&path, 1, 19);
+    params["context"] = json!({"includeDeclaration": false});
+
+    let search = client.send("textDocument/references", &params);
+    // 応答のスレッドより多く頼んでも、詰まらない。
+    let cancelled: Vec<i64> = (0..3)
+        .map(|_| client.send("textDocument/references", &params))
+        .collect();
+    for id in &cancelled {
+        client.notify("$/cancelRequest", &json!({"id": id}));
+        assert_eq!(client.response(*id)["error"]["code"], REQUEST_CANCELLED);
+    }
+    assert_eq!(client.hover(&path, (1, 6)), "class A");
+    assert_eq!(client.defined(&path, (1, 6)), [("a.php".into(), 1)]);
+    assert!(
+        client.others.iter().all(|message| message["id"] != search),
+        "検索が先に終わった"
+    );
+    let found = client.response(search);
+    assert_eq!(found["result"].as_array().unwrap().len(), 400);
+}
+
+#[test]
+fn searches_follow_edits_made_while_they_run() {
+    let root = heavy("edited_search", 200);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &renames());
+    client.hover(&path, (1, 6));
+    let mut params = at(&path, 1, 19);
+    params["context"] = json!({"includeDeclaration": false});
+    params["newName"] = json!("go");
+
+    // ほかのファイルの変更は、答えに入れる。
+    let search = client.send("textDocument/references", &params);
+    let renaming = client.send("textDocument/rename", &params);
+    client.did_open(&root.join("new.php"), "<?php\n(new A)->run(); $x->run();\n");
+    let found = client.response(search);
+    assert_eq!(found["result"].as_array().unwrap().len(), 202);
+    let changes = client.response(renaming);
+    let changes = changes["result"]["documentChanges"].as_array().unwrap();
+    assert_eq!(changes.len(), 202);
+    // 作り直しても、知らせるのは 1 回。
+    assert_eq!(client.shown().len(), 1);
+
+    // 尋ねたファイルの変更なら、尋ね直してもらう。
+    let search = client.send("textDocument/rename", &params);
+    client.did_open(&path, "<?php\n\nclass A { function run() {} }\n");
+    assert_eq!(client.response(search)["error"]["code"], CONTENT_MODIFIED);
+    assert_eq!(client.shown(), [""; 0]);
+}
+
+#[test]
+fn a_file_that_disappeared_is_reported() {
+    let root = project(
+        "disappeared",
+        &[("a.php", "<?php\nclass A {}\n"), ("b.php", "<?php new A;")],
+    );
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    client.hover(&path, (1, 6));
+    fs::remove_file(root.join("b.php")).unwrap();
+    let mut params = at(&path, 1, 6);
+    params["context"] = json!({"includeDeclaration": false});
+    let id = client.send("textDocument/references", &params);
+    let error = client.response(id)["error"].clone();
+    assert_eq!(error["code"], REQUEST_FAILED);
+    assert!(error["message"].as_str().unwrap().contains("b.php"));
+}
+
+/// 名前の位置から、指すもの。
+#[derive(Default)]
+struct Symbols(HashMap<usize, Symbol>);
+
+impl Observer for Symbols {
+    fn reference(&mut self, range: TextRange, symbol: Option<&Symbol>) {
+        if let Some(symbol) = symbol {
+            self.0.insert(range.start as usize, symbol.clone());
+        }
+    }
+}
+
+/// 索引にある、ソースのある宣言。
+fn declared(index: &Index, symbol: &Symbol) -> Vec<Location> {
+    let classes = |name: &str| index.classes(name).collect::<Vec<_>>();
+    let found: Vec<(Option<&Path>, TextRange)> = match symbol {
+        Symbol::Class(name) => classes(name).iter().map(|(p, c)| (*p, c.range)).collect(),
+        Symbol::Function(name) => index.functions(name).map(|(p, f)| (p, f.range)).collect(),
+        Symbol::GlobalConstant(name) => index.constants(name).map(|(p, c)| (p, c.range)).collect(),
+        Symbol::Method { class, name } => (classes(class).iter())
+            .filter_map(|(path, class)| {
+                let mut methods = class.methods.iter();
+                let method = methods.find(|m| m.name.eq_ignore_ascii_case(name))?;
+                Some((*path, method.range))
+            })
+            .collect(),
+        Symbol::Property { class, name } => (classes(class).iter())
+            .filter_map(|(path, class)| {
+                let property = class.properties.iter().find(|p| p.name == *name)?;
+                Some((*path, property.range))
+            })
+            .collect(),
+        Symbol::Constant { class, name } => (classes(class).iter())
+            .filter_map(|(path, class)| {
+                let constant = class.constants.iter().find(|c| c.name == *name)?;
+                Some((*path, constant.range))
+            })
+            .collect(),
+        Symbol::Variable(_) => Vec::new(),
+    };
+    let places = found.into_iter().filter_map(|(path, range)| {
+        let path = path?.to_owned();
+        Some(Location { path, range })
+    });
+    places.collect()
+}
+
+/// サンプルについて、ライブラリと同じ答えを返すこと。
+#[test]
+fn samples_have_the_same_answers_as_the_library() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let (mut searches, mut definitions) = (0, 0);
+    for (sample, directories) in SAMPLES {
+        let root = fixtures.join(sample);
+        let index = index_directory(&root).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let project = Project {
+            index: &index,
+            root: &root,
+            read: &|path| fs::read(path).ok(),
+            cancelled: &cancelled,
+        };
+        let shown = |places: &[Location]| -> BTreeSet<(String, String)> {
+            let places = places.iter().map(|place| {
+                let source = fs::read(&place.path).unwrap();
+                let before = &source[..place.range.start as usize];
+                let line = before.iter().filter(|byte| **byte == b'\n').count();
+                let start = before.iter().rposition(|byte| *byte == b'\n');
+                let before = &before[start.map_or(0, |at| at + 1)..];
+                let column = String::from_utf8_lossy(before).encode_utf16().count();
+                (uri(&place.path), format!("{line}:{column}"))
+            });
+            places.collect()
+        };
+        let answered = |found: &Value| -> BTreeSet<(String, String)> {
+            let found = found.as_array().unwrap().iter();
+            found
+                .map(|location| {
+                    let uri = location["uri"].as_str().unwrap().to_owned();
+                    (uri, start(&location["range"]))
+                })
+                .collect()
+        };
+        let mut client = Client::open(&root, &json!({}));
+        for directory in directories {
+            for path in php_files(&root.join(directory)).unwrap() {
+                let source = fs::read_to_string(&path).unwrap();
+                let arena = LocalArena::new();
+                let mut symbols = Symbols::default();
+                analyze(parse(&arena, source.as_bytes()), &index, &mut symbols);
+                for annotation in annotations(&source, sample) {
+                    let before = &source[..annotation.start];
+                    let line = before.matches('\n').count();
+                    let column = before.len() - before.rfind('\n').map_or(0, |at| at + 1);
+                    let name = format!("{}:{} {}", path.display(), line + 1, annotation.value);
+                    if annotation.kind == "decl" {
+                        let symbol = parse_symbol(&index, annotation.value);
+                        let expected = find(&project, &path, &symbol).unwrap();
+                        let mut params = at(&path, line, column);
+                        params["context"] = json!({"includeDeclaration": true});
+                        let found = client.request("textDocument/references", &params);
+                        let found = answered(&found);
+                        let expected = shown(
+                            &[expected.declarations, expected.references, expected.maybe].concat(),
+                        );
+                        // 引数でもあるプロパティでは、引数としての参照も加わる。
+                        assert!(found.is_superset(&expected), "{name}");
+                        if !source[annotation.start..].starts_with('$') {
+                            assert_eq!(found, expected, "{name}");
+                        }
+                        searches += 1;
+                    } else if annotation.kind == "def" && !annotation.value.starts_with('@') {
+                        let symbol = symbols.0.get(&annotation.start);
+                        let expected = symbol.map_or(Vec::new(), |symbol| declared(&index, symbol));
+                        let expected: BTreeSet<_> = shown(&expected)
+                            .into_iter()
+                            .map(|(uri, place)| (uri, place.split(':').next().unwrap().to_owned()))
+                            .collect();
+                        let found: BTreeSet<_> =
+                            answered(&client.definition(&path, (line, column)))
+                                .into_iter()
+                                .map(|(uri, place)| {
+                                    (uri, place.split(':').next().unwrap().to_owned())
+                                })
+                                .collect();
+                        assert_eq!(found, expected, "{name}");
+                        definitions += 1;
+                    }
+                }
+            }
+        }
+    }
+    println!("参照 {searches} 件、定義 {definitions} 件");
+    assert!(searches > 0 && definitions > 0);
 }
