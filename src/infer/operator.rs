@@ -45,6 +45,12 @@ pub(super) fn logical(left: &Type, right: &Type, evaluate: impl Fn(bool, bool) -
 
 pub(super) fn operate(operation: Operation, left: Type, right: Type) -> Type {
     match operation {
+        // 空の配列に足すと、右の配列そのものになる。
+        Operation::Arithmetic(Arithmetic::Add)
+            if left == Type::ArrayLiteral([].into()) && !right.is_defined() =>
+        {
+            Type::array_of(Type::Missing)
+        }
         Operation::Arithmetic(Arithmetic::Add) if left.is_array() => {
             Type::intersection([left, right]).reduce()
         }

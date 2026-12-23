@@ -166,6 +166,23 @@ fn values_taken_from_an_array_that_may_be_empty() {
         "$a = ['x']; while ($u) { show(array_pop($a), $a); }",
         &["?string", "array<int,string>"],
     );
+    // 前の回に足している。
+    check(
+        "$a = []; foreach ($u as $v) { show(array_pop($a), $a, array_key_last($a)); $a[] = 'x'; }
+         $b = array_fill(0, 2, []); show($b[0]);
+         $c = []; foreach ($u as $v) { $c += $v; } show(array_unique($c));
+         $d = []; foreach ($u as $v) { $d += ['a']; } show(array_unique($d));
+         $e = []; $f = function ($v) use (&$e) { $e[] = $v; }; $f(1); show(array_unique($e));",
+        &[
+            "mixed",
+            "array",
+            "string|int|null",
+            "array",
+            "array",
+            "array",
+            "array",
+        ],
+    );
 }
 
 #[test]

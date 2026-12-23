@@ -15,7 +15,7 @@ use mago_syntax::cst::{
 
 use super::Analyzer;
 use super::array::Items;
-use super::narrow::{members, type_check};
+use super::narrow::{is_single_value, members, type_check};
 use super::operator::{Operation, operate};
 use crate::index::{ClassKind, Parameter};
 use crate::names::{text, variable_name, written};
@@ -144,6 +144,16 @@ fn flags(expression: &Expression, r#type: &Type) -> Option<i64> {
     }
 }
 
+/// ループの中で読んだ配列の型。`$list = []` の後のループでは、前の回に要素を足している。
+fn in_loop(expression: &Expression, r#type: &Type) -> Type {
+    match r#type {
+        Type::ArrayLiteral(items) if items.is_empty() && !is_written_array(expression) => {
+            Type::array_of(Type::Missing)
+        }
+        other => other.clone(),
+    }
+}
+
 /// 配列の中身。空だと分かっている配列では、どちらも `never`。
 struct Contents {
     /// 分からなければ `None`。
@@ -155,7 +165,13 @@ impl Contents {
     /// `type` の配列の中身。標準の関数に配列でないものを渡すと例外になるので、配列の部分だけを見る。
     fn of(r#type: &Type) -> Option<Self> {
         let types = members(r#type);
-        let unknown = |t: &Type| matches!(t, Type::Missing | Type::Mixed | Type::Iterable);
+        // `$a + $b` の型は、`A&B` になる。
+        let unknown = |t: &Type| {
+            matches!(
+                t,
+                Type::Missing | Type::Mixed | Type::Iterable | Type::Intersection(_)
+            )
+        };
         if types.iter().any(unknown) {
             return None;
         }
@@ -225,9 +241,11 @@ fn either(types: impl IntoIterator<Item = Type>) -> Type {
     }
 }
 
-/// スカラーのリテラルだけを、その値の属する型にする。配列の形は残す。
+/// スカラーのリテラルを、その値の属する型にする。配列の形は残す。
 fn widen(r#type: &Type) -> Type {
     let widened = members(r#type).into_iter().map(|t| match t {
+        // 後で要素を足す、初期値のことが多い。
+        Type::ArrayLiteral(items) if items.is_empty() => Type::array_of(Type::Missing),
         Type::ArrayLiteral(_) => t,
         other => other.generalize(),
     });
@@ -312,6 +330,18 @@ fn replaced(subject: &Type) -> Option<Type> {
 }
 
 impl Analyzer<'_> {
+    /// [`Arguments`] に渡す、引数の型。
+    pub(super) fn argument_types(&self, list: &ArgumentList, types: Vec<Type>) -> Vec<Type> {
+        if self.loops == 0 {
+            return types;
+        }
+        let arguments = list.arguments.iter().map(Argument::value);
+        let types = arguments.zip(&types);
+        types
+            .map(|(argument, r#type)| in_loop(argument, r#type))
+            .collect()
+    }
+
     /// 標準の関数 `name` の、宣言より詳しい戻り値の型。
     pub(super) fn builtin_return(&self, name: &str, arguments: &Arguments) -> Option<Type> {
         let contents = |position: usize| Contents::of(arguments.r#type(position)?);
@@ -485,7 +515,9 @@ impl Analyzer<'_> {
         let checked = type_check(name).filter(|(_, exact)| *exact);
         let (wanted, _) = checked?;
         let value = arguments.r#type(0)?;
-        value.scalar()?;
+        if !is_single_value(value) {
+            return None;
+        }
         let wanted = members(&wanted);
         let holds = wanted.iter().any(|wanted| self.covers(wanted, value));
         Some(Type::BoolLiteral(holds))
@@ -650,7 +682,11 @@ impl Analyzer<'_> {
             return Some(returned);
         }
         // 要素がなければ、初期値のまま。
-        let initial = arguments.r#type(2).map_or(Type::Null, widen);
+        let initial = match arguments.r#type(2) {
+            None => Type::Null,
+            Some(initial) if initial.is_array() => initial.clone(),
+            Some(initial) => widen(initial),
+        };
         Some(either([initial, returned]))
     }
 

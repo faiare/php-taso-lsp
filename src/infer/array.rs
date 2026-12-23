@@ -49,7 +49,15 @@ impl Analyzer<'_> {
             Type::Null => Type::ArrayLiteral([].into()),
             array if array.is_array() => array,
             // `ArrayAccess` を実装したオブジェクトかもしれないので、変えない。
-            _ => return,
+            _ => {
+                if let Expression::Variable(Variable::Direct(variable)) = target
+                    && let Some(written) = self.scope.written.get_mut(&variable_name(variable))
+                {
+                    // 外側の配列に、要素が足される。
+                    written.push(Type::Missing);
+                }
+                return;
+            }
         };
         let changed = change(&array);
         self.assign(target, changed);

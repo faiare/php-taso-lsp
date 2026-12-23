@@ -773,7 +773,10 @@ impl Analyzer<'_> {
             _ if general == specific => true,
             (Type::Mixed, _) => *specific != Type::Missing,
             (Type::Intersection(parts), _) => parts.iter().all(|part| self.covers(part, specific)),
-            (_, Type::Intersection(parts)) => parts.iter().any(|part| self.covers(general, part)),
+            // `$a + $b` の型の `A&B` は、両方の要素を持つ配列。
+            (_, Type::Intersection(parts)) if !general.is_array() => {
+                parts.iter().any(|part| self.covers(general, part))
+            }
             (Type::Object, Type::Class { .. } | Type::Closure { .. } | Type::EnumCase { .. })
             | (Type::Callable, Type::Closure { .. })
             | (Type::String, Type::ClassString(_))
@@ -875,7 +878,7 @@ fn is_check(name: &str) -> bool {
 }
 
 /// 表す値が 1 つだけの型か。クラスの名前は、子クラスのことがある。
-fn is_single_value(r#type: &Type) -> bool {
+pub(super) fn is_single_value(r#type: &Type) -> bool {
     match r#type {
         Type::ClassString(_) => false,
         Type::EnumCase { .. } => true,

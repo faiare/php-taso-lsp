@@ -66,6 +66,7 @@ impl<'a> Analyzer<'a> {
                 }
                 let mut member = self.named_function(name);
                 let list = &call.argument_list;
+                let arguments = self.argument_types(list, arguments);
                 let arguments = Arguments::new(list, &arguments, member.parameters());
                 let mut reference = None;
                 let mut assertions = Vec::new();
