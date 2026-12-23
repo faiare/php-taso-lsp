@@ -165,7 +165,8 @@ fn code_that_uses_php_is_inferred() {
             "float",
             "Closure(string): int",
             "string",
-            "?string[]",
+            // 宣言は `?string[]`。`PREG_UNMATCHED_AS_NULL` を渡さなければ、null は入らない。
+            "string[]",
         ]
     );
 }
