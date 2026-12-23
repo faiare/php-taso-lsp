@@ -122,6 +122,16 @@ pub struct Received<'a> {
     pub is_exact: bool,
 }
 
+/// テンプレートに渡すもの。
+#[derive(Default)]
+pub struct Passed {
+    pub variables: Vec<(Arc<str>, Type)>,
+    /// `<x-…>` に書いたとおりの名前の属性。変数にしたものは、[`Self::variables`] にも入れる。
+    pub attributes: Vec<(Arc<str>, Type)>,
+    /// ほかの変数も渡すことがある。
+    pub is_open: bool,
+}
+
 /// 評価しながら分かったことを受け取る。知らせる順は、評価した順。
 ///
 /// 使うものだけを実装する。
@@ -156,8 +166,8 @@ pub trait Observer {
     /// 引数を受け取る宣言が、1 つに決まる呼び出し。
     fn received(&mut self, _received: Received) {}
 
-    /// テンプレート `view` に、`variables` を渡して使う。`is_open` なら、ほかの変数も渡すことがある。
-    fn rendered(&mut self, _view: &str, _variables: &[(Arc<str>, Type)], _is_open: bool) {}
+    /// テンプレート `view` に、`passed` を渡して使う。
+    fn rendered(&mut self, _view: &str, _passed: &Passed) {}
 
     /// `kind` の名前として読まれる文字列。`is_required` なら、なければ必ず例外になる。
     fn key(&mut self, _range: TextRange, _kind: KeyKind, _name: &str, _is_required: bool) {}

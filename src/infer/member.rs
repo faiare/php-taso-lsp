@@ -84,11 +84,8 @@ impl<'a> Analyzer<'a> {
                 if name.value().starts_with(b"x-") || name.value().starts_with(b"/") {
                     self.component(name, list, &arguments);
                 }
-                for (name, default) in self.framework.declared(name.value(), &arguments) {
-                    let given = self.scope.types.entry(name).or_default();
-                    if let Some(default) = default {
-                        *given = Type::known_union([given.clone(), default]);
-                    }
+                if let Some(declared) = self.framework.declared(name.value(), &arguments) {
+                    self.declare_received(declared);
                 }
                 if let Some((name, made)) = self.framework.injected(name.value(), &arguments) {
                     self.scope.types.insert(name, made);

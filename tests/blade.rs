@@ -627,7 +627,14 @@ fn components_receive_the_types_of_their_attributes() {
     card(
         "<x-card user-name=\"{{ $title }}\" is_new b=c d=\"\" ::e=\"f\" />",
         "{{ show($userName, $is_new, $isNew, $b, $d, $e) }}",
-        &["string", "bool", "bool", "string", "string", "<missing>"],
+        &[
+            "string",
+            "<missing>",
+            "bool",
+            "string",
+            "string",
+            "<missing>",
+        ],
     );
     // 渡す値の違う所がある。
     let twice = "<x-card :post=\"$post\" /> <x-card :post=\"$title\" />";
@@ -638,6 +645,7 @@ fn components_receive_the_types_of_their_attributes() {
         "<x-card :post=\"$post\" /> <x-card {{ $attributes->merge(['a' => 1]) }} />",
         "<x-card :post=\"$post\" @if($title) :title=\"$title\" @endif />",
         "<x-card :post=\"$unknown\" />",
+        "<x-card :post=\"$post\" /> <x-card :attributes=\"$title\" />",
         "<x-other :post=\"$post\" />",
     ] {
         card(page, show, &["<missing>"]);
@@ -651,6 +659,11 @@ fn components_receive_the_types_of_their_attributes() {
     ] {
         card(page, "{{ show($footNote) }}", &[slot]);
     }
+    card(
+        "<x-card><x-slot name=\"foot_note\">a</x-slot><x-slot name=\"a-b\">a</x-slot></x-card>",
+        "{{ show($foot_note, $footNote, $aB) }}",
+        &[slot, "<missing>", "<missing>"],
+    );
     let other = "<x-card :post=\"$post\"><x-other><x-slot:post>a</x-slot></x-other></x-card>";
     card(other, show, &[post]);
     let named = "<x-card :post=\"$post\"><x-slot :name=\"$title\">a</x-slot></x-card>";
@@ -664,6 +677,38 @@ fn declared_properties_are_also_of_the_type_of_their_defaults() {
         page,
         "@props(['post', 'title' => null, 'size' => 1]) {{ show($post, $title, $size) }}",
         &["App\\Models\\Post", "?string", "<missing>"],
+    );
+    // 書いていない属性は、変数でなくなる。名前の形を変えたものは残る。
+    let page =
+        "<x-card :post=\"$post\" user_name=\"a\" size=\"b\"><x-slot:foot>a</x-slot></x-card>";
+    card(
+        page,
+        "{{ show($post) }} @props(['size']) {{ show($post, $size, $userName, $user_name, $foot) }}",
+        &[
+            "App\\Models\\Post",
+            "<missing>",
+            "string",
+            "string",
+            "<missing>",
+            "Illuminate\\View\\ComponentSlot",
+        ],
+    );
+    card(
+        page,
+        "@props(['user_name' => null]) {{ show($user_name) }}",
+        &["?string"],
+    );
+    // 名前の分からないものがあれば、消えるとは限らない。
+    card(
+        page,
+        "@props([$a]) {{ show($post) }}",
+        &["App\\Models\\Post"],
+    );
+    // 属性のほかから渡したものは残る。
+    card(
+        "<x-card :post=\"$post\" /> @include('components.card', ['post' => 1])",
+        "@props(['size']) {{ show($post) }}",
+        &["int"],
     );
     card(
         page,

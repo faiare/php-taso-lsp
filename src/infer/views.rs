@@ -16,10 +16,10 @@ use mago_syntax::cst::{
 };
 
 use super::functions::Arguments;
-use super::{Analyzer, Env, KeyKind, Observer, Symbol, evaluate};
+use super::{Analyzer, Env, KeyKind, Observer, Passed, Symbol, evaluate};
 use crate::blade::view;
 use crate::framework::views::Renderer;
-use crate::framework::{Framework, Keys, Renders, SLOT};
+use crate::framework::{Declared, Framework, Keys, Renders, SLOT};
 use crate::index::{Index, MemberKind, Parameter, Visibility};
 use crate::names::{string_content, text, variable_name};
 use crate::parse::TextRange;
@@ -78,78 +78,128 @@ impl Rendering {
     }
 }
 
-/// 1 か所で `view` に渡した変数と、その型。
+/// 1 か所で `view` に渡したもの。
 struct Given {
     view: FileId,
-    variables: Vec<(Arc<str>, Type)>,
-    is_open: bool,
+    passed: Passed,
 }
 
 struct Rendered(Vec<Given>);
 
 impl Observer for Rendered {
-    fn rendered(&mut self, name: &str, variables: &[(Arc<str>, Type)], is_open: bool) {
-        let variables = variables.iter();
+    fn rendered(&mut self, name: &str, passed: &Passed) {
+        let general = |given: &[(Arc<str>, Type)]| {
+            let given = given.iter();
+            given
+                .map(|(name, t)| (name.clone(), t.generalize()))
+                .collect()
+        };
         self.0.push(Given {
             view: view(name),
-            variables: variables
-                .map(|(name, t)| (name.clone(), t.generalize()))
-                .collect(),
-            is_open,
+            passed: Passed {
+                variables: general(&passed.variables),
+                attributes: general(&passed.attributes),
+                is_open: passed.is_open,
+            },
         });
     }
 }
 
-/// `view` の始まりで見える変数と、ほかにも変数を渡すことがあるか。
+/// `<x-…>` の属性として渡されたもの。
+#[derive(Default)]
+pub(super) struct Attributes {
+    /// 書いたとおりの名前と、その型。
+    types: Env,
+    /// 同じ名前の変数が、属性のほかからも渡されるときの、その型。
+    others: Env,
+}
+
+/// `view` の始まりで分かること。
+pub(super) struct Start {
+    pub variables: Env,
+    pub attributes: Attributes,
+    /// ほかにも変数を渡すことがあるか。
+    pub is_open: bool,
+}
+
+/// 名前ごとの、渡した型。
+#[derive(Default)]
+struct Types(HashMap<Arc<str>, Vec<Type>>);
+
+impl Types {
+    fn add(&mut self, name: &Arc<str>, r#type: &Type) {
+        let types = self.0.entry(name.clone()).or_default();
+        if !types.contains(r#type) {
+            types.push(r#type.clone());
+        }
+    }
+
+    /// `is_open` なら、型は分からない。
+    fn joined(self, is_open: bool) -> impl Iterator<Item = (Arc<str>, Type)> {
+        let types = self.0.into_iter();
+        types.map(move |(name, given)| {
+            let known = || Type::known_union(given);
+            (name, if is_open { Type::Missing } else { known() })
+        })
+    }
+}
+
+/// `view` の始まりで見える変数。
 pub(super) fn given(
     view: FileId,
     index: &Index,
     framework: &Framework,
     rendering: &Rendering,
-) -> (Env, bool) {
+) -> Start {
     let shared = framework.shared().into_iter();
-    let mut types: Env = shared.map(|(name, t)| (name.into(), t)).collect();
+    let mut start = Start {
+        variables: shared.map(|(name, t)| (name.into(), t)).collect(),
+        attributes: Attributes::default(),
+        is_open: false,
+    };
     if rendering.views.borrow().contains(&view) {
         // 自分に戻ってきた。引き継ぐ変数は、始めに外から渡したものしかない。
         rendering.cut();
-        return (types, false);
+        return start;
     }
     if rendering.views.borrow().len() >= MAX_DEPTH {
         rendering.cut();
-        return (types, true);
+        start.is_open = true;
+        return start;
     }
     rendering.views.borrow_mut().push(view);
-    let mut variables: HashMap<Arc<str>, Vec<Type>> = HashMap::default();
-    let mut is_open = false;
+    let (mut variables, mut attributes) = (Types::default(), Types::default());
+    let mut others = Types::default();
     let mut is_used = false;
     for renderer in index.renderers(view) {
         is_used = true;
         let Some(given) = rendering.given_by(renderer, index) else {
-            is_open = true;
+            start.is_open = true;
             break;
         };
-        for given in given.iter().filter(|given| given.view == view) {
-            is_open |= given.is_open;
-            for (name, r#type) in &given.variables {
-                let types = variables.entry(name.clone()).or_default();
-                if !types.contains(r#type) {
-                    types.push(r#type.clone());
+        for Given { passed, .. } in given.iter().filter(|given| given.view == view) {
+            start.is_open |= passed.is_open;
+            for (name, r#type) in &passed.variables {
+                variables.add(name, r#type);
+                if !passed.attributes.iter().any(|(written, _)| written == name) {
+                    others.add(name, r#type);
                 }
+            }
+            for (name, r#type) in &passed.attributes {
+                attributes.add(name, r#type);
             }
         }
     }
     rendering.views.borrow_mut().pop();
     // 使う所が見つからなければ、名前を組み立てて使っている。
-    let is_open = is_open || !is_used;
-    for (name, given) in variables {
-        let r#type = if is_open {
-            Type::Missing
-        } else {
-            Type::known_union(given)
-        };
-        types.insert(name, r#type);
-    }
-    (types, is_open)
+    start.is_open |= !is_used;
+    let is_open = start.is_open;
+    start.variables.extend(variables.joined(is_open));
+    start.attributes = Attributes {
+        types: attributes.joined(is_open).collect(),
+        others: others.joined(is_open).collect(),
+    };
+    start
 }
 
 impl Analyzer<'_> {
@@ -191,7 +241,12 @@ impl Analyzer<'_> {
             variables.retain(|(name, _)| !rendered.given.iter().any(|(given, _)| given == name));
             variables.extend(rendered.given);
             let is_open = rendered.is_open || rendered.inherits && self.scope.has_unknown_names;
-            self.observer.rendered(&rendered.view, &variables, is_open);
+            let passed = Passed {
+                variables,
+                is_open,
+                ..Passed::default()
+            };
+            self.observer.rendered(&rendered.view, &passed);
         }
     }
 
@@ -226,15 +281,14 @@ impl Analyzer<'_> {
         }
         let views = self.framework.component(name);
         self.components.push(name.into());
-        let mut variables = Vec::new();
-        let mut is_open = false;
+        let mut passed = Passed::default();
         for (argument, r#type) in list.arguments.iter().zip(types) {
             let name = match argument {
                 Argument::Named(argument) => text(argument.name.value),
                 Argument::Positional(argument) => match argument.value {
                     // `{{ $attributes }}` で、受け取った属性をまとめて渡す。
                     _ if argument.ellipsis.is_some() => {
-                        is_open = true;
+                        passed.is_open = true;
                         continue;
                     }
                     // `:$post`。
@@ -244,11 +298,16 @@ impl Analyzer<'_> {
                     _ => continue,
                 },
             };
-            let names = self.framework.attribute_variables(&name).into_iter();
-            variables.extend(names.map(|name| (name, r#type.clone())));
+            // 渡した中身も変数になる。`{{ $attributes }}` は、これの略。
+            passed.is_open |= name == "attributes";
+            let variable = self.framework.attribute_variable(&name);
+            passed
+                .variables
+                .extend(variable.map(|variable| (variable, r#type.clone())));
+            passed.attributes.push((name.into(), r#type.clone()));
         }
         for view in views {
-            self.observer.rendered(&view, &variables, is_open);
+            self.observer.rendered(&view, &passed);
         }
     }
 
@@ -266,20 +325,48 @@ impl Analyzer<'_> {
                     matches!(argument, Argument::Named(named) if named.name.value == b"name");
                 is_name.then_some(r#type)
             });
-        let name = match (name, given) {
-            (Some(name), _) => Some(name),
-            (None, Some(Type::StringLiteral(name))) => Some(&**name),
+        let (name, is_inline) = match (name, given) {
+            (Some(name), _) => (Some(name), true),
+            (None, Some(Type::StringLiteral(name))) => (Some(&**name), false),
             (None, None) => return,
-            (None, Some(_)) => None,
+            (None, Some(_)) => (None, false),
         };
-        let names = name.map(|name| self.framework.attribute_variables(name));
-        let is_open = names.is_none();
-        let names = names.into_iter().flatten();
-        let given = Type::class(SLOT);
-        let variables: Vec<_> = names.map(|name| (name, given.clone())).collect();
+        let variable = name.and_then(|name| self.framework.slot_variable(name, is_inline));
+        let passed = Passed {
+            variables: variable
+                .map(|name| (name, Type::class(SLOT)))
+                .into_iter()
+                .collect(),
+            is_open: name.is_none(),
+            ..Passed::default()
+        };
         for view in self.framework.component(component) {
-            self.observer.rendered(&view, &variables, is_open);
+            self.observer.rendered(&view, &passed);
         }
+    }
+
+    /// `@props` か `@aware` を読んだ後の変数にする。
+    pub(super) fn declare_received(&mut self, declared: Declared) {
+        let received = std::mem::take(&mut self.received);
+        if declared.is_complete && !self.scope.has_unknown_names {
+            let is_declared =
+                |name: &str| declared.variables.iter().any(|(known, _)| **known == *name);
+            for name in received.types.keys().filter(|name| !is_declared(name)) {
+                match received.others.get(name) {
+                    Some(other) => self.scope.types.insert(name.clone(), other.clone()),
+                    None => self.scope.types.remove(name),
+                };
+            }
+        }
+        for (name, default) in declared.variables {
+            // `@props(['user_name'])` には、`<x-a user_name="…">` の値が入る。
+            let written = || received.types.get(&name).cloned().unwrap_or_default();
+            let given = self.scope.types.entry(name.clone()).or_insert_with(written);
+            if let Some(default) = default {
+                *given = Type::known_union([given.clone(), default]);
+            }
+        }
+        self.received = received;
     }
 
     /// 引数に書いた、設定やビューの名前を知らせる。

@@ -44,7 +44,7 @@ use crate::types::Type;
 use deferred::Deferred;
 pub use expression::SUPERGLOBALS;
 use narrow::{is_property, known};
-pub use observer::{Absent, KeyKind, Mention, Observer, Received, Role, Symbol};
+pub use observer::{Absent, KeyKind, Mention, Observer, Passed, Received, Role, Symbol};
 use outcome::Outcome;
 use views::Rendering;
 
@@ -140,11 +140,14 @@ fn evaluate(
     let framework = Framework::of(index);
     class_names::visit(program, index, &framework, observer);
     let mut scope = Scope::default();
+    let mut received = views::Attributes::default();
     if let Syntax::Blade(view) = Syntax::written(program)
         && !checked
     {
-        let given = views::given(view, index, &framework, rendering);
-        (scope.types, scope.has_unknown_names) = given;
+        let start = views::given(view, index, &framework, rendering);
+        scope.types = start.variables;
+        scope.has_unknown_names = start.is_open;
+        received = start.attributes;
     }
     let deferred = Deferred::new(program);
     let mut analyzer = Analyzer {
@@ -161,6 +164,7 @@ fn evaluate(
         class: None,
         scope,
         components: Vec::new(),
+        received,
         loops: 0,
         outcome: Outcome::default(),
         exits: Vec::new(),
@@ -188,6 +192,8 @@ struct Analyzer<'a> {
     scope: Scope,
     /// 開いているコンポーネント `<x-…>` の名前。
     components: Vec<Box<str>>,
+    /// このテンプレートに渡された属性。
+    received: views::Attributes,
     /// 囲んでいるループの数。
     loops: usize,
     /// 評価している関数が返すもの。

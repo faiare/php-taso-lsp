@@ -6,7 +6,7 @@ use mago_syntax::cst::{Call, ClassLikeMemberSelector, Expression, Literal, Liter
 
 use super::{Laravel, lower_first, strip_word};
 use crate::framework::views::component_views;
-use crate::framework::{Rendered, Renders};
+use crate::framework::{Declared, Rendered, Renders};
 use crate::index::{Class, Index};
 use crate::infer::Symbol;
 use crate::names::text;
@@ -103,21 +103,25 @@ impl Laravel<'_> {
     }
 }
 
-/// 属性か `<x-slot>` の名前 `name` で渡す変数。
-pub(in crate::framework) fn attribute_variables(name: &str) -> Vec<Arc<str>> {
-    let camel: String = lower_first(&studly(name));
-    let mut names = vec![camel];
-    if names[0] != name {
-        names.push(name.to_owned());
+/// `<x-…>` の属性 `name` で渡す変数。
+pub(in crate::framework) fn attribute_variable(name: &str) -> Option<Arc<str>> {
+    variable(lower_first(&studly(name)))
+}
+
+/// `<x-slot:name>` か `<x-slot name="name">` で渡す変数。`-` を読み替えるのは、`is_inline`（前者）だけ。
+pub(in crate::framework) fn slot_variable(name: &str, is_inline: bool) -> Option<Arc<str>> {
+    if is_inline && name.contains('-') {
+        attribute_variable(name)
+    } else {
+        variable(name.to_owned())
     }
-    let is_name = |name: &String| {
-        let mut letters = name.chars();
-        letters.all(|letter| letter.is_alphanumeric() || letter == '_')
-            && !name.is_empty()
-            && !name.starts_with(|first: char| first.is_ascii_digit())
-    };
-    let names = names.into_iter().filter(is_name);
-    names.map(Into::into).collect()
+}
+
+/// `name` が、変数の名前に使えるなら返す。
+fn variable(name: String) -> Option<Arc<str>> {
+    let is_letter = |letter: char| letter.is_alphanumeric() || letter == '_';
+    let starts = name.starts_with(|first: char| is_letter(first) && !first.is_ascii_digit());
+    (starts && name.chars().all(is_letter)).then(|| name.into())
 }
 
 fn studly(name: &str) -> String {
@@ -148,30 +152,37 @@ pub(in crate::framework) fn included(name: &[u8]) -> Option<Renders> {
     }
 }
 
-/// `@props(['type' => 'info', 'message'])` の `type` と `message`。渡されなければ、付けた型になる。
-pub(in crate::framework) fn declared(
-    name: &[u8],
-    arguments: &[Type],
-) -> Vec<(Arc<str>, Option<Type>)> {
+/// `@props(['type' => 'info', 'message'])` か `@aware([…])`。
+pub(in crate::framework) fn declared(name: &[u8], arguments: &[Type]) -> Option<Declared> {
     // `@aware` の値は、外側のどのコンポーネントから来るか分からない。
     let is_aware = name == b"@aware";
+    if !is_aware && name != b"@props" {
+        return None;
+    }
     let [Type::ArrayLiteral(entries), ..] = arguments else {
-        return Vec::new();
+        return None;
     };
-    let names = entries.iter().filter_map(|entry| match entry {
-        (ArrayKey::String(name), default) => Some((name.clone(), Some(default.generalize()))),
-        (ArrayKey::Int(_), Type::StringLiteral(name)) => Some((name.clone(), None)),
-        _ => None,
-    });
-    let names = names.map(|(name, default)| {
+    let mut declared = Declared {
+        variables: Vec::new(),
+        is_complete: !is_aware,
+    };
+    for entry in entries.iter() {
+        let (name, default) = match entry {
+            (ArrayKey::String(name), default) => (name, Some(default.generalize())),
+            (ArrayKey::Int(_), Type::StringLiteral(name)) => (name, None),
+            _ => {
+                declared.is_complete = false;
+                continue;
+            }
+        };
         let default = if is_aware {
             Some(Type::Missing)
         } else {
             default
         };
-        (name, default)
-    });
-    names.filter(|_| is_aware || name == b"@props").collect()
+        declared.variables.push((name.clone(), default));
+    }
+    Some(declared)
 }
 
 impl Renders {

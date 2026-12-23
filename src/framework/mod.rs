@@ -54,6 +54,14 @@ pub(crate) struct Property {
     pub r#type: Type,
 }
 
+/// テンプレートが、受け取る変数として書いたもの。
+pub(crate) struct Declared {
+    /// 名前と、渡されないときの型。
+    pub variables: Vec<(Arc<str>, Option<Type>)>,
+    /// 書いていない属性は、変数でなくなる。
+    pub is_complete: bool,
+}
+
 /// テンプレートと、渡す変数。
 pub(crate) struct Rendered {
     /// ビューの名前。
@@ -241,15 +249,10 @@ impl<'a> Framework<'a> {
         laravel::directive_keys(name)
     }
 
-    /// Blade のディレクティブ `name`（`@` を含む）が、テンプレートの受け取る変数として書いた名前と、
-    /// 渡されないときの型。
-    pub(crate) fn declared(
-        &self,
-        name: &[u8],
-        arguments: &[Type],
-    ) -> Vec<(Arc<str>, Option<Type>)> {
-        let laravel = self.laravel.as_ref();
-        laravel.map_or_else(Vec::new, |_| laravel::declared(name, arguments))
+    /// Blade のディレクティブ `name`（`@` を含む）が、テンプレートの受け取る変数として書いたもの。
+    pub(crate) fn declared(&self, name: &[u8], arguments: &[Type]) -> Option<Declared> {
+        self.laravel.as_ref()?;
+        laravel::declared(name, arguments)
     }
 
     /// `<x-name>` の属性が変数になるテンプレート。
@@ -258,10 +261,16 @@ impl<'a> Framework<'a> {
         laravel.map_or_else(Vec::new, |laravel| laravel.component(name))
     }
 
-    /// `<x-…>` の属性か `<x-slot>` の名前 `name` で渡す変数。
-    pub(crate) fn attribute_variables(&self, name: &str) -> Vec<Arc<str>> {
-        let laravel = self.laravel.as_ref();
-        laravel.map_or_else(Vec::new, |_| laravel::attribute_variables(name))
+    /// `<x-…>` の属性 `name` で渡す変数。
+    pub(crate) fn attribute_variable(&self, name: &str) -> Option<Arc<str>> {
+        self.laravel.as_ref()?;
+        laravel::attribute_variable(name)
+    }
+
+    /// `<x-slot:name>`（`is_inline`）か `<x-slot name="name">` で渡す変数。
+    pub(crate) fn slot_variable(&self, name: &str, is_inline: bool) -> Option<Arc<str>> {
+        self.laravel.as_ref()?;
+        laravel::slot_variable(name, is_inline)
     }
 
     /// どのテンプレートでも使える変数。

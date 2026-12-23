@@ -1,5 +1,6 @@
 //! 設定・翻訳・環境変数のファイルに書かれた名前と、その場所。
 
+use foldhash::HashMap;
 use mago_syntax::cst::{
     Argument, ArrayElement, BinaryOperator, Call, Expression, Literal, Node, Program, Statement,
 };
@@ -10,10 +11,11 @@ use crate::parse::TextRange;
 /// 配列の入れ子の深さ。
 const MAX_DEPTH: usize = 16;
 /// 配列を合わせる関数。
-const MERGES: [&[u8]; 3] = [
-    b"array_merge",
-    b"array_merge_recursive",
-    b"array_replace_recursive",
+const MERGES: [(&[u8], Same); 4] = [
+    (b"array_merge", Same::TakesLast),
+    (b"array_replace", Same::TakesLast),
+    (b"array_merge_recursive", Same::Joins),
+    (b"array_replace_recursive", Same::Joins),
 ];
 
 /// 名前と、それを書いた場所。
@@ -58,46 +60,112 @@ fn collect(value: &Expression, outer: &str, depth: usize, found: &mut Vec<Named>
     if depth > MAX_DEPTH {
         return;
     }
-    for part in parts(value) {
-        for ((name, range), value) in entries(part) {
-            let name = format!("{outer}{name}");
-            let inner = format!("{name}.");
-            found.push((name, range));
-            collect(value, &inner, depth + 1, found);
+    for (name, places) in Merged::of(value).entries {
+        let name = format!("{outer}{name}");
+        let inner = format!("{name}.");
+        for (range, value) in places {
+            found.push((name.clone(), range));
+            if let Some(value) = value {
+                collect(value, &inner, depth + 1, found);
+            }
         }
     }
 }
 
-/// `[…] + […]`・`array_merge([…], […])`・`[...[…]]` の、それぞれの配列。
-fn parts<'a>(value: &'a Expression<'a>) -> Vec<&'a Expression<'a>> {
-    let mut found = Vec::new();
-    let mut rest = vec![value];
-    while let Some(value) = rest.pop() {
+/// キーを書いた場所と、その値。ほかの値に置き換わっているかもしれなければ、値は `None`。
+type Place<'a> = (TextRange, Option<&'a Expression<'a>>);
+
+/// `[…] + […]`・`array_merge([…], […])`・`[...[…]]` などで、合わせた後の配列。
+#[derive(Default)]
+struct Merged<'a> {
+    /// 書いた順。場所が 2 つ以上あるのは、入れ子の中まで合わせるときだけ。
+    entries: Vec<(String, Vec<Place<'a>>)>,
+    positions: HashMap<String, usize>,
+    /// 読めない配列も合わせている。
+    is_open: bool,
+}
+
+/// 同じキーがあるときの、合わせ方。
+#[derive(Clone, Copy)]
+enum Same {
+    /// `+`。
+    KeepsFirst,
+    TakesLast,
+    /// `array_merge_recursive` など。
+    Joins,
+}
+
+impl<'a> Merged<'a> {
+    fn of(value: &'a Expression<'a>) -> Self {
+        let mut merged = Self::default();
         match value {
-            Expression::Parenthesized(inner) => rest.push(inner.expression),
+            Expression::Parenthesized(inner) => return Self::of(inner.expression),
             Expression::Binary(binary)
                 if matches!(binary.operator, BinaryOperator::Addition(_)) =>
             {
-                rest.extend([binary.rhs, binary.lhs]);
+                merged = Self::of(binary.lhs);
+                merged.merge(Self::of(binary.rhs), Same::KeepsFirst);
             }
-            Expression::Call(Call::Function(call)) => {
+            Expression::Call(Call::Function(call))
                 if let Expression::Identifier(name) = call.function
-                    && MERGES.contains(&name.last_segment())
-                {
-                    let arguments = call.argument_list.arguments.iter();
-                    rest.extend(arguments.map(Argument::value).rev());
+                    && let Some((_, same)) = MERGES
+                        .iter()
+                        .find(|(merge, _)| *merge == name.last_segment()) =>
+            {
+                for argument in &call.argument_list.arguments {
+                    merged.merge(Self::of(argument.value()), *same);
                 }
             }
-            array => {
-                found.push(array);
-                rest.extend(elements(array).filter_map(|element| match element {
-                    ArrayElement::Variadic(element) => Some(element.value),
-                    _ => None,
-                }));
+            Expression::Array(_) | Expression::LegacyArray(_) => {
+                for element in elements(value) {
+                    match element {
+                        ArrayElement::KeyValue(entry) => {
+                            if let Some((name, range)) = string(entry.key) {
+                                let place = (range, Some(entry.value));
+                                merged.add(name, vec![place], Same::TakesLast);
+                            }
+                        }
+                        ArrayElement::Variadic(element) => {
+                            merged.merge(Self::of(element.value), Same::TakesLast);
+                        }
+                        _ => {}
+                    }
+                }
             }
+            _ => merged.is_open = true,
+        }
+        merged
+    }
+
+    fn merge(&mut self, mut other: Self, same: Same) {
+        let hidden = match same {
+            Same::KeepsFirst if self.is_open => Some(&mut other),
+            Same::TakesLast if other.is_open => Some(&mut *self),
+            _ => None,
+        };
+        let entries = hidden.into_iter().flat_map(|merged| &mut merged.entries);
+        for (_, value) in entries.flat_map(|(_, places)| places) {
+            *value = None;
+        }
+        self.is_open |= other.is_open;
+        for (name, places) in other.entries {
+            self.add(name, places, same);
         }
     }
-    found
+
+    fn add(&mut self, name: String, places: Vec<Place<'a>>, same: Same) {
+        let Some(&at) = self.positions.get(&name) else {
+            self.positions.insert(name.clone(), self.entries.len());
+            self.entries.push((name, places));
+            return;
+        };
+        let known = &mut self.entries[at].1;
+        match same {
+            Same::KeepsFirst => {}
+            Same::TakesLast => *known = places,
+            Same::Joins => known.extend(places),
+        }
+    }
 }
 
 pub(super) fn elements<'a>(
@@ -261,6 +329,31 @@ mod tests {
             ("e", "e"),
         ];
         check(source, found, &names);
+    }
+
+    #[test]
+    fn replaced_values_are_not_read() {
+        let a = "['a' => ['x' => 1], 'b' => 1]";
+        let c = "['a' => ['y' => 1]]";
+        for (joined, names) in [
+            (format!("{a} + {c}"), &["a", "a.x", "b"][..]),
+            (format!("array_merge({a}, {c})"), &["a", "a.y", "b"]),
+            (format!("[...{a}, ...{c}]"), &["a", "a.y", "b"]),
+            (
+                format!("array_replace_recursive({a}, {c})"),
+                &["a", "a.x", "a", "a.y", "b"],
+            ),
+            // 読めない配列に、同じキーがあるかもしれない。
+            (format!("$d + {c}"), &["a"]),
+            (format!("{c} + $d"), &["a", "a.y"]),
+            (format!("array_merge({c}, $d)"), &["a"]),
+        ] {
+            let source = format!("<?php return {joined};");
+            let arena = LocalArena::new();
+            let found = of_program(parse(&arena, source.as_bytes()));
+            let found: Vec<_> = found.iter().map(|(name, _)| &**name).collect();
+            assert_eq!(found, names, "{joined}");
+        }
     }
 
     #[test]

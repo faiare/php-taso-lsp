@@ -15,6 +15,7 @@ use mago_syntax::cst::{
 };
 
 use super::outcome::Outcome;
+use super::views::Attributes;
 use super::{Analyzer, Observer, Scope, Symbol};
 use crate::documented::LocalNames;
 use crate::index::{Constant, ConstantValue, Function};
@@ -196,6 +197,7 @@ impl Analyzer<'_> {
                 class: body.class.clone(),
                 scope: Scope::default(),
                 components: Vec::new(),
+                received: Attributes::default(),
                 loops: 0,
                 outcome: Outcome::default(),
                 exits: Vec::new(),
@@ -276,6 +278,7 @@ impl Analyzer<'_> {
             class: class.map(str::to_owned),
             scope: Scope::default(),
             components: Vec::new(),
+            received: Attributes::default(),
             loops: 0,
             outcome: Outcome::default(),
             exits: Vec::new(),

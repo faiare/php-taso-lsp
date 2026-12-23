@@ -29,7 +29,7 @@ use crate::types::Type;
 pub(crate) use keys::Keys;
 pub(super) use keys::directive_keys;
 pub(crate) use views::{COMPONENTS, SLOT, component_class};
-pub(super) use views::{attribute_variables, declared, given_by_name, included};
+pub(super) use views::{attribute_variable, declared, given_by_name, included, slot_variable};
 
 const APPLICATION: &str = "Illuminate\\Foundation\\Application";
 const FACADE: &str = "Illuminate\\Support\\Facades\\Facade";
