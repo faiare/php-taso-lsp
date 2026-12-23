@@ -45,7 +45,7 @@ pub(super) fn logical(left: &Type, right: &Type, evaluate: impl Fn(bool, bool) -
 
 pub(super) fn operate(operation: Operation, left: Type, right: Type) -> Type {
     match operation {
-        // 空の配列に足すと、右の配列そのものになる。
+        // 空の配列に、中身の分からない配列を足したら、中身は分からない。
         Operation::Arithmetic(Arithmetic::Add)
             if left == Type::ArrayLiteral([].into()) && !right.is_defined() =>
         {

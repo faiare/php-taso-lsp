@@ -30,7 +30,7 @@ const PHP_URL_PORT: i64 = 2;
 const PATHINFO_ALL: i64 = 15;
 
 /// 引数の意味を決める定数。標準の宣言は、定数の値を持たない。
-const FLAGS: [(&str, i64); 21] = [
+const FLAGS: [(&str, i64); 20] = [
     ("PREG_PATTERN_ORDER", 1),
     ("PREG_SET_ORDER", PREG_SET_ORDER),
     ("PREG_OFFSET_CAPTURE", PREG_OFFSET_CAPTURE),
@@ -51,7 +51,6 @@ const FLAGS: [(&str, i64); 21] = [
     ("PATHINFO_EXTENSION", 4),
     ("PATHINFO_FILENAME", 8),
     ("PATHINFO_ALL", PATHINFO_ALL),
-    ("PREG_GREP_INVERT", 1),
 ];
 
 /// 呼び出しの引数を、宣言の引数の順に並べたもの。
@@ -270,12 +269,10 @@ fn list_items(r#type: &Type) -> Option<Vec<Type>> {
     let Type::ArrayLiteral(items) = r#type else {
         return None;
     };
-    let mut items = (0..).zip(items.iter());
-    let is_list = items.all(|(at, (key, _))| *key == ArrayKey::Int(at));
-    is_list.then(|| match r#type {
-        Type::ArrayLiteral(items) => items.iter().map(|(_, value)| value.clone()).collect(),
-        _ => Vec::new(),
-    })
+    let is_next = |(at, (key, value)): (i64, &(ArrayKey, Type))| {
+        (*key == ArrayKey::Int(at)).then(|| value.clone())
+    };
+    (0..).zip(items.iter()).map(is_next).collect()
 }
 
 fn literal_list(values: impl IntoIterator<Item = Type>) -> Type {
