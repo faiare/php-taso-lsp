@@ -65,6 +65,7 @@ impl Context {
             closures: 0,
             functions: 0,
             loops: Vec::new(),
+            shared: Vec::new(),
         };
         reader.visit(Node::Program(program));
         reader.context
@@ -123,6 +124,8 @@ struct Reader {
     functions: usize,
     /// 囲んでいるループごとの、中で代入する変数と、最初の代入の終わり。
     loops: Vec<Vec<(String, u32)>>,
+    /// `static` と `global` の変数。ほかの呼び出しやほかの関数が入れた値のことがある。
+    shared: Vec<(String, u32)>,
 }
 
 impl Reader {
@@ -176,6 +179,10 @@ impl Reader {
                 Node::Hint(&clause.hint).visit_children(|child| self.caught(child));
             }
             Node::AttributeList(list) => self.context.attributes.push(TextRange::of(list)),
+            Node::Static(_) | Node::Global(_) => {
+                let shared = &mut self.shared;
+                node.visit_children(|child| targets(child, 0, shared));
+            }
             Node::Use(r#use) => {
                 let aliases = imports(r#use).into_iter();
                 let aliases = aliases.map(|import| import.alias.to_lowercase());
@@ -196,6 +203,8 @@ impl Reader {
             }
             Node::Access(access) => self.access(access),
             Node::Call(call) => self.call(call),
+            Node::MethodPartialApplication(call) => self.selected(call.object, &call.method),
+            Node::StaticMethodPartialApplication(call) => self.selected(call.class, &call.method),
             Node::Expression(Expression::Literal(Literal::String(string))) => {
                 let value = text(string.value.unwrap_or(string.raw));
                 let names = value.split("::").map(last);
@@ -349,7 +358,7 @@ impl Reader {
 
     /// `object` のメンバーの名前が `start` にある。
     fn member(&mut self, object: &Expression, start: u32) {
-        if self.closures == 0 && self.loops.iter().all(Vec::is_empty) {
+        if self.closures == 0 && self.shared.is_empty() && self.loops.iter().all(Vec::is_empty) {
             return;
         }
         let is_uncertain = match root(object) {
@@ -358,6 +367,7 @@ impl Reader {
                 let is_reassigned =
                     |(assigned, end): &(String, u32)| *assigned == name && start < *end;
                 self.closures > 0 && name == "this"
+                    || self.shared.iter().any(|(shared, _)| *shared == name)
                     || self.loops.iter().flatten().any(is_reassigned)
             }
             Expression::Self_(_) | Expression::Static(_) | Expression::Parent(_) => {
@@ -395,10 +405,9 @@ fn assignments(node: Node, found: &mut Vec<(String, u32)>) {
         Node::Closure(_) | Node::Function(_) | Node::AnonymousClass(_) => return,
         Node::Assignment(assignment) => {
             let end = assignment.span().end.offset;
-            Node::Expression(assignment.lhs).visit_children(|child| {
-                targets(child, end, found);
-            });
+            targets(Node::Expression(assignment.lhs), end, found);
         }
+        Node::ForeachTarget(target) => targets(node, target.span().end.offset, found),
         _ => {}
     }
     node.visit_children(|child| assignments(child, found));

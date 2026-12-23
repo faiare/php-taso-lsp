@@ -241,7 +241,22 @@ fn members_that_may_exist_are_left_alone() {
         "class A {} $a = new A; if (isset($a->gone)) { $a->gone; } $a->lost ?? null; empty($a->no);",
         // クロージャは、別のオブジェクトに結び付けられる。
         "class A { function f() { B::macro('x', function () { $this->gone(); self::gone(); }); } }",
+        "class A { function f() { return function () { $this->gone(...); static::gone(...); }; } }",
+        // 参照を通して、別の値が入る。
+        "class A {} class B { function go() {} } $x = new A; $y = &$x; $y = new B; $x->go();",
+        "class A {} class B { function go() {} } $x = new A;
+         $f = function () use (&$x) { $x = new B; }; $f(); $x->go();",
+        "class A {} class B { function go() {} } $x = new A; swap($x); $x->go();
+         function swap(&$x) { $x = new B; }",
+        "class A {} class B { function go() {} }
+         class C { private $x; function __construct() { $this->x = new A; }
+         function set($x) { $this->x = $x; } function f() { $this->x->go(); } }",
+        "class A {} class B { function go() {} }
+         function f() { static $x = null; $x ??= new A; $x->go(); $x = new B; }
+         function g() { global $x; $x = new A; f(); $x->go(); }",
         // 2 周目では、別の型になる。
+        "class A {} class B { function go() {} } $x = new A;
+         while (true) { $x->go(); foreach ([new B] as $x) {} }",
         "class A {} class B { function go() {} } $x = new A;
          foreach ([1] as $i) { if ($i) { $x->go(); } $x = new B; }",
         // 型の分からないもの。

@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicBool;
 
 use mago_allocator::LocalArena;
 use php_taso_lsp::completion::{complete, signature};
+use php_taso_lsp::diagnostics::diagnose;
 use php_taso_lsp::index::Index;
 use php_taso_lsp::infer::{Observer, Symbol, analyze};
 use php_taso_lsp::parse::{TextRange, parse};
@@ -45,7 +46,7 @@ impl Observer for End {
 fn visit(code: &str) -> Option<Type> {
     // docblock の中の名前は、クラスの名前が書かれているファイルだけで探す。
     visit_source(&format!(
-        "<?php class A {{ public $b; }} /** @see A::$b */ function f($a) {{ {code}\n $end = 1; }}"
+        "<?php class A {{ public $b; }} /** @see A::$b */ function f($a) {{ {code}\n $end = 1; gone(); }}"
     ))
 }
 
@@ -57,7 +58,9 @@ fn visit_source(source: &str) -> Option<Type> {
 
     let arena = LocalArena::new();
     let mut end = End::default();
-    analyze(parse(&arena, source.as_bytes()), &index, &mut end);
+    let program = parse(&arena, source.as_bytes());
+    analyze(program, &index, &mut end);
+    let _ = diagnose(program, &index, &|_| None, &|| true);
 
     let project = Project {
         index: &index,
@@ -155,6 +158,7 @@ fn deep_nesting_does_not_overflow() {
             "fn() => ",
             "if ($a) ",
             "if ($a) {} else ",
+            "foreach ($a as $b) ",
             "match(1) { 1 => ",
             "function g() { ",
             "new class { function g() { ",
@@ -241,6 +245,9 @@ fn nested_targets_do_not_take_exponential_time() {
             ("$a[", "]++"),
             ("$a[", "][0] = 1"),
             ("preg_match('', '', $a[", "])"),
+            ("while ($a = 1) { $a->c; ", "}"),
+            ("isset($a[", "])"),
+            ("$a->c = [", "]"),
         ] {
             let code = [&before.repeat(100), "$a", &after.repeat(100), ";"].concat();
             visit(&code);

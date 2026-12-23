@@ -64,9 +64,10 @@ pub(super) fn certain_owner<'a>(
         ClassKind::Interface => is_foreign,
         ClassKind::Class | ClassKind::Enum => class.r#abstract,
     };
+    let mut files = HashSet::default();
     if is_open && !matches!(kind, MemberKind::Constant | MemberKind::Case)
         || class.kind == ClassKind::Trait
-        || !is_closed(index, class, kind, name)
+        || !is_closed(index, class, (kind, name), &mut files)
     {
         return None;
     }
@@ -91,9 +92,15 @@ pub(super) fn certain_owner<'a>(
         descendants.extend(all.filter(|other| index.is_subclass(&other.name, &class.name)));
     }
     let is_absent = descendants.iter().all(|descendant| {
-        !has_member(&descendant.name) && is_closed(index, descendant, kind, name)
+        !has_member(&descendant.name) && is_closed(index, descendant, (kind, name), &mut files)
     });
-    is_absent.then_some(class)
+    // すべてのファイルの単語を引くので、最後に調べる。
+    let is_marked = |word: &str| index.files_with(word).any(|path| files.contains(path));
+    let is_certain = is_absent
+        // `class_alias` と一緒に書いた宣言は、道具に見せるだけのことがある。
+        && !is_marked("class_alias")
+        && !(kind == MemberKind::Property && is_marked("AllowDynamicProperties"));
+    is_certain.then_some(class)
 }
 
 /// 合併型では、どのクラスの値かが分からない。
@@ -132,8 +139,13 @@ pub(super) fn may_be_created(index: &Index, read: &Read, object: &Type, name: &s
     })
 }
 
-/// 宣言をすべて知っていて、宣言のないメンバーを受け取らないクラスか。
-fn is_closed(index: &Index, class: &Class, kind: MemberKind, name: &str) -> bool {
+/// 宣言をすべて知っていて、宣言のないメンバーを受け取らないクラスか。調べた宣言のファイルを `files` に足す。
+fn is_closed<'a>(
+    index: &'a Index,
+    class: &'a Class,
+    (kind, name): (MemberKind, &str),
+    files: &mut HashSet<&'a Path>,
+) -> bool {
     let ancestors = index.ancestors(class);
     if !ancestors.unknown.is_empty() {
         return false;
@@ -151,10 +163,7 @@ fn is_closed(index: &Index, class: &Class, kind: MemberKind, name: &str) -> bool
         {
             return false;
         }
-        // `class_alias` と一緒に書いた宣言は、道具に見せるだけのことがある。
-        if path.is_some_and(|path| index.files_with("class_alias").any(|with| with == path)) {
-            return false;
-        }
+        files.extend(path);
         let documented = class.documented.as_ref();
         if documented.is_some_and(|docs| !docs.mixins.is_empty()) {
             return false;
@@ -168,15 +177,10 @@ fn is_closed(index: &Index, class: &Class, kind: MemberKind, name: &str) -> bool
             let mut magic = magic.iter();
             magic.any(|magic| magic.eq_ignore_ascii_case(&method.name))
         });
-        let is_dynamic = kind == MemberKind::Property
-            && path.is_some_and(|path| {
-                let mut dynamic = index.files_with("AllowDynamicProperties");
-                dynamic.any(|with| with == path)
-            });
         // 古い版の PHP には、いまはないメンバーがある。
         let is_removed =
             path.is_none() && stubs::is_known_elsewhere(&format!("{}::{name}", class.name));
-        !is_removed && !declares(class, kind, name) && !has_magic && !is_dynamic
+        !is_removed && !declares(class, kind, name) && !has_magic
     })
 }
 

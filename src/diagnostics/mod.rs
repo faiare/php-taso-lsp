@@ -126,33 +126,39 @@ impl Missing {
             {
                 continue;
             }
+            // 索引を何度も引く `judge` は、ほかで決まらないときだけ呼ぶ。
+            let context = context.get_or_insert_with(|| Context::of(program));
+            let is_excused = match wanted {
+                Wanted::Member { .. } => context.checks_members || context.is_uncertain(*range),
+                Wanted::Class(_) => context.is_optional(*range),
+                Wanted::Function(_) | Wanted::Constant(_) => context.checks_functions,
+            };
+            if is_excused
+                || context.is_in_attribute(*range)
+                || wanted.names().any(|name| context.excuses(name))
+            {
+                continue;
+            }
+            let is_name = !matches!(wanted, Wanted::Member { .. });
+            if is_name && !*complete.get_or_insert_with(knows_every_name) {
+                continue;
+            }
             let Some((kind, message)) = wanted.judge(index) else {
                 continue;
             };
-            let context = context.get_or_insert_with(|| Context::of(program));
-            if context.is_in_attribute(*range) || wanted.names().any(|name| context.excuses(name)) {
+            if let Wanted::Member { object, name, .. } = wanted
+                && kind == Kind::UndefinedProperty
+                && (context.writes_unknown
+                    || context.writes(name)
+                    || members::may_be_created(index, read, object, name))
+            {
                 continue;
             }
-            let is_certain = match wanted {
-                Wanted::Member { .. } if context.checks_members => false,
-                Wanted::Member { object, kind, name } => {
-                    !context.is_uncertain(*range)
-                        && (*kind != MemberKind::Property
-                            || !context.writes_unknown
-                                && !context.writes(name)
-                                && !members::may_be_created(index, read, object, name))
-                }
-                Wanted::Class(_) if context.is_optional(*range) => false,
-                Wanted::Function(_) | Wanted::Constant(_) if context.checks_functions => false,
-                _ => *complete.get_or_insert_with(knows_every_name),
-            };
-            if is_certain {
-                found.push(Diagnostic {
-                    range: *range,
-                    kind,
-                    message,
-                });
-            }
+            found.push(Diagnostic {
+                range: *range,
+                kind,
+                message,
+            });
         }
         found
     }
