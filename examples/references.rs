@@ -1,7 +1,7 @@
 //! 参照の検索にかかる時間を測る。
 //!
 //! 使い方: `cargo run --release --example references -- <ディレクトリ> <記号>...`
-//! 記号は、`App\Foo`、`App\Foo::bar`（メソッド）、`App\Foo::$bar`（プロパティ）。
+//! 記号は、`App\Foo`、`App\Foo::bar`（メソッド）、`App\Foo::$bar`（プロパティ）、`const FOO`（クラスの外の定数）。
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -14,7 +14,10 @@ use php_taso_lsp::references::{Project, find};
 
 fn symbol(text: &str) -> Symbol {
     let Some((class, name)) = text.split_once("::") else {
-        return Symbol::Class(text.into());
+        return match text.strip_prefix("const ") {
+            Some(name) => Symbol::GlobalConstant(name.into()),
+            None => Symbol::Class(text.into()),
+        };
     };
     let class = class.into();
     match name.strip_prefix('$') {
@@ -43,7 +46,7 @@ fn main() -> io::Result<()> {
         cancelled: &AtomicBool::new(false),
     };
     for text in symbols {
-        let word = text.rsplit(['\\', ':', '$']).next().unwrap_or(text);
+        let word = text.rsplit(['\\', ':', '$', ' ']).next().unwrap_or(text);
         let start = Instant::now();
         let candidates = index.files_with(word).count();
         let narrowed = start.elapsed();
