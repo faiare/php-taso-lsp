@@ -180,6 +180,7 @@ app/Services/PostReport.php:92 $label type: string
 app/Services/PostReport.php:93 label def: App\Enums\PostStatus::label
 app/Services/PostReport.php:96 title none: 
 config/packages/app.php:21 Member def: App\Entity\Member
+config/packages/app.php:23 email def: App\Entity\Member::$email
 config/routes.php:7 import def: Symfony\Component\Routing\Loader\Configurator\RoutingConfigurator::import
 config/services.php:11 services def: Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator::services
 config/services.php:13 load def: Symfony\Component\DependencyInjection\Loader\Configurator\AbstractServiceConfigurator::load
@@ -274,6 +275,7 @@ src/Entity/Book.php:53 loans def: App\Entity\Book::$loans
 src/Entity/Book.php:54 forAll def: Doctrine\Common\Collections\ReadableCollection::forAll
 src/Entity/Book.php:55 returnedAt def: App\Entity\Loan::$returnedAt
 src/Entity/Book.php:60 Loan def: App\Entity\Loan
+src/Entity/Book.php:61 book def: App\Entity\Loan::$book
 src/Entity/Book.php:63 $loans decl: App\Entity\Book::$loans
 src/Entity/Book.php:69 $this type: App\Entity\Book
 src/Entity/Book.php:70 title def: App\Entity\Book::$title
@@ -303,7 +305,9 @@ src/Entity/Loan.php:17 $returnedAt decl: App\Entity\Loan::$returnedAt
 src/Entity/Loan.php:20 $caption decl: App\Entity\Loan::$caption
 src/Entity/Loan.php:22 book def: App\Entity\Loan::$book
 src/Entity/Loan.php:23 caption def: App\Entity\Book::$caption
+src/Entity/Loan.php:28 loans def: App\Entity\Book::$loans
 src/Entity/Loan.php:30 Book def: App\Entity\Book
+src/Entity/Loan.php:32 loans def: App\Entity\Member::$loans
 src/Entity/Loan.php:34 $borrower decl: App\Entity\Loan::$borrower
 src/Entity/Loan.php:39 describe decl: App\Entity\Loan::describe
 src/Entity/Loan.php:42 borrower def: App\Entity\Loan::$borrower
@@ -312,6 +316,7 @@ src/Entity/Loan.php:44 book def: App\Entity\Loan::$book
 src/Entity/Loan.php:45 describe def: App\Entity\Concerns\Labelled::describe
 src/Entity/Loan.php:51 returnedAt def: App\Entity\Loan::$returnedAt
 src/Entity/Member.php:19 Loan def: App\Entity\Loan
+src/Entity/Member.php:20 borrower def: App\Entity\Loan::$borrower
 src/Entity/Member.php:22 $loans decl: App\Entity\Member::$loans
 src/Entity/Member.php:29 loans def: App\Entity\Member::$loans
 src/Entity/Member.php:33 currentLoan decl: App\Entity\Member::currentLoan
@@ -330,6 +335,7 @@ src/Enum/Genre.php:27 Fiction def: App\Enum\Genre::Fiction
 src/Enum/Genre.php:29 Science def: App\Enum\Genre::Science
 src/Event/BookBorrowed.php:8 BookBorrowed decl: App\Event\BookBorrowed
 src/EventSubscriber/BorrowSubscriber.php:17 BookBorrowed def: App\Event\BookBorrowed
+src/EventSubscriber/BorrowSubscriber.php:18 onBorrowed def: App\EventSubscriber\BorrowSubscriber::onBorrowed
 src/EventSubscriber/BorrowSubscriber.php:22 onBorrowed decl: App\EventSubscriber\BorrowSubscriber::onBorrowed
 src/EventSubscriber/BorrowSubscriber.php:23 BookBorrowed def: App\Event\BookBorrowed
 src/EventSubscriber/BorrowSubscriber.php:26 $loan type: App\Entity\Loan
@@ -386,6 +392,7 @@ src/Repository/BookRepository.php:41 getResult def: Doctrine\ORM\AbstractQuery::
 src/Repository/BookRepository.php:46 Book def: App\Entity\Book
 src/Repository/BookRepository.php:49 $book type: App\Entity\Book|null
 src/Repository/BookRepository.php:50 findOneBy def: Doctrine\Bundle\DoctrineBundle\Repository\ServiceEntityRepository::findOneBy
+src/Repository/BookRepository.php:51 title def: App\Entity\Book::$title
 src/Repository/BookRepository.php:52 $title def: @title
 src/Repository/BookRepository.php:6 Book def: App\Entity\Book
 src/Security/BookVoter.php:16 BORROW decl: App\Security\BookVoter::BORROW
@@ -437,8 +444,10 @@ src/Service/Catalog.php:78 $total def: @total
 src/Service/Catalog.php:79 count def: App\Entity\Book::count
 src/Service/Catalog.php:83 $total def: @total
 src/Service/Catalog.php:84 $total type: int
+src/Service/Catalog.php:91 $books type: array<int, App\Entity\Book>
 src/Service/Catalog.php:92 getRepository def: Doctrine\ORM\EntityManagerInterface::getRepository
 src/Service/Catalog.php:93 Book def: App\Entity\Book
+src/Service/Catalog.php:94 onShelf def: App\Repository\BookRepository::onShelf
 src/Service/Catalog.php:96 $lines type: Generator<int, string, mixed, int>
 src/Service/Catalog.php:97 lines def: App\Service\Catalog::lines
 src/Service/Lending.php:10 BookBorrowed def: App\Event\BookBorrowed

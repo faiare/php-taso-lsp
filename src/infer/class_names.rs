@@ -4,9 +4,9 @@
 //! 集める。
 
 use mago_syntax::cst::{
-    Expression, Extends, Hint, Identifier, LocalIdentifier, Node, Program, TraitUse,
-    TraitUseAdaptation, TraitUseMethodReference, TraitUseSpecification, Use, UseItem, UseItems,
-    UseType,
+    AttributeList, ClassLikeMember, Expression, Extends, Hint, Identifier, LocalIdentifier, Node,
+    Program, TraitUse, TraitUseAdaptation, TraitUseMethodReference, TraitUseSpecification, Use,
+    UseItem, UseItems, UseType,
 };
 
 use super::{Observer, Symbol};
@@ -80,6 +80,11 @@ impl Visitor<'_> {
             }
             Node::Class(class) => {
                 let name = self.names.qualify(&text(class.name.value));
+                self.strings(
+                    &name,
+                    class.attribute_lists.as_slice(),
+                    class.members.as_slice(),
+                );
                 self.members(node, Some(name), class.extends.as_ref());
             }
             Node::Interface(class) => {
@@ -88,6 +93,11 @@ impl Visitor<'_> {
             }
             Node::Trait(class) => {
                 let name = self.names.qualify(&text(class.name.value));
+                self.strings(
+                    &name,
+                    class.attribute_lists.as_slice(),
+                    class.members.as_slice(),
+                );
                 self.members(node, Some(name), None);
             }
             Node::Enum(class) => {
@@ -111,6 +121,14 @@ impl Visitor<'_> {
                 self.report(TextRange::of(keyword), parent.as_deref());
             }
             other => other.visit_children(|child| self.visit(child)),
+        }
+    }
+
+    /// フレームワークが名前として読む、クラス `name` の属性などの文字列。
+    fn strings(&mut self, name: &str, attributes: &[AttributeList], members: &[ClassLikeMember]) {
+        let framework = self.framework;
+        for (range, symbol) in framework.names_in_class(name, attributes, members, &self.names) {
+            self.observer.reference(range, Some(&symbol));
         }
     }
 
