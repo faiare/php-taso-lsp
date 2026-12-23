@@ -66,6 +66,15 @@ impl Marked {
         }
     }
 
+    /// 印のないソース。
+    pub fn of(sources: BTreeMap<PathBuf, String>) -> Self {
+        Self {
+            index: index(&sources),
+            sources,
+            expected: References::default(),
+        }
+    }
+
     pub fn project<T>(&self, run: impl FnOnce(&Project) -> T) -> T {
         run(&Project {
             index: &self.index,
@@ -95,7 +104,7 @@ impl Marked {
     }
 }
 
-pub fn index(sources: &BTreeMap<PathBuf, String>) -> Index {
+fn index(sources: &BTreeMap<PathBuf, String>) -> Index {
     let mut index = Index::with_php(stubs::summary());
     for (path, source) in sources {
         let summary = summarize(parse(&LocalArena::new(), source.as_bytes()));
@@ -127,5 +136,18 @@ pub fn constant(class: &str, name: &str) -> Symbol {
     Symbol::Constant {
         class: class.into(),
         name: name.into(),
+    }
+}
+
+/// サンプルの正解に書いた、変数でない記号。
+pub fn parse_symbol(index: &Index, text: &str) -> Symbol {
+    match text.split_once("::") {
+        Some((class, name)) => match name.strip_prefix('$') {
+            Some(name) => property(class, name),
+            None if index.constant(class, name).is_some() => constant(class, name),
+            None => method(class, name),
+        },
+        None if index.class(text).is_some() => Symbol::Class(text.into()),
+        None => Symbol::Function(text.into()),
     }
 }

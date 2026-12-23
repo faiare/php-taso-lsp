@@ -1,4 +1,4 @@
-//! 参照の検索のテスト。
+//! 参照の検索のテスト。改名は `rename`。
 //!
 //! ソースの印: `«名前»` は宣言、`‹名前›` は確かな参照、`{?名前?}` は分からないもの。
 
@@ -8,15 +8,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use annotations::{Annotation, SAMPLES, annotations};
-use marked::{Marked, constant, method, property, variable};
-use php_taso_lsp::index::Index;
+use marked::{Marked, constant, method, parse_symbol, property, variable};
 use php_taso_lsp::infer::Symbol;
 use php_taso_lsp::parse::TextRange;
 use php_taso_lsp::project::{index_directory, php_files};
 use php_taso_lsp::references::{Location, Project, References, Stopped, find};
 
+#[path = "../annotations/mod.rs"]
 mod annotations;
 mod marked;
+mod rename;
 
 #[track_caller]
 fn check(symbol: &Symbol, files: &[(&str, &str)]) {
@@ -59,6 +60,9 @@ fn variables_belong_to_their_function() {
 fn variables_not_evaluated_are_found() {
     check_variable("function f($«a») { yield $‹a›; $x = $y->m(...)($‹a›); $‹a›->{$‹a›}; $$‹a›; }");
     check_variable("function f($«a») { \"$‹a› {$‹a›[0]} ${‹a›} ${‹a›[0]} $a2\"; `$‹a›`; }");
+    check_variable(
+        "function f($«a») { try {} catch (E $‹a›) { $‹a›::x; new $‹a›; } match (true) { default => $‹a› }; }",
+    );
     check_variable("function f($«a») { echo <<<X\n $‹a› {$‹a›->b}\nX; }");
 }
 
@@ -300,19 +304,8 @@ struct Expected {
     declarations: BTreeSet<Location>,
     references: BTreeSet<Location>,
     maybe: BTreeSet<Location>,
-}
-
-/// `text` の指す記号。`file` は、変数を宣言したファイル。
-fn parse_symbol(index: &Index, text: &str) -> Symbol {
-    match text.split_once("::") {
-        Some((class, name)) => match name.strip_prefix('$') {
-            Some(name) => property(class, name),
-            None if index.constant(class, name).is_some() => constant(class, name),
-            None => method(class, name),
-        },
-        None if index.class(text).is_some() => Symbol::Class(text.into()),
-        None => Symbol::Function(text.into()),
-    }
+    /// `references` のうち、フレームワークの知識が要るものの数。
+    framework: usize,
 }
 
 /// サンプルに書いた正解と、漏れも余分もないこと。
@@ -333,7 +326,7 @@ fn samples() {
             }
         }
         let mut symbols: BTreeMap<String, Expected> = BTreeMap::new();
-        let mut variables: Vec<(PathBuf, usize, BTreeSet<Location>)> = Vec::new();
+        let mut variables: Vec<(PathBuf, usize, usize, BTreeSet<Location>)> = Vec::new();
         let mut elsewhere: BTreeSet<Location> = BTreeSet::new();
         for (path, source) in &sources {
             let annotations = annotations(source, sample);
@@ -348,6 +341,7 @@ fn samples() {
                     "def" if !annotation.value.starts_with('@') => {
                         let expected = symbols.entry(of(annotation.value)).or_default();
                         expected.references.insert(place(annotation));
+                        expected.framework += usize::from(annotation.framework);
                     }
                     "maybe" => {
                         let expected = symbols.entry(of(annotation.value)).or_default();
@@ -362,7 +356,8 @@ fn samples() {
                             .iter()
                             .filter(|a| a.kind == "def" && a.value == mark)
                             .filter(|a| source[a.start..].starts_with('$'));
-                        variables.push((path.clone(), annotation.start, uses.map(place).collect()));
+                        let uses = uses.map(place).collect();
+                        variables.push((path.clone(), annotation.line, annotation.start, uses));
                     }
                     _ => {}
                 }
@@ -386,7 +381,7 @@ fn samples() {
             let text = &source[location.range.start as usize..location.range.end as usize];
             format!("{file}:{line} {text}")
         };
-        let mut counts = (0, 0);
+        let (mut certain, mut framework, mut total) = (0, 0, 0);
         for (name, expected) in &symbols {
             // `decl` のある記号だけが、すべての参照に注釈を付けてある。
             if expected.declarations.is_empty() {
@@ -395,8 +390,9 @@ fn samples() {
             let found = find(&project, Path::new(""), &parse_symbol(&index, name)).unwrap();
             let maybe: BTreeSet<Location> = found.maybe.into_iter().collect();
             let references: BTreeSet<Location> = found.references.into_iter().collect();
-            counts.0 += references.len();
-            counts.1 += expected.references.len();
+            certain += references.len();
+            framework += expected.framework;
+            total += expected.references.len();
             if BTreeSet::from_iter(found.declarations) != expected.declarations {
                 problems.push(format!("{name}: 宣言が違う"));
             }
@@ -408,22 +404,29 @@ fn samples() {
                 problems.push(format!("{name}: 漏れ {}", show(lost)));
             }
         }
-        println!("{sample}: 確かな参照 {} / {}", counts.0, counts.1);
+        println!(
+            "{sample}: 確かな参照 {certain} / {total}（フレームワークの知識が要るものは {framework}）"
+        );
 
-        for (path, start, expected) in variables {
+        for (path, line, start, expected) in variables {
             let source = &sources[&path];
             let declared = locate(&path, source, start).range;
             let found: References = find(&project, &path, &Symbol::Variable(declared)).unwrap();
             let references = BTreeSet::from_iter(found.references);
             let name = &source[declared.start as usize..declared.end as usize];
             for lost in expected.difference(&references) {
-                problems.push(format!("${name}: 漏れ {}", show(lost)));
+                problems.push(format!("{line} 行の ${name}: 漏れ {}", show(lost)));
             }
             // 変数は、すべての場所に注釈を付けてあるとは限らない。別の記号と書いてあれば余分。
             let others = symbols.values().flat_map(|e| e.references.iter());
             let others: BTreeSet<&Location> = others.collect();
-            for extra in references.iter().filter(|l| others.contains(l)) {
-                problems.push(format!("${name}: 余分 {}", show(extra)));
+            let named = |l: &Location| {
+                let source = &sources[&l.path];
+                source[l.range.end as usize..].starts_with(':')
+            };
+            let wrong = |l: &&Location| others.contains(l) || elsewhere.contains(l) && !named(l);
+            for extra in references.iter().filter(wrong) {
+                problems.push(format!("{line} 行の ${name}: 余分 {}", show(extra)));
             }
         }
     }

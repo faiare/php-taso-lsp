@@ -288,10 +288,12 @@ impl Renaming<'_> {
         let owners = || family.declarations.iter().map(|d| &*d.class.name);
         if !kind.same_name(name, self.new_name) {
             for owner in owners() {
-                let descendants = project.index.descendants(owner).into_iter();
-                let related = descendants.map(|(_, class)| &*class.name).chain([owner]);
-                for class in related {
-                    self.check_member(kind, class)?;
+                self.check_member(kind, owner)?;
+                // 子から見えない宣言は、子の同じ名前のものとは別。
+                if !family.hidden {
+                    for (_, class) in project.index.descendants(owner) {
+                        self.check_member(kind, &class.name)?;
+                    }
                 }
             }
         }
@@ -320,9 +322,12 @@ impl Renaming<'_> {
             .classes(&owner.name)
             .find(|(_, class)| std::ptr::eq(*class, owner))
             .unwrap_or((None, owner));
-        let range = kind.declared(owner, self.new_name).map(|(range, _)| range);
+        let (range, private) = kind.declared(owner, self.new_name).unwrap_or_default();
+        if !owner.name.eq_ignore_ascii_case(class) && family::is_hidden(owner, private) {
+            return Ok(());
+        }
         let name = format!("{}::{}", owner.name, self.new_name);
-        Err(conflict(&name, path, range.unwrap_or_default()))
+        Err(conflict(&name, path, range))
     }
 
     /// コンストラクターの引数で宣言したプロパティなら、引数としても変える。

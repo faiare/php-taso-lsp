@@ -18,6 +18,8 @@ pub(super) struct Declaration<'a> {
 #[derive(Debug, Default)]
 pub(super) struct Family<'a> {
     pub declarations: Vec<Declaration<'a>>,
+    /// 子から見えない宣言だけか。
+    pub hidden: bool,
     /// 索引にない祖先。ここに同じ名前の宣言があるかは、分からない。
     pub unknown: Vec<String>,
 }
@@ -37,6 +39,7 @@ pub(super) fn of<'a>(index: &'a Index, kind: MemberKind, class: &str, name: &str
             }
         }
         if hidden {
+            family.hidden = true;
             continue;
         }
         // 子を通して、直接の関係のない親とインターフェースもつながる。
@@ -62,6 +65,6 @@ pub(super) fn of<'a>(index: &'a Index, kind: MemberKind, class: &str, name: &str
 }
 
 /// 子から見えないか。トレイトの `private` は、使うクラスのものになる。
-fn is_hidden(class: &Class, private: bool) -> bool {
+pub(super) fn is_hidden(class: &Class, private: bool) -> bool {
     private && class.kind != ClassKind::Trait
 }
