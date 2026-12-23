@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::narrow::{can_be_narrowed, is_vague, narrow, settle};
+use super::narrow::{can_be_narrowed, covers, is_vague, narrow, settle};
 use super::{Class, ClassDocs, ClassKind, Constant, Function, Index, Parameter, Property};
 use crate::parse::TextRange;
 use crate::types::Type;
@@ -152,6 +152,16 @@ impl Index {
         // docblock が、宣言したクラスの親を書いていれば、宣言の方が詳しい。
         settle(declared, &documented, &|documented, declared| {
             !self.is_subclass(declared, documented)
+        })
+    }
+
+    /// 条件つきの型の枝 `documented` が、型宣言のすべての場合を書いているか。
+    ///
+    /// 書いているなら、決まった枝のほかの型は、書き落としではなく、返らない。
+    #[must_use]
+    pub fn covers(&self, documented: &Type, declared: &Type) -> bool {
+        covers(declared, documented, &|documented, declared| {
+            self.is_subclass(documented, declared)
         })
     }
 
