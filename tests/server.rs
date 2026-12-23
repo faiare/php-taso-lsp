@@ -1965,7 +1965,8 @@ fn members_written_only_in_docblocks_are_shown() {
 /**
  * @see Date::addMonth()
  * @method $this addMonth(int $value = 1) 1 か月足す
- * @method static Date tomorrow()
+ * @method static Date tomorrow(array $a = [1, (2)],
+ *     $b = null)
  * @method int real()
  * @property int $year
  */
@@ -1982,11 +1983,15 @@ function f(Later $a, Date|Other $b, Date|null $c) {
     let path = root.join("a.php");
     let mut client = Client::open(&root, &json!({}));
     for (needle, line, hover) in [
-        ("addMonth()->", 3, "Date::addMonth(int $value): static"),
-        ("year;", 6, "Date::$year: int"),
-        ("tomorrow();", 4, "Date::tomorrow(): Date"),
-        ("addMonth(2)", 3, "Date::addMonth(int $value): static"),
-        ("real(); $b", 8, "Date::real(): int"),
+        ("addMonth()->", 3, "Date::addMonth(int $value = 1): static"),
+        ("year;", 7, "Date::$year: int"),
+        (
+            "tomorrow();",
+            4,
+            "Date::tomorrow(array $a = [1, (2)], $b = null): Date",
+        ),
+        ("addMonth(2)", 3, "Date::addMonth(int $value = 1): static"),
+        ("real(); $b", 9, "Date::real(): int"),
     ] {
         let at = place(text, needle);
         assert_eq!(client.defined(&path, at), [("a.php".into(), line)]);

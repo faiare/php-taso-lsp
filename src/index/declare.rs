@@ -20,7 +20,7 @@ use super::{
     FunctionDocs, Parameter, Property, Template, TraitAlias, Visibility, Words, attribute_target,
     local_names,
 };
-use crate::docblock::{Name, Tag, TagKind, TypeSyntax, Typed, tags};
+use crate::docblock::{Name, Tag, TagKind, TypeSyntax, tags};
 use crate::documented::{DocScope, LocalNames};
 use crate::framework::{facts, passed};
 use crate::hint::{hint_type, parameter_type, with_default};
@@ -829,11 +829,12 @@ fn class_docs(docblock: &Docblock, names: &NameScope) -> ClassDocs {
                 returned,
                 name: Some(name),
                 is_static,
-                parameters,
+                ..
             } => docs.methods.push(Function {
                 name: name.text.into(),
                 range: docblock.range(name),
-                parameters: documented_parameters(&parameters, scope),
+                // `@method` は数万件あることがあるので、引数は見せるときに読む。
+                parameters: Vec::new(),
                 returned: known(returned.as_ref(), scope),
                 documented: None,
                 private: false,
@@ -858,22 +859,6 @@ fn class_docs(docblock: &Docblock, names: &NameScope) -> ClassDocs {
         }
     }
     docs
-}
-
-/// `@method` の引数。名前のないものがあれば、位置が分からないので読まない。
-fn documented_parameters(parameters: &[Typed], scope: DocScope) -> Vec<Parameter> {
-    let parameters = parameters.iter().map(|parameter| {
-        Some(Parameter {
-            name: parameter.name?.into(),
-            r#type: known(parameter.r#type.as_ref(), scope),
-            documented: true,
-            declared: None,
-            default: None,
-            by_reference: false,
-            variadic: false,
-        })
-    });
-    parameters.collect::<Option<_>>().unwrap_or_default()
 }
 
 fn ancestors(docblock: &Docblock, scope: DocScope, docs: &mut ClassDocs) {
