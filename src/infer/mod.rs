@@ -8,6 +8,7 @@ mod callable;
 mod class_names;
 mod deferred;
 mod expression;
+mod functions;
 mod generics;
 mod member;
 mod narrow;
@@ -16,6 +17,7 @@ mod operator;
 mod outcome;
 
 use foldhash::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use mago_span::HasSpan;
@@ -54,6 +56,8 @@ struct Scope {
     shared: HashMap<String, Type>,
     /// 外側から参照で受け取った変数に、ここで入れた型。
     written: HashMap<String, Vec<Type>>,
+    /// 要素をすべて書いた配列を 1 回だけ入れて、変えていない変数。
+    fixed: HashSet<String>,
     /// `extract` や `include` などで、名前の分からない変数ができていることがある。
     has_unknown_names: bool,
 }
@@ -329,12 +333,12 @@ impl Analyzer<'_> {
                 self.scope.types = after.unwrap_or_default();
             }
             Statement::Switch(switch) => {
-                self.expression(switch.expression);
+                let subject = self.expression(switch.expression);
                 let cases = match &switch.body {
                     SwitchBody::BraceDelimited(body) => body.cases.as_slice(),
                     SwitchBody::ColonDelimited(body) => body.cases.as_slice(),
                 };
-                return self.switch(cases);
+                return self.switch(switch.expression, &subject, cases);
             }
             Statement::Try(r#try) => {
                 let before = self.scope.types.clone();
@@ -528,29 +532,35 @@ impl Analyzer<'_> {
         flow
     }
 
-    fn switch(&mut self, cases: &[SwitchCase]) -> Flow {
+    fn switch(&mut self, subject: &Expression, r#type: &Type, cases: &[SwitchCase]) -> Flow {
         let before = self.scope.types.clone();
+        // ここまでの `case` のどれとも等しくなかったときの変数。
+        let mut skipped = before.clone();
         self.exits.push(None);
         let mut flow = Flow::Leaves;
         let mut has_default = false;
         for case in cases {
-            // `break` がなければ、次の `case` に続く。
-            let previous = std::mem::replace(&mut self.scope.types, before.clone());
-            if flow == Flow::Next {
-                self.scope.types = self.join(before.clone(), previous);
-            }
-            flow = match case {
+            let previous = std::mem::replace(&mut self.scope.types, skipped.clone());
+            let statements = match case {
                 SwitchCase::Expression(case) => {
-                    self.expression(case.expression);
-                    self.statements(case.statements.as_slice())
+                    let outcomes = self.matches(subject, r#type, case.expression, false);
+                    self.scope.types = outcomes.when_true;
+                    skipped = outcomes.when_false;
+                    &case.statements
                 }
                 SwitchCase::Default(case) => {
                     has_default = true;
-                    self.statements(case.statements.as_slice())
+                    &case.statements
                 }
             };
+            // `break` がなければ、次の `case` に続く。
+            if flow == Flow::Next {
+                let entered = std::mem::take(&mut self.scope.types);
+                self.scope.types = self.join(entered, previous);
+            }
+            flow = self.statements(statements.as_slice());
         }
-        let mut after = (!has_default).then(|| before.clone());
+        let mut after = (!has_default).then_some(skipped);
         if let Some(left) = self.exits.pop().flatten() {
             self.add_path(&mut after, left);
         }
@@ -825,6 +835,7 @@ impl Analyzer<'_> {
         let r#type = self.documented_or(&name, r#type);
         let range = TextRange::of(variable);
         let declared = *self.scope.declared.entry(name.clone()).or_insert(range);
+        self.scope.fixed.remove(&name);
         self.observer.expression(range, &r#type);
         self.observer
             .reference(range, Some(&Symbol::Variable(declared)));

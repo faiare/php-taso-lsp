@@ -7,10 +7,11 @@ use mago_syntax::cst::{
     Expression, Identifier, Variable,
 };
 
+use super::functions::Arguments;
 use super::generics::{Receiver, Signature};
-use super::narrow::PROPERTY;
+use super::narrow::{Assertion, PROPERTY};
 use super::{Analyzer, Symbol};
-use crate::index::{Class, ClassKind, Found};
+use crate::index::{Class, ClassKind, Found, Parameter};
 use crate::names::{text, variable_name, written};
 use crate::parse::TextRange;
 use crate::types::Type;
@@ -48,26 +49,44 @@ impl<'a> Analyzer<'a> {
             .collect()
     }
 
-    pub(super) fn call(&mut self, call: &Call) -> Type {
+    /// 呼び出した結果と、それで確かめたことになるもの。
+    pub(super) fn call(&mut self, call: &Call) -> (Type, Vec<Assertion>) {
         let mut null_safe_object = None;
         let (receiver, member) = match call {
             Call::Function(call) => {
                 let Expression::Identifier(name) = call.function else {
                     let callee = self.expression(call.function);
                     self.arguments(&call.argument_list);
-                    return self.invoke(&callee);
+                    return (self.invoke(&callee), Vec::new());
                 };
+                let builtin = self.builtin(call);
                 let member = self.look_up_function(name);
-                let (arguments, returned) = self.function_arguments(call, &member);
+                let (arguments, mut returned) =
+                    self.function_arguments(call, builtin.as_deref(), &member);
                 self.observer
                     .call(TextRange::of(call), &written(name), &arguments);
                 if written(name).eq_ignore_ascii_case("extract") {
                     self.scope.has_unknown_names = true;
                 }
                 self.refer_to_function(name, &member);
-                self.pass_references(&call.argument_list, &member);
-                let made = self.framework.returned(member.symbol.as_ref(), &arguments);
-                return made.unwrap_or(returned);
+                let list = &call.argument_list;
+                if let Some(made) = self.framework.returned(member.symbol.as_ref(), &arguments) {
+                    returned = made;
+                }
+                let mut assertions = self.asserted(&member, None, list, &arguments);
+                let arguments = self.argument_types(list, arguments);
+                let mut reference = None;
+                if let Some(name) = &builtin
+                    && let Some(arguments) = Arguments::new(list, &arguments, member.parameters())
+                {
+                    if let Some(known) = self.builtin_return(name, &arguments) {
+                        returned = known;
+                    }
+                    reference = self.builtin_reference(name, &arguments);
+                    assertions.extend(self.builtin_assertion(name, &arguments));
+                }
+                self.pass_references(list, &member, reference.as_ref());
+                return (returned, assertions);
             }
             Call::Method(call) => {
                 let object = self.expression(call.object);
@@ -93,11 +112,39 @@ impl<'a> Analyzer<'a> {
         let (arguments, returned) = self.apply(list, &member);
         let made = self.framework.returned(called, &arguments);
         let returned = made.unwrap_or(returned);
-        self.pass_references(list, &member);
-        match null_safe_object {
-            Some(object) => null_safe(&object, returned),
-            None => returned,
+        self.pass_references(list, &member, None);
+        if let Some(object) = null_safe_object {
+            // 呼ばれないことがあるので、何も確かめたことにならない。
+            return (null_safe(&object, returned), Vec::new());
         }
+        let object = match call {
+            Call::Method(call) => Some(call.object),
+            _ => None,
+        };
+        let assertions = self.asserted(&member, object, list, &arguments);
+        (returned, assertions)
+    }
+
+    /// `@phpstan-assert` などのうち、呼び出した側の変数で確かめられること。`object` は、メソッドを呼んだもの。
+    fn asserted(
+        &self,
+        member: &Member<'a>,
+        object: Option<&Expression>,
+        list: &ArgumentList,
+        types: &[Type],
+    ) -> Vec<Assertion> {
+        let asserts = self.asserts(member, list, types);
+        let parameters = member.parameters();
+        let Some(arguments) = Arguments::new(list, types, parameters) else {
+            return Vec::new();
+        };
+        let assertions = asserts.iter().filter_map(|assert| {
+            let mut parameters = parameters.iter();
+            let position = parameters.position(|p| p.name == assert.target && !p.variadic);
+            let argument = position.and_then(|position| arguments.get(position));
+            Assertion::documented(assert, argument.map(|(value, _)| value), object)
+        });
+        assertions.collect()
     }
 
     /// 名前で呼ぶ関数。
@@ -268,6 +315,12 @@ impl<'a> Analyzer<'a> {
         self.member_type(written, found.declared.as_ref(), receiver)
     }
 
+    /// `object` のプロパティ `name` の、宣言された型。
+    pub(super) fn declared_property(&self, object: &Type, name: &str) -> Option<Type> {
+        let found = self.index.property(object.class_name()?, name)?;
+        Some(self.found_type(&found, &receiver(&found, object)))
+    }
+
     fn instance_property(&mut self, object: &Type, selector: &ClassLikeMemberSelector) -> Type {
         let ClassLikeMemberSelector::Identifier(name) = selector else {
             self.selector(selector);
@@ -392,6 +445,12 @@ pub(super) struct Member<'a> {
     pub(super) r#type: Type,
     /// 宣言の見つかった関数とメソッド。
     pub(super) signature: Option<Signature<'a>>,
+}
+
+impl<'a> Member<'a> {
+    fn parameters(&self) -> &'a [Parameter] {
+        self.signature.as_ref().map_or(&[], Signature::parameters)
+    }
 }
 
 impl From<Type> for Member<'_> {

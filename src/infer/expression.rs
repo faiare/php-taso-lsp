@@ -14,7 +14,8 @@ use mago_syntax::cst::{
 };
 
 use super::callable::referenced;
-use super::narrow::{bool_literal, property};
+use super::functions::is_written_array;
+use super::narrow::property;
 use super::operator::{Operation, compare, identical, logical, operate};
 use super::{Analyzer, Env, Symbol};
 use crate::names::{text, variable_name, written};
@@ -40,7 +41,8 @@ impl Analyzer<'_> {
             return Type::Missing;
         }
         let r#type = self.value_of(expression);
-        if self.may_change_properties(expression) {
+        // 呼び出しでは、絞り込む前に忘れておく（[`Self::checked_call`]）。
+        if !matches!(expression, Expression::Call(_)) && self.may_change_properties(expression) {
             self.forget_properties();
         }
         r#type
@@ -101,7 +103,7 @@ impl Analyzer<'_> {
             Expression::Closure(closure) => self.closure(closure),
             Expression::ArrowFunction(function) => self.arrow_function(function),
             Expression::Match(r#match) => self.r#match(r#match),
-            Expression::Call(call) => self.call(call),
+            Expression::Call(call) => self.checked_call(expression, call).0,
             Expression::Access(access) => {
                 let declared = self.access(access);
                 self.property_value(access, declared)
@@ -382,7 +384,9 @@ impl Analyzer<'_> {
         let operation = match assignment.operator {
             Op::Assign(_) => {
                 let r#type = self.expression(assignment.rhs);
+                let fixed = self.fixed_by(assignment);
                 self.assign(assignment.lhs, r#type.clone());
+                self.scope.fixed.extend(fixed);
                 if let Some(source) = referenced(assignment.rhs) {
                     self.share_reference(source);
                     self.share_reference(assignment.lhs);
@@ -414,6 +418,18 @@ impl Analyzer<'_> {
         }
         self.assign(assignment.lhs, r#type.clone());
         r#type
+    }
+
+    /// `assignment` で初めて、要素をすべて書いた配列を入れる変数。
+    fn fixed_by(&self, assignment: &Assignment) -> Option<String> {
+        let Expression::Variable(Variable::Direct(variable)) = assignment.lhs else {
+            return None;
+        };
+        let name = variable_name(variable);
+        let is_fixed = self.loops == 0
+            && is_written_array(assignment.rhs)
+            && !self.scope.declared.contains_key(&name);
+        is_fixed.then_some(name)
     }
 
     pub(super) fn assign_variable(&mut self, variable: &Variable, r#type: Type) {
@@ -489,9 +505,7 @@ impl Analyzer<'_> {
     }
 
     fn r#match(&mut self, r#match: &Match) -> Type {
-        self.expression(r#match.expression);
-        // `match (true)` の腕は、条件として書かれている。
-        let expected = bool_literal(r#match.expression);
+        let subject = self.expression(r#match.expression);
         let before = self.scope.types.clone();
         let mut after: Option<Env> = None;
         let mut types = Vec::new();
@@ -503,11 +517,7 @@ impl Analyzer<'_> {
                 MatchArm::Expression(arm) => {
                     let mut entered = None;
                     for condition in &arm.conditions {
-                        let Some(expected) = expected else {
-                            self.expression(condition);
-                            continue;
-                        };
-                        let (_, outcomes) = self.equals_bool(condition, expected, true);
+                        let outcomes = self.matches(r#match.expression, &subject, condition, true);
                         self.scope.types = outcomes.when_false;
                         self.add_path(&mut entered, outcomes.when_true);
                     }
