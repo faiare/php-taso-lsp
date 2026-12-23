@@ -661,6 +661,33 @@ fn files_changed_on_the_disk_are_read_again() {
 }
 
 #[test]
+fn changes_of_files_are_asked_for_when_the_client_registers_them() {
+    let root = project("registered", &[]);
+    let watching = |supported: bool| {
+        let capabilities =
+            json!({"workspace": {"didChangeWatchedFiles": {"dynamicRegistration": supported}}});
+        let mut client = Client::open(&root, &capabilities);
+        // 索引ができるまで待たされる。
+        client.hover(&root.join("a.php"), (0, 0));
+        let mut asked = std::mem::take(&mut client.others);
+        asked.retain(|message| message["method"] == "client/registerCapability");
+        asked
+    };
+    assert_eq!(watching(false), [Value::Null; 0]);
+    let asked = watching(true);
+    assert_eq!(asked.len(), 1);
+    let registrations = &asked[0]["params"]["registrations"];
+    assert_eq!(
+        registrations[0]["method"],
+        "workspace/didChangeWatchedFiles"
+    );
+    assert_eq!(
+        registrations[0]["registerOptions"]["watchers"],
+        json!([{"globPattern": "**/*.php"}, {"globPattern": "**", "kind": 4}])
+    );
+}
+
+#[test]
 fn every_declaration_of_a_name_is_returned() {
     let root = project(
         "duplicates",

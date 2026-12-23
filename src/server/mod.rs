@@ -30,21 +30,22 @@ use lsp_types::notification::{
 };
 use lsp_types::request::{
     Completion, DocumentHighlightRequest, GotoDefinition, HoverRequest, Initialize,
-    PrepareRenameRequest, References, Rename, Request as _, ResolveCompletionItem, Shutdown,
-    SignatureHelpRequest, WillRenameFiles, WorkDoneProgressCreate,
+    PrepareRenameRequest, References, RegisterCapability, Rename, Request as _,
+    ResolveCompletionItem, Shutdown, SignatureHelpRequest, WillRenameFiles, WorkDoneProgressCreate,
 };
 use lsp_types::{
-    CompletionOptions, HoverProviderCapability, InitializeParams, InitializeResult, MessageType,
-    NumberOrString, OneOf, Position, ProgressParams, ProgressParamsValue, RenameOptions,
-    ServerCapabilities, ServerInfo, ShowMessageParams, SignatureHelpOptions,
+    CompletionOptions, DidChangeWatchedFilesRegistrationOptions, FileSystemWatcher, GlobPattern,
+    HoverProviderCapability, InitializeParams, InitializeResult, MessageType, NumberOrString,
+    OneOf, Position, ProgressParams, ProgressParamsValue, Registration, RegistrationParams,
+    RenameOptions, ServerCapabilities, ServerInfo, ShowMessageParams, SignatureHelpOptions,
     TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind,
-    TextDocumentSyncOptions, Uri, VersionedTextDocumentIdentifier, WorkDoneProgress,
+    TextDocumentSyncOptions, Uri, VersionedTextDocumentIdentifier, WatchKind, WorkDoneProgress,
     WorkDoneProgressBegin, WorkDoneProgressCreateParams, WorkDoneProgressEnd,
     WorkDoneProgressOptions, WorkDoneProgressReport,
 };
 use mago_allocator::LocalArena;
 use rayon::{ThreadPool, ThreadPoolBuilder};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::index::{FileSummary, Index};
 use crate::project::{index_files, php_files, php_files_at, summarize_files, summarize_source};
@@ -61,6 +62,9 @@ const COMPLETION_TRIGGERS: [&str; 5] = [">", ":", "$", "\\", "@"];
 
 /// 索引作りの進み具合の印。知らせる前の要求の番号にも使う。
 const INDEXING: &str = "php-taso-lsp/indexing";
+
+/// ファイルの変更を知らせてもらう登録の印。登録の要求の番号にも使う。
+const WATCHING: &str = "php-taso-lsp/watching";
 
 /// メインループが受け取るもの。
 enum Event {
@@ -240,6 +244,8 @@ struct Server {
     /// 次の回で読み直すパス。
     changed: Vec<PathBuf>,
 
+    /// 知らせてほしいファイルの登録を、相手が受け付けるか。
+    registers_watchers: bool,
     shows_progress: bool,
     reporting: Reporting,
     shut_down: bool,
@@ -252,6 +258,8 @@ impl Server {
         outgoing: Sender<Message>,
     ) -> io::Result<Self> {
         let window = params.capabilities.window.as_ref();
+        let workspace = params.capabilities.workspace.as_ref();
+        let watched = workspace.and_then(|workspace| workspace.did_change_watched_files.as_ref());
         Ok(Self {
             client: Client::new(&params.capabilities),
             events,
@@ -271,6 +279,9 @@ impl Server {
             applied: 0,
             reading: None,
             changed: Vec::new(),
+            registers_watchers: watched
+                .and_then(|watched| watched.dynamic_registration)
+                .unwrap_or_default(),
             shows_progress: window
                 .and_then(|window| window.work_done_progress)
                 .unwrap_or_default(),
@@ -548,7 +559,10 @@ impl Server {
         }
 
         match sent.method.as_str() {
-            Initialized::METHOD => self.ask_to_report(),
+            Initialized::METHOD => {
+                self.ask_to_watch();
+                self.ask_to_report();
+            }
             Cancel::METHOD => {
                 let id = match params::<Cancel>(sent)?.id {
                     NumberOrString::Number(id) => id.into(),
@@ -677,6 +691,35 @@ impl Server {
             self.end_report();
         }
         self.finish_reading();
+    }
+
+    /// 索引に関わるファイルの変更を、知らせるように頼む。断られても、開いたファイルの変更は分かる。
+    fn ask_to_watch(&self) {
+        if !self.registers_watchers {
+            return;
+        }
+        let watcher = |glob: &str, kind| FileSystemWatcher {
+            glob_pattern: GlobPattern::String(glob.into()),
+            kind,
+        };
+        let options = DidChangeWatchedFilesRegistrationOptions {
+            watchers: vec![
+                watcher("**/*.php", None),
+                // ディレクトリごと消えると、中のファイルは知らされないことがある。
+                watcher("**", Some(WatchKind::Delete)),
+            ],
+        };
+        self.send(Request::new(
+            WATCHING.to_owned().into(),
+            RegisterCapability::METHOD.into(),
+            RegistrationParams {
+                registrations: vec![Registration {
+                    id: WATCHING.into(),
+                    method: DidChangeWatchedFiles::METHOD.into(),
+                    register_options: Some(json!(options)),
+                }],
+            },
+        ));
     }
 
     /// `paths` をディスクから読み直す。
