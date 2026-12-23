@@ -36,7 +36,8 @@ const CONTAINER: &str = "Psr\\Container\\ContainerInterface";
 const COMMAND: &str = "Symfony\\Component\\Console\\Command\\Command";
 const SUBSCRIBER: &str = "Symfony\\Component\\EventDispatcher\\EventSubscriberInterface";
 const FORM: &str = "Symfony\\Component\\Form\\FormInterface";
-const FORM_FACTORY: &str = "Symfony\\Component\\Form\\FormFactoryInterface";
+/// `FormFactoryInterface` と `FormFactory`。
+const FORM_FACTORY: &str = "Symfony\\Component\\Form\\FormFactory";
 const FORM_FLOW: &str = "Symfony\\Component\\Form\\Flow\\FormFlowTypeInterface";
 const CONFIGURATOR: &str = "Symfony\\Component\\DependencyInjection\\Loader\\Configurator\\";
 
@@ -408,7 +409,12 @@ impl<'a> Symfony<'a> {
         };
         match (&**name, arguments) {
             // `$invalidBehavior` を渡すと、null になることがある。
-            ("get", [Type::ClassString(Some(id))]) if self.index.is_subclass(class, CONTAINER) => {
+            ("get", [Type::ClassString(Some(id))])
+                if ["Symfony\\", "Psr\\"]
+                    .iter()
+                    .any(|own| class.starts_with(own))
+                    && self.index.is_subclass(class, CONTAINER) =>
+            {
                 Some(Type::class(&self.index.class(id)?.name))
             }
             ("getUser", []) if **class == *CONTROLLER => self.user(),
@@ -417,7 +423,7 @@ impl<'a> Symfony<'a> {
                 Some(Type::class(&self.index.class(class)?.name))
             }
             ("createForm", _) if **class == *CONTROLLER => self.form(arguments),
-            ("create", _) if self.index.is_subclass(class, FORM_FACTORY) => self.form(arguments),
+            ("create", _) if class.starts_with(FORM_FACTORY) => self.form(arguments),
             _ => None,
         }
     }
@@ -432,7 +438,7 @@ impl<'a> Symfony<'a> {
             return None;
         }
         let data = match arguments.get(1) {
-            Some(data @ Type::Class { .. }) => data.clone(),
+            Some(data) if data.clone().strip_null().class_name().is_some() => data.clone(),
             Some(Type::Null) | None => {
                 // 送信されるまでは null。
                 let data = facts(self.index, class).find_map(|facts| facts.data_class.as_ref())?;
