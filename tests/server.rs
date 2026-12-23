@@ -1495,6 +1495,122 @@ fn moving_files_rewrites_their_references() {
     assert_eq!(client.shown(), [""; 0]);
 }
 
+/// 索引に入らないファイルに残る名前は、クラスを移しても、改名しても知らせる。
+#[test]
+fn names_left_outside_the_index_are_shown() {
+    let kernel = "<?php\nnamespace App;\nclass Kernel {}\n";
+    let root = project(
+        "unindexed",
+        &[
+            ("composer.json", COMPOSER),
+            ("app/Kernel.php", kernel),
+            (
+                "app/KernelTest.php",
+                "<?php\nnamespace App;\nclass KernelTest {}\n",
+            ),
+            (
+                "bin/console",
+                "#!/usr/bin/env php\n<?php\n\nuse App\\Kernel;\n",
+            ),
+            (
+                "config/services.yaml",
+                "services:\n    App\\:\n        resource: '../app/'\n    App\\KernelTest: ~\n    App\\Kernel: ~\n",
+            ),
+            (
+                "data.json",
+                r#"{"class": "App\\Kernel", "test": "App\\KernelTest"}"#,
+            ),
+            // PHP の部分は書き換える。
+            (
+                "resources/views/storage/a.blade.php",
+                "<?php use App\\Kernel; ?>\n{{ App\\Kernel::class }}\n",
+            ),
+            // 調べないもの。
+            ("vendor/a/config.yaml", "App\\Kernel"),
+            ("packages/a/vendor/config.yaml", "App\\Kernel"),
+            ("node_modules/a.json", "App\\Kernel"),
+            ("var/cache/a.xml", "App\\Kernel"),
+            ("storage/a", "App\\Kernel"),
+            (".git/a", "App\\Kernel"),
+            ("README.md", "App\\Kernel"),
+            ("binary", "\0App\\Kernel"),
+            (
+                "large.json",
+                &format!("App\\Kernel{}", " ".repeat(1024 * 1024)),
+            ),
+        ],
+    );
+    let from = root.join("app/Kernel.php");
+    let mut client = Client::open(&root, &renames());
+    let left = [
+        "PHP 以外のファイルなどに残る前の名前 4 か所は変えていません: bin/console:4、\
+         config/services.yaml:5、data.json:1、resources/views/storage/a.blade.php:2",
+    ];
+    let answer = client.will_rename(&[(&from, &root.join("app/Http/Kernel.php"))]);
+    let changes = &answer["result"]["documentChanges"];
+    assert_eq!(changes.as_array().unwrap().len(), 2, "{answer}");
+    assert_eq!(client.shown(), left);
+    client.rename(&from, (2, 7), "Core");
+    assert_eq!(client.shown(), left);
+    // 保存していない内容を見る。
+    client.did_open(&root.join("bin/console"), "<?php\n");
+    client.rename(&from, (2, 7), "Core");
+    let shown = client.shown();
+    assert!(
+        shown[0].contains("3 か所") && !shown[0].contains("bin/console"),
+        "{shown:?}"
+    );
+}
+
+/// 名前空間ごとの指定は、そこにクラスが残らなくなるときだけ知らせる。
+#[test]
+fn namespaces_left_empty_are_shown() {
+    let class =
+        |namespace: &str, name: &str| format!("<?php\nnamespace {namespace};\nclass {name} {{}}\n");
+    let root = project(
+        "emptied",
+        &[
+            ("composer.json", COMPOSER),
+            (
+                "app/Service/Mail/Sender.php",
+                &class("App\\Service\\Mail", "Sender"),
+            ),
+            ("app/Service/Clock.php", &class("App\\Service", "Clock")),
+            ("app/Other.php", &class("App", "Other")),
+            (
+                "config/services.yaml",
+                "App\\: ~\nApp\\Service\\: ~\nApp\\Service\\Mail\\: ~\n",
+            ),
+        ],
+    );
+    let mut client = Client::open(&root, &renames());
+    let mut shown = |from: &str, to: &str| {
+        client.will_rename(&[(&root.join(from), &root.join(to))]);
+        client.shown()
+    };
+    let left = "PHP 以外のファイルなどに残る前の名前";
+    assert_eq!(shown("app/Service/Clock.php", "app/Clock.php"), [""; 0]);
+    assert_eq!(
+        shown("app/Service/Mail", "app/Mail"),
+        [format!(
+            "{left} 1 か所は変えていません: config/services.yaml:3"
+        )]
+    );
+    assert_eq!(
+        shown("app/Service", "app/Domain"),
+        [format!(
+            "{left} 2 か所は変えていません: config/services.yaml:2、config/services.yaml:3"
+        )]
+    );
+    // 中へ移すなら、外側の名前空間は残る。
+    assert_eq!(
+        shown("app/Service", "app/Service/Inner"),
+        [format!(
+            "{left} 1 か所は変えていません: config/services.yaml:3"
+        )]
+    );
+}
+
 /// 移した後に尋ねられたら、一部だけの編集を答えずに、答えられないことを知らせる。
 #[test]
 fn files_already_moved_are_not_rewritten() {

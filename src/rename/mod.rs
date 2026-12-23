@@ -7,8 +7,9 @@ mod family;
 mod moved;
 mod name;
 mod rewrite;
+mod unindexed;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ use crate::references::{
 };
 use family::Family;
 pub use moved::{Kept, Moved, moved};
+use unindexed::{Names, mentions};
 
 /// 改名の結果。
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -31,6 +33,8 @@ pub struct Rename {
     pub edits: Vec<Location>,
     /// 同じ名前だが、その記号を指すか分からないので、変えないもの。別の綴りで使っているものも含む。
     pub maybe: Vec<Location>,
+    /// 索引に入らないファイルに書かれた、変える前の完全な名前。変えないもの。範囲は名前空間を含む。
+    pub unindexed: Vec<Location>,
     /// クラスと同じ名前だったファイルと、新しい名前に合わせたパス（PSR-4）。
     pub files: Vec<(PathBuf, PathBuf)>,
     /// 索引にない祖先。上書きの関係を確かめられなかった。
@@ -139,7 +143,13 @@ pub fn rename(
     if old_name == new_name {
         return Ok(Rename::default());
     }
-    renaming.finish(&old_name, symbol)
+    let mut result = renaming.finish(&old_name, symbol)?;
+    if let Symbol::Class(name) | Symbol::Function(name) | Symbol::GlobalConstant(name) = symbol {
+        let known = result.edits.iter().chain(&result.maybe);
+        let names = Names::new([&**name], HashSet::new());
+        result.unindexed = mentions(project, &names, known)?;
+    }
+    Ok(result)
 }
 
 /// `symbol` の名前を変えられるか。新しい名前が決まる前に、宣言だけで分かることを確かめる。

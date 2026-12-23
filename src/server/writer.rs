@@ -50,23 +50,38 @@ impl<'a> Writer<'a> {
 
     /// 指すものが分からないので変えなかった、`maybe` を知らせる文。
     pub fn left(&mut self, maybe: &[Location]) -> Option<String> {
-        if maybe.is_empty() {
-            return None;
-        }
-        let mut places: Vec<String> = Vec::new();
-        for place in maybe {
+        (!maybe.is_empty()).then(|| {
+            format!(
+                "同じ名前で、指すものが分からない {} か所は変えていません: {}",
+                maybe.len(),
+                self.lines(maybe)
+            )
+        })
+    }
+
+    /// 索引に入らないファイルに残る、前の名前を知らせる文。
+    pub fn unindexed(&mut self, places: &[Location]) -> Option<String> {
+        (!places.is_empty()).then(|| {
+            format!(
+                "PHP 以外のファイルなどに残る前の名前 {} か所は変えていません: {}",
+                places.len(),
+                self.lines(places)
+            )
+        })
+    }
+
+    /// ファイルと行。
+    fn lines(&mut self, places: &[Location]) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        for place in places {
             let path = self.relative(&place.path);
-            places.push(match self.range(place) {
+            lines.push(match self.range(place) {
                 Some(range) => format!("{path}:{}", range.start.line + 1),
                 None => path,
             });
         }
-        places.dedup();
-        Some(format!(
-            "同じ名前で、指すものが分からない {} か所は変えていません: {}",
-            maybe.len(),
-            some(places, "行")
-        ))
+        lines.dedup();
+        some(lines, "行")
     }
 
     /// `edits` は、置き換える範囲と新しい内容で、ファイルの順。`files` は、続けて行うファイルの名前の変更。
