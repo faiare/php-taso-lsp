@@ -18,6 +18,7 @@ use crate::references::{
     Hits, Location, Member, MemberKind, Occurrences, Project, Scopes, Stopped, Target,
     constant_name, short,
 };
+use family::Family;
 
 /// 改名の結果。
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -64,17 +65,26 @@ impl fmt::Display for Refusal {
         };
         match self {
             Self::Stopped(stopped) => stopped.fmt(f),
-            Self::InvalidName(name) => write!(f, "{name} は、名前として正しくない"),
-            Self::Predefined(name) => write!(f, "{name} は、PHP が意味を決めている名前"),
-            Self::NotDeclared(name) => write!(f, "{name} の宣言が見つからない"),
+            Self::InvalidName(name) => write!(f, "{name} は、PHP の名前として使えない"),
+            Self::Predefined(name) => {
+                write!(f, "{name} は、PHP が意味を決めている名前なので変えられない")
+            }
+            Self::NotDeclared(name) => write!(f, "{name} の宣言が見つからないので変えられない"),
             Self::Outside { symbol, location } => {
                 let place = place(location);
-                write!(f, "プロジェクトの外の {symbol} に関わる（{place}）")
+                write!(
+                    f,
+                    "プロジェクトの外の {symbol} も変えることになるので変えられない（{place}）"
+                )
             }
             Self::Conflict { name, location } => {
                 write!(f, "{name} は、すでに使われている（{}）", place(location))
             }
-            Self::Outdated(path) => write!(f, "{} の索引が古い", path.display()),
+            Self::Outdated(path) => write!(
+                f,
+                "{} の内容が、調べた後に変わった。もう一度行う",
+                path.display()
+            ),
         }
     }
 }
@@ -128,6 +138,58 @@ pub fn rename(
     renaming.finish(&old_name, symbol)
 }
 
+/// `symbol` の名前を変えられるか。新しい名前が決まる前に、宣言だけで分かることを確かめる。
+///
+/// # Errors
+///
+/// どんな名前にも変えられないとき。
+pub fn prepare(project: &Project, file: &Path, symbol: &Symbol) -> Result<(), Refusal> {
+    let mut renaming = Renaming {
+        project,
+        new_name: "",
+        result: Rename::default(),
+    };
+    match symbol {
+        Symbol::Variable(declared) => {
+            let (found, _) = renaming.occurrences(file, *declared)?;
+            let Some(found) = found else {
+                return Err(Refusal::NotDeclared(format!("@{}", declared.start)));
+            };
+            if name::is_predefined(&found.name) {
+                return Err(Refusal::Predefined(format!("${}", found.name)));
+            }
+            match renaming.promoted_owner(file, &found)? {
+                Some(class) => {
+                    renaming.family(MemberKind::Property, &class, &found.name)?;
+                }
+                None => return Ok(()),
+            }
+        }
+        Symbol::Class(class) => {
+            renaming.class_declarations(class)?;
+        }
+        Symbol::Function(function) => {
+            renaming.declarations(function, &functions(project.index, function))?;
+        }
+        Symbol::GlobalConstant(constant) => {
+            renaming.declarations(constant, &constants(project.index, constant))?;
+        }
+        Symbol::Method { class, name } => {
+            if name::is_magic(name) {
+                return Err(Refusal::Predefined(name.to_string()));
+            }
+            renaming.family(MemberKind::Method, class, name)?;
+        }
+        Symbol::Property { class, name } => {
+            renaming.family(MemberKind::Property, class, name)?;
+        }
+        Symbol::Constant { class, name } => {
+            renaming.family(MemberKind::Constant, class, name)?;
+        }
+    }
+    Ok(())
+}
+
 struct Renaming<'a> {
     project: &'a Project<'a>,
     new_name: &'a str,
@@ -147,16 +209,7 @@ impl<'a> Renaming<'a> {
         if name::is_predefined(&found.name) {
             return Err(Refusal::Predefined(format!("${}", found.name)));
         }
-        if let Some(parameter) = found.parameters.iter().find(|p| p.promoted) {
-            // プロパティも宣言しているので、プロパティとして変える。
-            let classes = self.index().file(file).map(|summary| &summary.classes);
-            let class = classes.into_iter().flatten().find(|class| {
-                let property = MemberKind::Property.declared(class, &found.name);
-                property.is_some_and(|(range, _)| range == parameter.range)
-            });
-            let Some(class) = class.map(|class| class.name.clone()) else {
-                return Err(Refusal::NotDeclared(format!("${}", found.name)));
-            };
+        if let Some(class) = self.promoted_owner(file, &found)? {
             return self.member(MemberKind::Property, &class, &found.name);
         }
         if let Some(range) = taken {
@@ -167,6 +220,22 @@ impl<'a> Renaming<'a> {
         }
         self.add_variable(file, &found);
         Ok(found.name)
+    }
+
+    /// コンストラクターの引数で、プロパティも宣言しているなら、そのクラス。プロパティとして変える。
+    fn promoted_owner(&self, file: &Path, found: &Occurrences) -> Result<Option<String>, Refusal> {
+        let Some(parameter) = found.parameters.iter().find(|p| p.promoted) else {
+            return Ok(None);
+        };
+        let classes = self.index().file(file).map(|summary| &summary.classes);
+        let class = classes.into_iter().flatten().find(|class| {
+            let property = MemberKind::Property.declared(class, &found.name);
+            property.is_some_and(|(range, _)| range == parameter.range)
+        });
+        match class {
+            Some(class) => Ok(Some(class.name.to_string())),
+            None => Err(Refusal::NotDeclared(format!("${}", found.name))),
+        }
     }
 
     /// `at` の変数の場所すべてと、同じ範囲にすでにある、新しい名前の変数の場所。
@@ -202,12 +271,7 @@ impl<'a> Renaming<'a> {
 
     fn class(&mut self, class: &str) -> Result<String, Refusal> {
         let old_name = short(class).to_owned();
-        let declared: Vec<_> = self
-            .index()
-            .classes(class)
-            .map(|(path, class)| (path.map(Path::to_owned), class.range))
-            .collect();
-        self.declarations(class, &declared)?;
+        let declared = self.class_declarations(class)?;
         let renamed = sibling(class, self.new_name);
         if !renamed.eq_ignore_ascii_case(class)
             && let Some((path, other)) = self.index().classes(&renamed).next()
@@ -226,23 +290,26 @@ impl<'a> Renaming<'a> {
         Ok(old_name)
     }
 
+    fn class_declarations(&mut self, class: &str) -> Result<Vec<Declared>, Refusal> {
+        let declared = self.index().classes(class);
+        let declared: Vec<Declared> = declared
+            .map(|(path, class)| (path.map(Path::to_owned), class.range))
+            .collect();
+        self.declarations(class, &declared)?;
+        Ok(declared)
+    }
+
     fn function(&mut self, function: &str) -> Result<String, Refusal> {
         let index = self.index();
         self.global(function, &Target::Function(function.to_owned()), |name| {
-            let declared = index.functions(name);
-            let declared = declared.map(|(path, f)| (path.map(Path::to_owned), f.range));
-            declared.collect()
+            functions(index, name)
         })
     }
 
     fn constant(&mut self, constant: &str) -> Result<String, Refusal> {
         let index = self.index();
         let target = Target::GlobalConstant(constant.to_owned());
-        self.global(constant, &target, |name| {
-            let declared = index.constants(name);
-            let declared = declared.map(|(path, c)| (path.map(Path::to_owned), constant_name(c)));
-            declared.collect()
-        })
+        self.global(constant, &target, |name| constants(index, name))
     }
 
     /// 関数か、クラスの外の定数。`declared` は、完全な名前の宣言の場所。
@@ -250,7 +317,7 @@ impl<'a> Renaming<'a> {
         &mut self,
         symbol: &str,
         target: &Target,
-        declared: impl Fn(&str) -> Vec<(Option<PathBuf>, TextRange)>,
+        declared: impl Fn(&str) -> Vec<Declared>,
     ) -> Result<String, Refusal> {
         self.declarations(symbol, &declared(symbol))?;
         let old_name = short(symbol);
@@ -267,11 +334,7 @@ impl<'a> Renaming<'a> {
     }
 
     /// クラス・関数・定数の宣言を変える。
-    fn declarations(
-        &mut self,
-        symbol: &str,
-        declared: &[(Option<PathBuf>, TextRange)],
-    ) -> Result<(), Refusal> {
+    fn declarations(&mut self, symbol: &str, declared: &[Declared]) -> Result<(), Refusal> {
         if declared.is_empty() {
             return Err(Refusal::NotDeclared(symbol.to_owned()));
         }
@@ -295,18 +358,22 @@ impl<'a> Renaming<'a> {
         Ok(())
     }
 
-    fn member(&mut self, kind: MemberKind, class: &str, name: &str) -> Result<String, Refusal> {
-        let project = self.project;
-        let family = family::of(project.index, kind, class, name);
+    /// 一緒に変える宣言。どれもプロジェクトの中にあること。
+    fn family(&self, kind: MemberKind, class: &str, name: &str) -> Result<Family<'a>, Refusal> {
+        let family = family::of(self.index(), kind, class, name);
         if family.declarations.is_empty() {
             return Err(Refusal::NotDeclared(format!("{class}::{name}")));
         }
-        let mut declared = Vec::new();
         for declaration in &family.declarations {
             let symbol = format!("{}::{name}", declaration.class.name);
-            let path = self.inside(&symbol, declaration.path, declaration.range)?;
-            declared.push((path, declaration.range));
+            self.inside(&symbol, declaration.path, declaration.range)?;
         }
+        Ok(family)
+    }
+
+    fn member(&mut self, kind: MemberKind, class: &str, name: &str) -> Result<String, Refusal> {
+        let project = self.project;
+        let family = self.family(kind, class, name)?;
         let owners = || family.declarations.iter().map(|d| &*d.class.name);
         if !kind.same_name(name, self.new_name) {
             for owner in owners() {
@@ -324,10 +391,13 @@ impl<'a> Renaming<'a> {
         for (path, hits) in project.scan(&target, false, None)? {
             self.add(&path, hits);
         }
-        for ((path, range), owner) in declared.iter().zip(owners()) {
-            self.edit(path, &[*range]);
+        for declaration in &family.declarations {
+            let Some(path) = declaration.path else {
+                continue;
+            };
+            self.edit(path, &[declaration.range]);
             if kind == MemberKind::Property {
-                self.promoted(path, *range, owner)?;
+                self.promoted(path, declaration.range, &declaration.class.name)?;
             }
         }
         self.result.unknown_ancestors = family.unknown;
@@ -431,6 +501,23 @@ impl<'a> Renaming<'a> {
         }
         Ok(self.result)
     }
+}
+
+/// 宣言のファイルと、名前の範囲。PHP の標準の宣言では、ファイルは `None`。
+type Declared = (Option<PathBuf>, TextRange);
+
+fn functions(index: &Index, name: &str) -> Vec<Declared> {
+    let declared = index.functions(name);
+    declared
+        .map(|(path, function)| (path.map(Path::to_owned), function.range))
+        .collect()
+}
+
+fn constants(index: &Index, name: &str) -> Vec<Declared> {
+    let declared = index.constants(name);
+    declared
+        .map(|(path, constant)| (path.map(Path::to_owned), constant_name(constant)))
+        .collect()
 }
 
 fn located(path: &Path, range: TextRange) -> Location {

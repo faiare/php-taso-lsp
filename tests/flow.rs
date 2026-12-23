@@ -841,7 +841,7 @@ fn docblocks_are_inherited() {
     );
 }
 
-/// 型引数は、置き換えるまで分からない。同じ名前のクラスとも、広い型宣言とも答えない。
+/// 決まらない型引数は分からない。同じ名前のクラスとも、広い型宣言とも答えない。
 #[test]
 fn template_parameters_are_not_answered() {
     check(
@@ -874,8 +874,8 @@ fn template_parameters_are_not_answered() {
           * @return T */
         function same($value) { show($value); }
         /** @return T */ function other() {}
-        show(same(1), other());",
-        &["<missing>", "<missing>", "T"],
+        show(same(1), same($unknown), other());",
+        &["<missing>", "int", "<missing>", "T"],
     );
 }
 
@@ -951,8 +951,8 @@ fn callables_written_in_docblocks_are_known() {
         &[
             "Closure(): A[]",
             "A[]",
-            "callable",
-            "<missing>",
+            "callable(int): A",
+            "A",
             "Closure(int,B): A",
             "A",
         ],
@@ -997,5 +997,440 @@ fn trait_rules_apply_to_documented_members() {
         class C { use One, Two { Two::get insteadof One; One::get as first; Two::get as second; } }
         $c = new C; show($c->get(), $c->first(), $c->second());",
         &["B", "A", "A"],
+    );
+}
+
+/// 総称型のテストで使うクラス。
+const COLLECTIONS: &str = "
+    interface Iterator extends Traversable {} interface IteratorAggregate extends Traversable {}
+    class Model { function save(): bool {} } class Book extends Model { public string $title; }
+    /** @template K of array-key
+      * @template V
+      * @implements IteratorAggregate<K, V> */
+    class Items implements IteratorAggregate {
+        /** @var array<K, V> */ protected $items;
+        /** @param iterable<K, V>|null $items */
+        function __construct($items = []) {}
+        /** @return array<K, V> */ function all() {}
+        /** @template D
+          * @param (callable(V, K): bool)|null $test
+          * @param D|(\\Closure(): D) $default
+          * @return V|D */
+        function first(?callable $test = null, $default = null) {}
+        /** @param (callable(V, K): bool)|null $test
+          * @return static */
+        function filter(?callable $test = null) {}
+        /** @template U
+          * @param callable(V, K): U $callback
+          * @return static<K, U> */
+        function map(callable $callback) {}
+        /** @template NK of array-key
+          * @template NV
+          * @param callable(V, K): array<NK, NV> $callback
+          * @return static<NK, NV> */
+        function keyed(callable $callback) {}
+        /** @template I
+          * @template R
+          * @param callable(I|R, V): R $callback
+          * @param I $initial
+          * @return I|R */
+        function reduce(callable $callback, $initial = null) {}
+    }
+    /** @template K of array-key
+      * @template M of Model
+      * @extends Items<K, M> */
+    class Models extends Items {}
+    /** @extends Models<int, Book> */
+    class Books extends Models {}";
+
+#[track_caller]
+fn check_collections(source: &str, expected: &[&str]) {
+    assert_eq!(
+        shown(&format!("{COLLECTIONS} {source}")),
+        expected,
+        "{source}"
+    );
+}
+
+#[test]
+fn class_templates_come_from_the_type_that_is_used() {
+    check_collections(
+        "/** @var Models<string, Book> $models */
+        /** @var Books $books */
+        /** @var Items<Book> $only */
+        show($models->all(), $models->filter(), $models->first(), $books->all(), $books->filter());
+        show($only->all());
+        foreach ($models as $key => $book) { show($key, $book); }
+        foreach ($books as $key => $book) { show($key, $book->title); }",
+        &[
+            "array<string,Book>",
+            "Models<string,Book>",
+            "?Book",
+            "array<int,Book>",
+            "Books",
+            // 1 つだけ書いた型引数は、値の型。
+            "Book[]",
+            "string",
+            "Book",
+            "int",
+            "string",
+        ],
+    );
+}
+
+/// 上限がクラスなら、決まらなくても、そのクラスのものとは分かる。`array-key` や、上限のないものは答えない。
+#[test]
+fn unknown_templates_are_answered_only_by_a_class_they_must_be() {
+    check_collections(
+        "function f(Models $models, Items $items) {
+            show($models->first(), $items->first());
+            foreach ($models as $key => $model) { show($key, $model, $model->save()); }
+            foreach ($items as $item) { show($item); }
+        }",
+        &[
+            "?Model",
+            "<missing>",
+            "<missing>",
+            "Model",
+            "bool",
+            "<missing>",
+        ],
+    );
+    check(
+        "class Foo {}
+        /** @template T of Foo
+          * @template U of T */
+        class A {
+            /** @param T $a
+              * @param U $b
+              * @param array<U> $c */
+            function f($a, $b, array $c) { show($a, $b, $c); /** @var T $x */ show($x); }
+        }",
+        &["Foo", "Foo", "Foo[]", "Foo"],
+    );
+}
+
+#[test]
+fn closures_receive_the_types_of_the_callable_they_are_passed_to() {
+    check_collections(
+        "/** @var Models<int, Book> $books */
+        $books->filter(fn ($book, $key) => show($book, $key, $book->title));
+        $books->filter(function (Model $book) { show($book); });
+        $books->filter(fn (string $book, $key, $more) => show($book, $more));
+        $books->filter(test: fn ($book) => show($book));
+        show($books->map(fn ($book) => $book->title), $books->map(strlen(...)));
+        show($books->map(fn ($book) => $book->title)->first());
+        show($books->keyed(fn ($book) => [$book->title => $book]));
+        show($books->map(fn ($book) => $book->title)->map(fn ($title) => show($title)));",
+        &[
+            "Book",
+            "int",
+            "string",
+            "Book",
+            // 書かれた型と合わなければ、書かれた方。
+            "string",
+            "<missing>",
+            "Book",
+            "Models<int,string>",
+            "Models<int,<missing>>",
+            "?string",
+            "Models<string,Book>",
+            "string",
+            "Models<int,<missing>>",
+        ],
+    );
+}
+
+/// 後の引数で決まる型も、前のクロージャに伝わる。
+#[test]
+fn closures_wait_for_the_arguments_after_them() {
+    check_collections(
+        "/** @template T
+          * @template R
+          * @param callable(T): R $callback
+          * @param T[] $list
+          * @return R[] */
+        function each(callable $callback, array $list) {}
+        show(each(fn ($n) => show($n), [1, 2]), each(fn ($n) => [$n], ['a']));
+        /** @var Items<int, Book> $books */
+        show($books->reduce(fn ($all, $book) => show($all, $book) ?? 1.5, 0));",
+        &[
+            "int",
+            "array",
+            "array<int,string>[]",
+            "<missing>",
+            "Book",
+            "<missing>",
+        ],
+    );
+}
+
+/// 型引数を固定した子クラスの `map()` は、子クラスの要素の型のままではない。
+#[test]
+fn static_with_arguments_keeps_a_class_that_has_them() {
+    check_collections(
+        "/** @var Books $books */
+        $titles = $books->map(fn ($book) => $book->title);
+        show($titles, $titles->first());",
+        &["Items<int,string>", "?string"],
+    );
+}
+
+#[test]
+fn constructors_decide_the_templates_of_their_class() {
+    check_collections(
+        "show(new Items([1, 2]), new Items(['a' => new Book]), new Items, new Items([]), new Items($x));
+        show(new Models([new Book]), (new Models([new Book]))->first()->title);
+        /** @var Items<string, Book> $books */
+        show(new Items($books), new Books([1]));
+        /** @template T */
+        class Lazy {
+            /** @param callable(): T $make */ function __construct(callable $make) {}
+            /** @return T */ function get() {}
+        }
+        show((new Lazy(fn () => new Book))->get(), (new Lazy('missing'))->get());",
+        &[
+            "Items<int,int>",
+            "Items<string,Book>",
+            "Items",
+            "Items",
+            "Items",
+            "Models<int,Book>",
+            "string",
+            "Items<string,Book>",
+            "Books",
+            "Book",
+            "<missing>",
+        ],
+    );
+}
+
+#[test]
+fn arguments_decide_the_templates_of_a_function() {
+    check_collections(
+        "/** @template T of object
+          * @param class-string<T> $class
+          * @return T|null */
+        function make(string $class): ?object {}
+        /** @template T
+          * @param T|null $value
+          * @param T ...$others
+          * @return T */
+        function some($value, ...$others) {}
+        /** @template T
+          * @param Items<int, T> $items
+          * @return T */
+        function firstOf(Items $items): mixed {}
+        function f(string $name, ?Book $book) {
+            show(make(Book::class), make('Book'), make('book title'), make($name), make($name)?->title);
+            show(some($book), some(null, 1, 'a'), some(...$rest), some(1, $unknown));
+            show(firstOf(new Books), firstOf(new Items([1.5])), firstOf(1));
+        }",
+        &[
+            "?Book",
+            "?Book",
+            "<missing>",
+            "<missing>",
+            "<missing>",
+            "Book",
+            "int|string",
+            "<missing>",
+            "<missing>",
+            "Book",
+            "float",
+            "<missing>",
+        ],
+    );
+}
+
+/// 型宣言は PHP が守らせるので、型引数が決まらないときと、合わないときは、型宣言で答える。
+#[test]
+fn templates_only_refine_the_declared_types() {
+    check_collections(
+        "class A {
+            /** @template T of Model
+              * @param class-string<T> $class
+              * @return T */
+            function find(string $class): Model {}
+            /** @template T
+              * @param T $value
+              * @return T */
+            function same($value): Model {}
+        }
+        show((new A)->find($x), (new A)->find(Book::class), (new A)->same(1), (new A)->same($x));",
+        &["Model", "Book", "Model", "Model"],
+    );
+}
+
+/// Phpactor は、確かめられない条件を偽とする。どちらかに決まらなければ、両方を答える。
+#[test]
+fn conditional_types_follow_the_arguments() {
+    check_collections(
+        "/** @template T
+          * @param T $value
+          * @return ($value is string ? int : ($value is not null ? T : false)) */
+        function f($value = null) {}
+        /** @return (T is Model ? int : string)
+          * @template T
+          * @param T $value */
+        function g($value) {}
+        /** @param int|list<int> $value
+          * @return ($value is array<int> ? 'list' : 'one') */
+        function h($value) {}
+        function run(?string $maybe, Book|int $either, Model $model) {
+            show(f('a'), f(1), f(), f($maybe), f($unknown));
+            show(g(new Book), g(1), g($either), g($unknown));
+            show(h([1]), h(1), h(['a']), h([]));
+            show(i($model));
+        }
+        /** @return ($model is Book ? 1 : 2) */
+        function i($model) {}",
+        &[
+            "int",
+            "int",
+            "false",
+            "false|int",
+            "<missing>",
+            "int",
+            "string",
+            "int|string",
+            "int|string",
+            "\"list\"",
+            "\"one\"",
+            "\"one\"",
+            "\"list\"|\"one\"",
+            "1|2",
+        ],
+    );
+}
+
+#[test]
+fn loops_use_the_methods_that_php_calls() {
+    check_collections(
+        "class Rows implements Iterator { function current(): Book {} function key(): int {} }
+        class Table implements IteratorAggregate { function getIterator(): Rows {} }
+        class Loop implements IteratorAggregate { function getIterator(): Loop {} }
+        class Plain { function current(): Book {} }
+        function f(Table $table, Table|array|null $either, Loop $loop, Plain $plain) {
+            foreach ($table as $key => $row) { show($key, $row); }
+            foreach ($either as $row) { show($row); }
+            foreach ($loop as $row) { show($row); }
+            foreach ($plain as $row) { show($row); }
+        }
+        /** @param iterable<string, Book> $all
+          * @param iterable<Book>|null $some */
+        function g(iterable $all, ?iterable $some) {
+            foreach ($all as $key => $book) { show($key, $book); }
+            foreach ($some as $book) { show($book); }
+            if (is_array($all)) { show($all); }
+        }",
+        &[
+            "int",
+            "Book",
+            "<missing>",
+            "<missing>",
+            "<missing>",
+            "string",
+            "Book",
+            "Book",
+            "array",
+        ],
+    );
+}
+
+/// メソッドの型引数は、クラスの同じ名前のものとも、親のものとも別。
+#[test]
+fn templates_with_the_same_name_are_not_confused() {
+    check_collections(
+        "/** @template T */
+        interface Source {
+            /** @return T */ function get();
+            /** @template U
+              * @param U $value
+              * @return array{T, U} */
+            function pair($value);
+        }
+        /** @template U
+          * @implements Source<U> */
+        class Box implements Source {
+            /** @template U
+              * @param U $value
+              * @return U */
+            function same($value) {}
+            function get() {}
+            function pair($value) {}
+        }
+        /** @var Box<Book> $box */
+        show($box->get(), $box->same(1), $box->pair(1));",
+        &["Book", "int", "array{<missing>,int}"],
+    );
+}
+
+/// トレイトと `@mixin` の型引数は、使うクラスに書いたもので決まる。
+#[test]
+fn traits_and_mixins_take_arguments() {
+    check_collections(
+        "/** @template T */ trait Finds { /** @return T */ function find() {} }
+        class Shelf { /** @use Finds<Book> */ use Finds; }
+        /** @template T of Model */ class Query {
+            /** @return T */ function get() {}
+            /** @return $this */ function where() {}
+        }
+        /** @template T of Model
+          * @mixin Query<T> */
+        class Relation {}
+        /** @var Relation<Book> $relation */
+        show((new Shelf)->find(), $relation->get(), $relation->where());",
+        &["Book", "Book", "Relation<Book>"],
+    );
+}
+
+#[test]
+fn members_of_a_union_keep_their_own_templates() {
+    check_collections(
+        "/** @var Items<int, Book>|Items<int, Model> $items */
+        show($items->all(), $items->first());
+        $items->filter(fn ($item) => show($item));
+        /** @var Items<int, Book>|null $maybe */
+        show($maybe?->first());",
+        &[
+            "array<int,Book>|array<int,Model>",
+            "<missing>",
+            "<missing>",
+            "?Book",
+        ],
+    );
+}
+
+#[test]
+fn type_aliases_are_known_where_they_are_imported() {
+    check(
+        "class Book {}
+        /** @phpstan-type Row array{id: int, book: Book}
+          * @phpstan-type Rows Row[]
+          * @phpstan-import-type Again from User */
+        class Table {
+            /** @return Rows */ function rows() {}
+            /** @return Again */ function again() {}
+        }
+        /** @phpstan-import-type Rows from Table
+          * @phpstan-import-type Row from Table as Line
+          * @phpstan-import-type Gone from Table
+          * @phpstan-import-type Again from Table */
+        class User {
+            /** @param Line $line
+              * @param Gone $gone */
+            function run(array $line, $gone) { show($line, $gone); /** @var Rows $rows */ show($rows); }
+            /** @return Rows */ function rows() {}
+        }
+        show((new Table)->rows(), (new User)->rows(), (new Table)->again());",
+        &[
+            "array{id:int,book:Book}",
+            "<missing>",
+            "array{id:int,book:Book}[]",
+            "array{id:int,book:Book}[]",
+            "array{id:int,book:Book}[]",
+            "<missing>",
+        ],
     );
 }
