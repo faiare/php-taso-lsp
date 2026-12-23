@@ -266,7 +266,9 @@ impl Printer {
                 write("DeprecatedTag", &mut |_| {});
                 has_text = true;
             }
-            TagKind::ImportType { .. } | TagKind::Unknown => write("UnknownTag", &mut |_| {}),
+            TagKind::ImportType { .. } | TagKind::Global(_) | TagKind::Unknown => {
+                write("UnknownTag", &mut |_| {})
+            }
         }
         if has_text {
             self.indent += 1;

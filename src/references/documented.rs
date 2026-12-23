@@ -220,7 +220,9 @@ struct Reader<'a, 'b> {
 impl Reader<'_, '_> {
     fn tag(&mut self, tag: &TagKind) {
         match tag {
-            TagKind::Param(typed) | TagKind::Var(typed) => self.optional(typed.r#type.as_ref()),
+            TagKind::Param(typed) | TagKind::Var(typed) | TagKind::Global(typed) => {
+                self.optional(typed.r#type.as_ref())
+            }
             TagKind::Return(r#type)
             | TagKind::Mixin(r#type)
             | TagKind::Extends(r#type)

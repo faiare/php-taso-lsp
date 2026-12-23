@@ -73,6 +73,7 @@ impl<'a> Parser<'a> {
             "assert-if-false" if is_specific => self.assert(AssertWhen::False),
             "param" => TagKind::Param(self.typed()),
             "var" => TagKind::Var(self.typed()),
+            "global" => TagKind::Global(self.typed()),
             "return" => {
                 self.skip_spaces();
                 TagKind::Return(self.nested_type())

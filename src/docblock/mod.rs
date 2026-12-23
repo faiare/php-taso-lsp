@@ -33,6 +33,8 @@ pub struct Tag<'a> {
 pub enum TagKind<'a> {
     Param(Typed<'a>),
     Var(Typed<'a>),
+    /// `@global`。
+    Global(Typed<'a>),
     Return(Option<TypeSyntax<'a>>),
     /// `@property`・`@property-read`・`@property-write`。
     Property {

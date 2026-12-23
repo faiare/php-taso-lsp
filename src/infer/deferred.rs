@@ -42,6 +42,8 @@ pub(super) struct Deferred<'a> {
 struct Body<'a> {
     /// 名前の範囲。索引の宣言と同じものかを確かめる。
     range: TextRange,
+    /// 宣言の始まり。
+    start: u32,
     names: Arc<NameScope>,
     class: Option<String>,
     is_static: bool,
@@ -91,6 +93,7 @@ impl<'a> Deferred<'a> {
                     let name = names.qualify(&text(function.name.value));
                     let body = Body {
                         range: TextRange::of(&function.name),
+                        start: TextRange::of(function).start,
                         names: names.clone(),
                         class: None,
                         is_static: true,
@@ -140,6 +143,7 @@ impl<'a> Deferred<'a> {
             };
             let body = Body {
                 range: TextRange::of(&method.name),
+                start: TextRange::of(method).start,
                 names: names.clone(),
                 class: Some(class.to_owned()),
                 is_static: method.modifiers.iter().any(Modifier::is_static),
@@ -198,6 +202,7 @@ impl Analyzer<'_> {
             if !body.is_static {
                 analyzer.scope = analyzer.instance_scope();
             }
+            analyzer.scope.function = Some(body.start);
             let class = body.class.as_deref();
             if let Some(class) = class {
                 analyzer.enter_class(class);

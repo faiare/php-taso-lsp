@@ -62,6 +62,8 @@ struct Scope {
     fixed: HashSet<String>,
     /// `extract` や `include` などで、名前の分からない変数ができていることがある。
     has_unknown_names: bool,
+    /// 評価している関数の宣言の始まり。
+    function: Option<u32>,
 }
 
 impl Scope {
@@ -244,6 +246,29 @@ impl Analyzer<'_> {
         documented
     }
 
+    /// `start` の前の docblock の `@global`。
+    fn documented_globals(&self, start: u32) -> Vec<(String, Type)> {
+        let mut documented = Vec::new();
+        if self.checked {
+            return documented;
+        }
+        let scope = DocScope {
+            names: &self.names,
+            local: &self.local,
+        };
+        for docblock in PrecedingDocblocks::new(self.trivia, start) {
+            let text = String::from_utf8_lossy(docblock.value);
+            for tag in tags(&text) {
+                if let TagKind::Global(global) = tag.kind
+                    && let (Some(name), Some(written)) = (global.name, global.r#type)
+                {
+                    documented.push((name.to_owned(), self.in_body(&scope.known(&written))));
+                }
+            }
+        }
+        documented
+    }
+
     /// 変数に入れる値の型。docblock で決めてあれば、そちらを使う。
     fn documented_or(&mut self, name: &str, r#type: Type) -> Type {
         match self.documented.iter().position(|(n, _)| n == name) {
@@ -412,8 +437,19 @@ impl Analyzer<'_> {
                 return flow;
             }
             Statement::Global(global) => {
+                let start = TextRange::of(global).start;
+                let starts = self.scope.function.into_iter().chain([start]);
+                let documented: Vec<_> = starts
+                    .flat_map(|start| self.documented_globals(start))
+                    .collect();
                 for variable in &global.variables {
-                    self.assign_variable(variable, Type::Missing);
+                    let mut known = Type::Missing;
+                    if let Variable::Direct(variable) = variable {
+                        let name = variable_name(variable);
+                        let found = documented.iter().rfind(|(other, _)| *other == name);
+                        known = found.map_or(Type::Missing, |(_, r#type)| r#type.clone());
+                    }
+                    self.assign_variable(variable, known);
                 }
             }
             Statement::Static(r#static) => {
@@ -638,7 +674,11 @@ impl Analyzer<'_> {
         // クラスの中に書いても、クラスの型引数は通じない。
         let outer = std::mem::take(&mut self.local);
         self.attributes(function.attribute_lists.as_slice());
-        self.isolated(Scope::default(), |this| {
+        let scope = Scope {
+            function: Some(TextRange::of(function).start),
+            ..Scope::default()
+        };
+        self.isolated(scope, |this| {
             this.declared_body(declared, &function.parameter_list, Some(&function.body))
         });
         self.local = outer;
@@ -650,11 +690,12 @@ impl Analyzer<'_> {
             .modifiers
             .iter()
             .any(mago_syntax::cst::Modifier::is_static);
-        let scope = if is_static {
+        let mut scope = if is_static {
             Scope::default()
         } else {
             self.instance_scope()
         };
+        scope.function = Some(TextRange::of(method).start);
         let class = self.class.clone().unwrap_or_default();
         let declared = self.index.method_at(&class, TextRange::of(&method.name));
         let declared = declared.map(|(class, method)| (Some(class), method));

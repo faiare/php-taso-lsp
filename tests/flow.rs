@@ -1881,3 +1881,22 @@ fn names_in_attributes_follow_the_scope_of_php() {
     assert_eq!(referred(source, "$a").len(), 1);
     assert_eq!(referred(source, "$c").len(), 1);
 }
+
+#[test]
+fn docblocks_tell_the_types_of_globals() {
+    check(
+        "class Db {} class Log {}
+        /**
+         * @global Db $db The database.
+         * @global int[] $ids
+         */
+        function f() { global $db, $ids, $other; show($db, $ids, $other); return $db; }
+        class A {
+            /** @global Db $db */
+            static function m() { global $db; show($db); $f = function () { global $db; show($db); }; }
+            function n() { /** @global Log $db */ global $db; show($db); }
+        }
+        show(f());",
+        &["Db", "int[]", "<missing>", "Db", "<missing>", "Log", "Db"],
+    );
+}
