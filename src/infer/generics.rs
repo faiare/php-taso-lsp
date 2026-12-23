@@ -15,7 +15,7 @@ use mago_syntax::cst::{Argument, ArgumentList, Expression};
 use super::Analyzer;
 use super::member::Member;
 use crate::index::{
-    Arguments, Class, ClassKind, Function, Index, Parameter, Template, is_traversable,
+    Arguments, Assert, Class, ClassKind, Function, Index, Parameter, Template, is_traversable,
 };
 use crate::names::text;
 use crate::types::{Conditional, Type};
@@ -299,6 +299,47 @@ impl<'a> Analyzer<'a> {
             .index
             .settle(context.resolve(returned), declared.as_ref());
         (evaluated.types, returned)
+    }
+
+    /// `member` の `@phpstan-assert` など。型引数は、渡した引数（`types`）から決める。
+    pub(super) fn asserts(
+        &self,
+        member: &Member<'a>,
+        list: &ArgumentList,
+        types: &[Type],
+    ) -> Vec<Assert> {
+        let Some(signature) = &member.signature else {
+            return Vec::new();
+        };
+        let Some(docs) = &signature.function.documented else {
+            return Vec::new();
+        };
+        if docs.asserts.is_empty() {
+            return Vec::new();
+        }
+        let mut context = self.context(Some(signature.function), signature.receiver.as_ref());
+        let accepted = self.accepted(signature, &context);
+        let parameters = signature.parameters();
+        let (positions, complete) = positions(list.arguments.as_slice(), parameters);
+        let types: Vec<_> = types.iter().cloned().map(Some).collect();
+        let inferred = self.infer(
+            &positions,
+            &types,
+            complete,
+            parameters,
+            &accepted,
+            &context.templates,
+        );
+        context.inferred = Some(inferred);
+        let (class, object) = match &signature.receiver {
+            Some(receiver) => (Type::class(&receiver.owner.name), receiver.object.clone()),
+            None => (Type::Missing, Type::Missing),
+        };
+        let asserts = docs.asserts.iter().map(|assert| Assert {
+            r#type: context.resolve(&assert.r#type.bind(&class, &object)),
+            ..assert.clone()
+        });
+        asserts.collect()
     }
 
     /// `new` で作ったもの。クラスの型引数を、コンストラクターの引数から決める。
@@ -786,7 +827,7 @@ fn unknown(written: &Type, bind: &mut dyn FnMut(&str, Type)) {
     }
 }
 
-fn is_closure(expression: &Expression) -> bool {
+pub(super) fn is_closure(expression: &Expression) -> bool {
     matches!(
         expression,
         Expression::Closure(_) | Expression::ArrowFunction(_)

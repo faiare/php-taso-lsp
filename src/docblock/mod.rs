@@ -8,6 +8,8 @@ mod parser;
 
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
+
 pub(crate) use mention::{Mention, mentions};
 pub(crate) use parser::is_callable;
 pub use parser::tags;
@@ -63,15 +65,31 @@ pub enum TagKind<'a> {
         class: Option<&'a str>,
         name: Option<&'a str>,
     },
+    /// `@phpstan-assert`・`-if-true`・`-if-false`。
     Assert {
-        /// `!` か `=`。
-        operator: Option<char>,
+        when: AssertWhen,
+        /// `!`。その型ではない。
+        negated: bool,
+        /// `=`。成り立たないときのことは、何も言わない。
+        equality: bool,
         r#type: Option<TypeSyntax<'a>>,
+        /// 引数・`this`・`this->プロパティ`。
         name: Option<&'a str>,
     },
     Throws(Option<TypeSyntax<'a>>),
     Deprecated,
     Unknown,
+}
+
+/// `@phpstan-assert` の成り立つとき。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AssertWhen {
+    /// 例外を投げずに戻ったとき。
+    Returned,
+    /// 真を返したとき。
+    True,
+    /// 偽を返したとき。
+    False,
 }
 
 /// 型と変数の組。変数の名前に `$` は付けない。
