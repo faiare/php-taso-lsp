@@ -60,6 +60,10 @@ pub trait Observer {
     /// 関数・メソッド・クロージャの中身から分かる、戻り値の型。値を返さなければ `void`。
     fn returned(&mut self, _body: TextRange, _type: &Type) {}
 
+    /// 変数の名前の場所で、その変数を読むか入れる前に見える変数。`visible` は、名前（`$` は付けない）と型を、
+    /// 後に宣言したものから順に作る。名前の分からない変数は含まない。
+    fn scope(&mut self, _variable: TextRange, _visible: &dyn Fn() -> Vec<(String, Type)>) {}
+
     /// 関数の呼び出し。`name` は書かれたとおりの名前（先頭の `\` は除く）。
     fn call(&mut self, _range: TextRange, _name: &str, _arguments: &[Type]) {}
 }

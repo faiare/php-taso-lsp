@@ -33,49 +33,14 @@ impl NameScope {
     }
 
     pub fn import(&mut self, r#use: &Use) {
-        match &r#use.items {
-            UseItems::Sequence(list) => {
-                for item in &list.items {
-                    self.add(None, None, item);
-                }
-            }
-            UseItems::TypedSequence(list) => {
-                for item in &list.items {
-                    self.add(Some(&list.r#type), None, item);
-                }
-            }
-            UseItems::TypedList(list) => {
-                for item in &list.items {
-                    self.add(Some(&list.r#type), Some(&list.namespace), item);
-                }
-            }
-            UseItems::MixedList(list) => {
-                for item in &list.items {
-                    self.add(item.r#type.as_ref(), Some(&list.namespace), &item.item);
-                }
-            }
+        for Import { kind, alias, name } in imports(r#use) {
+            match kind {
+                ImportKind::Class => self.classes.insert(alias.to_lowercase(), name),
+                ImportKind::Function => self.functions.insert(alias.to_lowercase(), name),
+                // 定数の名前は、大文字と小文字を区別する。
+                ImportKind::Constant => self.constants.insert(alias, name),
+            };
         }
-    }
-
-    fn add(&mut self, kind: Option<&UseType>, prefix: Option<&Identifier>, item: &UseItem) {
-        let mut name = written(&item.name);
-        if let Some(prefix) = prefix {
-            name = format!("{}\\{name}", written(prefix));
-        }
-        let alias = match &item.alias {
-            Some(alias) => text(alias.identifier.value),
-            None => name.rsplit('\\').next().unwrap_or(&name).to_owned(),
-        };
-        let table = match kind {
-            None => &mut self.classes,
-            Some(UseType::Function(_)) => &mut self.functions,
-            // 定数の名前は、大文字と小文字を区別する。
-            Some(UseType::Const(_)) => {
-                self.constants.insert(alias, name);
-                return;
-            }
-        };
-        table.insert(alias.to_lowercase(), name);
     }
 
     /// クラスの完全な名前（先頭の `\` は付けない）。
@@ -150,6 +115,69 @@ impl NameScope {
             format!("{}\\{name}", self.namespace)
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ImportKind {
+    Class,
+    Function,
+    Constant,
+}
+
+/// `use` で取り込んだ名前 1 つ。
+#[derive(Debug)]
+pub struct Import {
+    pub kind: ImportKind,
+    /// このファイルでの名前。
+    pub alias: String,
+    /// 完全な名前。
+    pub name: String,
+}
+
+/// `use` 文で取り込む名前すべて。
+#[must_use]
+pub fn imports(r#use: &Use) -> Vec<Import> {
+    match &r#use.items {
+        UseItems::Sequence(list) => {
+            let items = list.items.iter();
+            items.map(|item| import(None, None, item)).collect()
+        }
+        UseItems::TypedSequence(list) => {
+            let items = list.items.iter();
+            items
+                .map(|item| import(Some(&list.r#type), None, item))
+                .collect()
+        }
+        UseItems::TypedList(list) => {
+            let items = list.items.iter();
+            items
+                .map(|item| import(Some(&list.r#type), Some(&list.namespace), item))
+                .collect()
+        }
+        UseItems::MixedList(list) => {
+            let items = list.items.iter();
+            items
+                .map(|item| import(item.r#type.as_ref(), Some(&list.namespace), &item.item))
+                .collect()
+        }
+    }
+}
+
+fn import(kind: Option<&UseType>, prefix: Option<&Identifier>, item: &UseItem) -> Import {
+    let mut name = written(&item.name);
+    if let Some(prefix) = prefix {
+        name = format!("{}\\{name}", written(prefix));
+    }
+    let alias = match &item.alias {
+        Some(alias) => text(alias.identifier.value),
+        None => name.rsplit('\\').next().unwrap_or(&name).to_owned(),
+    };
+    let kind = match kind {
+        None => ImportKind::Class,
+        Some(UseType::Function(_)) => ImportKind::Function,
+        Some(UseType::Const(_)) => ImportKind::Constant,
+    };
+    Import { kind, alias, name }
 }
 
 fn strip_relative(name: &str) -> Option<&str> {

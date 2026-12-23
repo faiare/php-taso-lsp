@@ -1,0 +1,327 @@
+//! 書きかけの位置の候補と、引数の案内。
+//!
+//! 何を書けるかは、位置より前の字句だけから決める（[`place`]）。型と変数は、位置に印を差し込んだ
+//! ソースを推論して得る（[`view`]）。
+
+mod docblock;
+mod frame;
+mod header;
+mod keywords;
+mod members;
+mod names;
+mod place;
+mod signature;
+mod view;
+
+use crate::index::Index;
+use crate::infer::{SUPERGLOBALS, Symbol};
+use crate::parse::TextRange;
+use crate::types::Type;
+use docblock::DocPlace;
+use frame::Frames;
+use header::Header;
+use members::{Access, members};
+use names::{Names, Wanted, children, names};
+use place::{ClassUse, Left, What};
+pub use signature::{Signature, signature};
+use view::Marked;
+
+/// ソースの書き換え。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
+    pub range: TextRange,
+    pub text: String,
+}
+
+impl Edit {
+    fn insert(at: usize, text: String) -> Self {
+        Self {
+            range: TextRange::at(at, 0),
+            text,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ItemKind {
+    Keyword,
+    Variable,
+    /// 引数の名前。
+    Argument,
+    Method,
+    Property,
+    Constant,
+    EnumCase,
+    Function,
+    Class,
+    Interface,
+    Trait,
+    Enum,
+    Namespace,
+    /// docblock のタグ。
+    Tag,
+}
+
+/// 候補 1 つ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub label: String,
+    pub kind: ItemKind,
+    /// 横に添える、完全な名前か型。
+    pub detail: Option<String>,
+    /// [`Completion::range`] に入れるもの。
+    pub text: String,
+    /// 足す `use` 文。
+    pub import: Option<Edit>,
+    /// 指すもの。
+    pub symbol: Option<Symbol>,
+}
+
+impl Item {
+    fn new(label: &str, kind: ItemKind) -> Self {
+        Self {
+            label: label.to_owned(),
+            kind,
+            detail: None,
+            text: label.to_owned(),
+            import: None,
+            symbol: None,
+        }
+    }
+}
+
+/// 候補の一覧。出す順に並べてある。
+#[derive(Debug, Default)]
+pub struct Completion {
+    /// 置き換える、打ちかけの語。
+    pub range: TextRange,
+    pub items: Vec<Item>,
+    /// 多すぎて切った。続きを打てば、ほかの候補が出る。
+    pub is_incomplete: bool,
+}
+
+/// 大文字と小文字を区別せずに、`prefix` で始まるか。
+fn starts_with(name: &str, prefix: &str) -> bool {
+    let start = name.as_bytes().get(..prefix.len());
+    start.is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+/// 型の書き方。分からなければ `None`。
+fn written(r#type: &Type) -> Option<String> {
+    r#type.is_defined().then(|| r#type.to_string())
+}
+
+fn keyword_items(keywords: &[&str], prefix: &str) -> Vec<Item> {
+    let keywords = keywords.iter().filter(|name| starts_with(name, prefix));
+    keywords
+        .map(|name| Item::new(name, ItemKind::Keyword))
+        .collect()
+}
+
+/// `source` の `offset` の候補。`index` には、`source` の宣言も入れておく。
+#[must_use]
+pub fn complete(index: &Index, source: &str, offset: usize) -> Completion {
+    let Some(marked) = Marked::new(source, offset) else {
+        return Completion::default();
+    };
+    let place = marked.place();
+    let request = Request {
+        index,
+        source,
+        offset,
+        marked: &marked,
+        frames: &place.frames,
+    };
+    let written = &source[place.start..offset];
+    let whole = |items| (written, items, false);
+    let (word, items, is_incomplete) = match place.what {
+        What::Nothing => whole(Vec::new()),
+        What::Member => whole(request.members(Access::Object, written)),
+        What::StaticMember(left) => whole(request.static_members(&left, written)),
+        What::TraitMethod(name) => {
+            let owner = request.named(&name);
+            whole(members(index, &owner, Access::Trait, None, written))
+        }
+        What::StaticProperty => whole(request.members(Access::StaticProperty, written)),
+        What::Variable => whole(request.variables(written)),
+        What::Keywords(keywords) => whole(keyword_items(&keywords, written)),
+        What::MagicMethod => whole(
+            keywords::MAGIC_METHODS
+                .iter()
+                .filter(|name| starts_with(name, written))
+                .map(|name| Item::new(name, ItemKind::Method))
+                .collect(),
+        ),
+        What::Value {
+            arguments,
+            keywords,
+        } => {
+            let mut found = if arguments {
+                request.named_arguments(written)
+            } else {
+                Vec::new()
+            };
+            let (word, (names, is_incomplete)) = request.names(Wanted::Value, written, &keywords);
+            found.extend(names);
+            (word, found, is_incomplete)
+        }
+        What::Class(r#use, keywords) => {
+            let wanted = Wanted::Class(r#use);
+            let (word, (names, is_incomplete)) = request.names(wanted, written, &keywords);
+            (word, names, is_incomplete)
+        }
+        What::Import {
+            kind,
+            group,
+            keywords,
+        } => {
+            let wanted = Wanted::import(kind);
+            let (namespace, word) = split(written.trim_start_matches('\\'));
+            let within: Vec<&str> = group.as_deref().into_iter().chain(namespace).collect();
+            let (names, is_incomplete) = if within.is_empty() {
+                let header = Header::default();
+                let (mut names, is_incomplete) =
+                    names(index, source, &header, wanted, word, &keywords, true);
+                let (roots, _) = children(index, wanted, "", word);
+                names.extend(roots.into_iter().filter(|r| r.kind == ItemKind::Namespace));
+                (names, is_incomplete)
+            } else {
+                children(index, wanted, &within.join("\\"), word)
+            };
+            (word, names, is_incomplete)
+        }
+        What::Docblock(written) => {
+            let (word, items, is_incomplete) = request.documented(&written);
+            let start = offset - word;
+            (&source[start..offset], items, is_incomplete)
+        }
+    };
+    Completion {
+        range: TextRange::at(offset - word.len(), word.len()),
+        items,
+        is_incomplete,
+    }
+}
+
+/// 名前空間（なければ `None`）と、最後の名前。
+fn split(written: &str) -> (Option<&str>, &str) {
+    match written.rsplit_once('\\') {
+        Some((namespace, last)) => (Some(namespace), last),
+        None => (None, written),
+    }
+}
+
+struct Request<'a> {
+    index: &'a Index,
+    source: &'a str,
+    offset: usize,
+    marked: &'a Marked,
+    frames: &'a Frames<'a>,
+}
+
+impl Request<'_> {
+    fn members(&self, access: Access, prefix: &str) -> Vec<Item> {
+        let owner = self.marked.owner(self.index, self.frames);
+        let from = self.frames.class();
+        members(self.index, &owner, access, from.as_deref(), prefix)
+    }
+
+    fn static_members(&self, left: &Left, prefix: &str) -> Vec<Item> {
+        let from = self.frames.class();
+        // 名前だけで決まるものは、評価しない。属性の中の式は、評価しても分からない。
+        let owner = match (left, &from) {
+            (Left::Named(name), _) => self.named(name),
+            (Left::Own, Some(class)) => Type::class(class),
+            _ => self.marked.owner(self.index, self.frames),
+        };
+        let access = if *left == Left::Parent {
+            Access::Parent
+        } else {
+            Access::Class
+        };
+        members(self.index, &owner, access, from.as_deref(), prefix)
+    }
+
+    /// 書かれた名前の指すクラス。
+    fn named(&self, written: &str) -> Type {
+        Type::class(&self.marked.header().names.documented_class(written))
+    }
+
+    fn variables(&self, prefix: &str) -> Vec<Item> {
+        let visible = self.marked.variables(self.index, self.frames);
+        let visible = visible.into_iter().map(|(name, r#type)| Item {
+            detail: written(&r#type.generalize()),
+            ..Item::new(&format!("${name}"), ItemKind::Variable)
+        });
+        let globals = SUPERGLOBALS.iter();
+        let globals = globals.map(|name| Item::new(&format!("${name}"), ItemKind::Variable));
+        visible
+            .chain(globals)
+            .filter(|item| starts_with(&item.label, prefix))
+            .collect()
+    }
+
+    fn named_arguments(&self, prefix: &str) -> Vec<Item> {
+        let Some((arguments, _)) = self.frames.call() else {
+            return Vec::new();
+        };
+        let callee = self.marked.callee(self.index, self.frames, arguments.start);
+        callee.map_or_else(Vec::new, |callee| {
+            signature::named_arguments(self.index, &callee, prefix)
+        })
+    }
+
+    /// `written` の最後の名前と、その候補。
+    fn names<'w>(
+        &self,
+        wanted: Wanted,
+        written: &'w str,
+        keywords: &[&'static str],
+    ) -> (&'w str, Names) {
+        let header = self.marked.header();
+        let (namespace, word) = split(written);
+        let found = match namespace {
+            None => names(
+                self.index,
+                self.source,
+                &header,
+                wanted,
+                word,
+                keywords,
+                false,
+            ),
+            Some("") => children(self.index, wanted, "", word),
+            Some(namespace) => {
+                let namespace = header.names.documented_class(namespace);
+                children(self.index, wanted, &namespace, word)
+            }
+        };
+        (word, found)
+    }
+
+    /// 打ちかけの語の長さと、その候補。
+    fn documented(&self, written: &str) -> (usize, Vec<Item>, bool) {
+        let (place, word) = docblock::place(written);
+        match place {
+            DocPlace::Nothing => (0, Vec::new(), false),
+            DocPlace::Tag => {
+                let tags = docblock::tags().filter(|tag| starts_with(tag, word));
+                let tags = tags.map(|tag| Item::new(tag, ItemKind::Tag)).collect();
+                (word.len(), tags, false)
+            }
+            DocPlace::Parameter => {
+                let names = docblock::parameters(self.source, self.offset);
+                let names = names.iter().filter(|name| starts_with(name, word));
+                let items = names.map(|name| Item::new(name, ItemKind::Variable));
+                (word.len(), items.collect(), false)
+            }
+            DocPlace::Type => {
+                let mut types = keywords::types(self.frames, true);
+                types.extend(["class-string", "list", "non-empty-string"]);
+                let wanted = Wanted::Class(ClassUse::Any);
+                let (word, (names, is_incomplete)) = self.names(wanted, word, &types);
+                (word.len(), names, is_incomplete)
+            }
+        }
+    }
+}
