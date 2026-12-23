@@ -19,6 +19,9 @@ use crate::lexer::Lexer;
 use crate::token::Token;
 use crate::token::TokenKind;
 
+/// `$s{0}` の `}` を探す最大のトークンの数。閉じていない `{` が並ぶたびに、末尾まで読まないようにする。
+const MAX_BRACE_OFFSET_TOKENS: usize = 64;
+
 #[derive(Debug)]
 pub struct TokenStream<'input, 'arena, A>
 where
@@ -286,7 +289,7 @@ where
             .filter(|token| !matches!(token, Ok(token) if token.kind.is_trivia()));
 
         let mut depth = 0usize;
-        for (index, token) in buffered.chain(rest).enumerate() {
+        for (index, token) in buffered.chain(rest).take(MAX_BRACE_OFFSET_TOKENS).enumerate() {
             let Ok(token) = token else {
                 return false;
             };

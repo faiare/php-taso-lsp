@@ -1,7 +1,9 @@
 //! クラスの親子の関係。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
+
+use foldhash::HashMap;
 
 use super::{Class, FileSummary, Index, Location, add, drop_file};
 

@@ -348,8 +348,8 @@ impl<'a> Analyzer<'a> {
             }
         };
         match stored {
-            Some(stored) => self.scope.types.insert(key, stored),
-            None => self.scope.types.remove(&key),
+            Some(stored) => self.scope.types.insert(key.into(), stored),
+            None => self.scope.types.remove(&*key),
         };
     }
 

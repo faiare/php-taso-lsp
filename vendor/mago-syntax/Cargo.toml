@@ -51,6 +51,14 @@ path = "tests/tokenizer.rs"
 name = "walker"
 path = "tests/walker.rs"
 
+[[test]]
+name = "unclosed_block"
+path = "tests/unclosed_block.rs"
+
+[[test]]
+name = "expression_height"
+path = "tests/expression_height.rs"
+
 [dependencies.mago-allocator]
 version = "=1.68.0"
 

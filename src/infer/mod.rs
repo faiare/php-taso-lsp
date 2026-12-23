@@ -16,8 +16,9 @@ mod observer;
 mod operator;
 mod outcome;
 
+use foldhash::HashMap;
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use mago_span::HasSpan;
@@ -45,7 +46,7 @@ pub use observer::{Observer, Symbol};
 use outcome::Outcome;
 
 /// 変数の名前（`$` は付けない）から型。`$this` のプロパティの、分かっている型も入れる（[`narrow`]）。
-type Env = HashMap<String, Type>;
+type Env = HashMap<Arc<str>, Type>;
 
 /// 1 つの関数の中の変数。
 #[derive(Clone, Default)]
@@ -87,14 +88,15 @@ impl Scope {
 
     /// 名前の分かっている変数と、その型。後に宣言したものから順に並べる。
     fn visible(&self) -> Vec<(String, Type)> {
-        let names = self.types.keys().chain(self.shared.keys());
-        let names = names.chain(self.written.keys());
-        let mut names: Vec<_> = names.filter(|name| !is_property(name)).collect();
+        let shared = self.shared.keys().chain(self.written.keys());
+        let names = self.types.keys().map(|name| &**name);
+        let names = names.chain(shared.map(String::as_str));
+        let mut names: Vec<&str> = names.filter(|name| !is_property(name)).collect();
         names.sort_by_key(|name| (Reverse(self.declared.get(*name).copied()), *name));
         names.dedup();
         let variables = names.into_iter();
         variables
-            .map(|name| (name.clone(), self.value(name)))
+            .map(|name| (name.to_owned(), self.value(name)))
             .collect()
     }
 
@@ -215,7 +217,9 @@ impl Analyzer<'_> {
                 let is_assigned =
                     target.is_some_and(|(target, assigned)| assigned && target == name);
                 if !is_assigned {
-                    self.scope.types.insert(name.clone(), r#type.clone());
+                    self.scope
+                        .types
+                        .insert(name.as_str().into(), r#type.clone());
                 }
                 documented.push((name, r#type));
             }
@@ -387,7 +391,7 @@ impl Analyzer<'_> {
                     let name = variable_name(variable);
                     // 前の呼び出しで変わっていることがあるので、初期値そのものとはみなさない。
                     let r#type = self.documented_or(&name, initial.generalize());
-                    self.scope.types.insert(name, r#type);
+                    self.scope.types.insert(name.into(), r#type);
                 }
             }
             Statement::Unset(unset) => {
@@ -856,7 +860,7 @@ impl Analyzer<'_> {
         if let Some(written) = self.scope.written.get_mut(&name) {
             written.push(r#type.clone());
         }
-        self.scope.types.insert(name, r#type);
+        self.scope.types.insert(name.into(), r#type);
     }
 }
 

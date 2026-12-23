@@ -47,8 +47,8 @@ use crate::index::{FileSummary, Index};
 use crate::project::{index_files, php_files, php_files_at, summarize_files, summarize_source};
 use query::{Answer, Client, Document, Kind, Query, Snapshot};
 
-/// 深く入れ子になった式に備える。あふれるとプロセスごと落ちる。
-const STACK: usize = 64 << 20;
+/// 深く入れ子になった式に備える。あふれるとプロセスごと落ちる。実際のメモリは、使った分だけ要る。
+const STACK: usize = 256 << 20;
 
 /// 操作への応答に使うスレッドの数。ホバーと定義を同時に尋ねられても待たせない。
 const RESPONDERS: usize = 2;

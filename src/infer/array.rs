@@ -2,7 +2,7 @@
 
 //! 配列の作成、要素への代入、分割代入。
 
-use std::collections::HashMap;
+use foldhash::HashMap;
 use std::collections::hash_map::Entry;
 
 use mago_syntax::cst::{ArrayElement, Expression, ForeachTarget, Variable};
@@ -85,7 +85,7 @@ impl Analyzer<'_> {
     pub(super) fn unset(&mut self, target: &Expression) {
         match target {
             Expression::Variable(Variable::Direct(variable)) => {
-                self.scope.types.remove(&variable_name(variable));
+                self.scope.types.remove(&*variable_name(variable));
             }
             Expression::ArrayAccess(access) => {
                 let index = self.expression(access.index);
