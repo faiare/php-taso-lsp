@@ -1,9 +1,27 @@
 //! 宣言に書かれた型。
 
-use mago_syntax::cst::Hint;
+use mago_syntax::cst::{Expression, FunctionLikeParameter, Hint, Literal};
 
 use crate::names::NameScope;
 use crate::types::Type;
+
+/// 引数に書かれた型（可変長の引数では、1 つずつの型）。
+#[must_use]
+pub fn parameter_type(parameter: &FunctionLikeParameter, names: &NameScope) -> Type {
+    let Some(hint) = &parameter.hint else {
+        return Type::Missing;
+    };
+    let r#type = hint_type(hint, names);
+    let default = parameter
+        .default_value
+        .as_ref()
+        .map(|default| default.value);
+    // 既定値を null と書いた引数は、`?` がなくても null を受け取る。
+    if matches!(default, Some(Expression::Literal(Literal::Null(_)))) && r#type != Type::Mixed {
+        return Type::known_union([r#type, Type::Null]);
+    }
+    r#type
+}
 
 /// `self` と `static` は、使われる場所で決まるので、そのまま残す（[`Type::bind`]）。
 #[must_use]

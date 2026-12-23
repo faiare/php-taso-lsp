@@ -4,31 +4,45 @@
 //! 合わせる。途中までの結果は使い回さない。
 
 mod array;
+mod callable;
 mod class_names;
+mod deferred;
 mod expression;
 mod member;
 mod observer;
 mod operator;
+mod outcome;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use mago_syntax::cst::{
-    ClassLikeMember, DeclareBody, DirectVariable, EnumCaseItem, ForBody, ForeachBody,
+    Block, ClassLikeMember, DeclareBody, DirectVariable, EnumCaseItem, ForBody, ForeachBody,
     ForeachTarget, Function, FunctionLikeParameterList, IfBody, MethodBody, Program, Property,
     PropertyHookBody, PropertyHookConcreteBody, PropertyHookList, PropertyItem, Statement,
     StaticItem, SwitchBody, SwitchCase, WhileBody,
 };
 
-use crate::hint::hint_type;
+use crate::hint::{hint_type, parameter_type};
 use crate::index::Index;
 use crate::names::{NameScope, namespace_body, text, variable_name};
 use crate::parse::TextRange;
 use crate::types::Type;
 
+use deferred::Deferred;
 pub use observer::{Observer, Symbol};
+use outcome::Outcome;
 
 /// 変数の名前（`$` は付けない）から型。
+///
+/// `$this` のプロパティに入れた値の型も、[`property_key`] の名前で持つ。なければ宣言の型。
 type Env = HashMap<String, Type>;
+
+const PROPERTY_PREFIX: &str = "this->";
+
+fn property_key(name: &str) -> String {
+    format!("{PROPERTY_PREFIX}{name}")
+}
 
 /// 1 つの関数の中の変数。
 #[derive(Clone, Default)]
@@ -36,9 +50,41 @@ struct Scope {
     types: Env,
     /// 最初に値を入れた場所。
     declared: HashMap<String, TextRange>,
+    /// 参照（`&`）を通して、ほかの場所で入れられることのある型。
+    shared: HashMap<String, Type>,
+    /// 外側から参照で受け取った変数に、ここで入れた型。
+    written: HashMap<String, Vec<Type>>,
+    /// `extract` や `include` などで、名前の分からない変数ができていることがある。
+    has_unknown_names: bool,
 }
 
 impl Scope {
+    /// ほかの場所で `type` の値を入れられることがある、とする。
+    fn share(&mut self, name: &str, r#type: Type) {
+        if let Some(written) = self.written.get_mut(name) {
+            written.push(r#type.clone());
+        }
+        let before = self.shared.remove(name);
+        self.shared.insert(
+            name.into(),
+            Type::known_union(before.into_iter().chain([r#type])),
+        );
+    }
+
+    fn forget_properties(&mut self) {
+        self.types
+            .retain(|name, _| !name.starts_with(PROPERTY_PREFIX));
+    }
+
+    /// 変数の値の型。
+    fn value(&self, name: &str) -> Type {
+        let r#type = self.types.get(name).cloned().unwrap_or(Type::Missing);
+        match self.shared.get(name) {
+            Some(shared) => Type::known_union([r#type, shared.clone()]),
+            None => r#type,
+        }
+    }
+
     /// 外側の変数を引き継ぐ。
     fn keep(&mut self, name: &str, outer: &Self) {
         if let Some(r#type) = outer.types.get(name) {
@@ -55,13 +101,16 @@ impl Scope {
 /// `index` には、このファイルの宣言も入れておく。
 pub fn analyze(program: &Program, index: &Index, observer: &mut dyn Observer) {
     class_names::visit(program, index, observer);
+    let deferred = Deferred::new(program);
     let mut analyzer = Analyzer {
         index,
         observer,
-        names: NameScope::default(),
+        deferred: &deferred,
+        names: Arc::default(),
         class: None,
         scope: Scope::default(),
         loops: 0,
+        outcome: Outcome::default(),
     };
     analyzer.statements(program.statements.as_slice());
 }
@@ -69,12 +118,15 @@ pub fn analyze(program: &Program, index: &Index, observer: &mut dyn Observer) {
 struct Analyzer<'a> {
     index: &'a Index,
     observer: &'a mut dyn Observer,
-    names: NameScope,
+    deferred: &'a Deferred<'a>,
+    names: Arc<NameScope>,
     /// 評価しているクラス。
     class: Option<String>,
     scope: Scope,
     /// 囲んでいるループの数。
     loops: usize,
+    /// 評価している関数が返すもの。
+    outcome: Outcome,
 }
 
 /// 文の後に、続きが実行されるか。
@@ -86,8 +138,11 @@ enum Flow {
 
 /// 2 つの経路のどちらかを通った後の変数。
 fn join(mut left: Env, right: Env) -> Env {
+    // 片方でだけ入れたプロパティは、もう片方では宣言の型のまま。
+    left.retain(|name, _| !name.starts_with(PROPERTY_PREFIX) || right.contains_key(name));
     for (name, r#type) in right {
         match left.remove(&name) {
+            None if name.starts_with(PROPERTY_PREFIX) => {}
             Some(before) if before != r#type => {
                 left.insert(name, Type::join([before, r#type]));
             }
@@ -114,11 +169,11 @@ impl Analyzer<'_> {
     fn statement(&mut self, statement: &Statement) -> Flow {
         match statement {
             Statement::Namespace(namespace) => {
-                let outer = std::mem::replace(&mut self.names, NameScope::of(namespace));
+                let outer = std::mem::replace(&mut self.names, NameScope::of(namespace).into());
                 self.statements(namespace_body(namespace));
                 self.names = outer;
             }
-            Statement::Use(r#use) => self.names.import(r#use),
+            Statement::Use(r#use) => Arc::make_mut(&mut self.names).import(r#use),
             Statement::Class(class) => {
                 self.class_like(&text(class.name.value), class.members.as_slice());
             }
@@ -154,9 +209,8 @@ impl Analyzer<'_> {
                 }
             }
             Statement::Return(r#return) => {
-                if let Some(value) = r#return.value {
-                    self.expression(value);
-                }
+                let value = r#return.value.map(|value| self.expression(value));
+                self.outcome.returned(value.unwrap_or(Type::Void));
                 return Flow::Leaves;
             }
             Statement::If(r#if) => return self.r#if(&r#if.body, r#if.condition),
@@ -179,6 +233,7 @@ impl Analyzer<'_> {
                         }
                     };
                 });
+                self.finish_references(foreach.expression, &foreach.target, &iterated);
             }
             Statement::For(r#for) => {
                 for expression in &r#for.initializations {
@@ -387,7 +442,7 @@ impl Analyzer<'_> {
     fn function(&mut self, function: &Function) {
         self.isolated(Scope::default(), |this| {
             this.parameters(&function.parameter_list);
-            this.statements(function.body.statements.as_slice());
+            this.body(&function.body);
         });
     }
 
@@ -409,7 +464,7 @@ impl Analyzer<'_> {
                     self.isolated(scope, |this| {
                         this.parameters(&method.parameter_list);
                         if let MethodBody::Concrete(body) = &method.body {
-                            this.statements(body.statements.as_slice());
+                            this.body(body);
                         }
                     });
                 }
@@ -473,23 +528,36 @@ impl Analyzer<'_> {
     }
 
     /// 別の変数の範囲で評価する。
-    fn isolated(&mut self, scope: Scope, evaluate: impl FnOnce(&mut Self)) {
+    fn isolated<T>(&mut self, scope: Scope, evaluate: impl FnOnce(&mut Self) -> T) -> T {
         let outer = std::mem::replace(&mut self.scope, scope);
         let loops = std::mem::take(&mut self.loops);
-        evaluate(self);
+        let outcome = std::mem::take(&mut self.outcome);
+        let result = evaluate(self);
+        self.outcome = outcome;
         self.loops = loops;
         self.scope = outer;
+        result
     }
 
-    fn parameters(&mut self, list: &FunctionLikeParameterList) {
+    /// 関数の中身を評価して、返すものの型を求める。
+    fn body(&mut self, body: &Block) -> Type {
+        let statements = body.statements.as_slice();
+        let flow = self.statements(statements);
+        let returned = std::mem::take(&mut self.outcome).r#type(flow, statements);
+        self.observer.returned(TextRange::of(body), &returned);
+        returned
+    }
+
+    /// 引数の型。可変長の引数では、1 つずつの型。
+    fn parameters(&mut self, list: &FunctionLikeParameterList) -> Vec<Type> {
+        let mut types = Vec::new();
         for parameter in &list.parameters {
             if let Some(default) = &parameter.default_value {
                 self.expression(default.value);
             }
             let class = self.this_class();
-            let r#type = parameter.hint.as_ref().map_or(Type::Missing, |hint| {
-                hint_type(hint, &self.names).bind(&class, &class)
-            });
+            let r#type = parameter_type(parameter, &self.names).bind(&class, &class);
+            types.push(r#type.clone());
             let r#type = if parameter.ellipsis.is_some() {
                 Type::array_of(r#type)
             } else {
@@ -504,6 +572,7 @@ impl Analyzer<'_> {
                 self.hooks(hooks);
             }
         }
+        types
     }
 
     /// 変数に値を入れる。
@@ -514,6 +583,9 @@ impl Analyzer<'_> {
         self.observer.expression(range, &r#type);
         self.observer
             .reference(range, Some(&Symbol::Variable(declared)));
+        if let Some(written) = self.scope.written.get_mut(&name) {
+            written.push(r#type.clone());
+        }
         self.scope.types.insert(name, r#type);
     }
 }

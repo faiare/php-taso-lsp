@@ -56,8 +56,9 @@ pub(super) fn operate(operation: Operation, left: Type, right: Type) -> Type {
             _ => Type::String,
         },
         Operation::Coalesce => match left {
-            Type::Missing | Type::Null => right,
-            left if left.is_nullable() => Type::union([left.strip_null(), right]).reduce(),
+            // 分からない値は、null とは限らない。
+            Type::Null => right,
+            left if left.is_nullable() => Type::known_union([left.strip_null(), right]),
             left => left,
         },
         Operation::BitAnd
@@ -104,5 +105,25 @@ fn calculate(operator: Arithmetic, left: &Type, right: &Type) -> Type {
     {
         return Type::Float;
     }
-    Type::Int
+    let is_integer = |r#type: &Type| {
+        matches!(
+            r#type,
+            Type::Int | Type::IntLiteral { .. } | Type::Bool | Type::BoolLiteral(_) | Type::Null
+        )
+    };
+    match operator {
+        Arithmetic::Modulo => Type::Int,
+        // 割り切れなければ `float` になる。負の数のべき乗も同じ。
+        Arithmetic::Divide | Arithmetic::Power => Type::Union(vec![Type::Int, Type::Float]),
+        _ if is_integer(left) && is_integer(right) => Type::Int,
+        // 配列どうしの足し算かもしれない。
+        Arithmetic::Add if !is_number(left) && !is_number(right) => Type::Missing,
+        _ => Type::Union(vec![Type::Int, Type::Float]),
+    }
+}
+
+/// 配列ではないと分かっているか。
+fn is_number(r#type: &Type) -> bool {
+    r#type.is_number_or_bool()
+        || matches!(r#type, Type::Null | Type::String | Type::StringLiteral(_))
 }

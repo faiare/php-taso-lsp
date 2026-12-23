@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::names::NameScope;
 use crate::parse::TextRange;
 use crate::types::Type;
 
@@ -20,6 +21,8 @@ pub use members::Found;
 pub struct FileSummary {
     pub classes: Vec<Class>,
     pub functions: Vec<Function>,
+    /// `const` と `define` の定数。
+    pub constants: Vec<Constant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,9 +45,23 @@ pub struct Class {
     pub parents: Vec<Arc<str>>,
     pub interfaces: Vec<Arc<str>>,
     pub traits: Vec<Arc<str>>,
+    /// `insteadof` で使わないとした、トレイトとメソッドの名前。
+    pub excluded: Vec<(Arc<str>, Arc<str>)>,
+    pub aliases: Vec<TraitAlias>,
+    /// 列挙型の値の型。
+    pub backing: Option<Type>,
     pub methods: Vec<Function>,
     pub properties: Vec<Property>,
     pub constants: Vec<Constant>,
+}
+
+/// トレイトのメソッドに付けた別の名前（`as`）。
+#[derive(Debug)]
+pub struct TraitAlias {
+    /// 書かれていなければ、使うトレイトのどれか。
+    pub r#trait: Option<Arc<str>>,
+    pub method: Arc<str>,
+    pub alias: Arc<str>,
 }
 
 /// 関数かメソッド。
@@ -53,7 +70,18 @@ pub struct Function {
     /// 関数は完全な名前、メソッドは書かれたとおりの名前。
     pub name: Arc<str>,
     pub range: TextRange,
+    pub parameters: Vec<Parameter>,
     pub returned: Type,
+}
+
+#[derive(Debug)]
+pub struct Parameter {
+    /// `$` は付けない。
+    pub name: Arc<str>,
+    /// 可変長の引数では、1 つずつの型。
+    pub r#type: Type,
+    pub by_reference: bool,
+    pub variadic: bool,
 }
 
 #[derive(Debug)]
@@ -62,14 +90,29 @@ pub struct Property {
     pub name: Arc<str>,
     pub range: TextRange,
     pub r#type: Type,
+    /// 読み書きのときに動く処理（フック）がある。
+    pub hooked: bool,
 }
 
-/// クラスの定数か、列挙型の `case`。
+/// 定数か、列挙型の `case`。
 #[derive(Debug)]
 pub struct Constant {
+    /// クラスの外の定数は完全な名前。
     pub name: Arc<str>,
     pub range: TextRange,
+    /// 書かれた型か、`case` の型。
     pub r#type: Type,
+    /// `case` にはない。
+    pub value: Option<ConstantValue>,
+    /// `if` の中の宣言。別の値で宣言されていることがある。
+    pub conditional: bool,
+}
+
+/// 定数の値の式。ほかの定数を使うことがあるので、書かれたまま残し、使うときに評価する。
+#[derive(Clone, Debug)]
+pub struct ConstantValue {
+    pub source: Arc<[u8]>,
+    pub names: Arc<NameScope>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +129,7 @@ pub struct Index {
     /// 小文字にした完全な名前から、宣言の場所（先に入れたものから）。
     classes: HashMap<Box<str>, Vec<Location>>,
     functions: HashMap<Box<str>, Vec<Location>>,
+    constants: HashMap<Box<str>, Vec<Location>>,
 }
 
 impl Index {
@@ -105,14 +149,16 @@ impl Index {
             }
         };
         for (position, class) in summary.classes.iter().enumerate() {
-            add(&mut self.classes, &class.name, Location { file, position });
+            let name = class.name.to_ascii_lowercase();
+            add(&mut self.classes, name, Location { file, position });
         }
         for (position, function) in summary.functions.iter().enumerate() {
-            add(
-                &mut self.functions,
-                &function.name,
-                Location { file, position },
-            );
+            let name = function.name.to_ascii_lowercase();
+            add(&mut self.functions, name, Location { file, position });
+        }
+        for (position, constant) in summary.constants.iter().enumerate() {
+            let name = constant_key(&constant.name);
+            add(&mut self.constants, name, Location { file, position });
         }
         self.files[file] = Some((path, Arc::new(summary)));
     }
@@ -129,10 +175,17 @@ impl Index {
             return;
         };
         for class in &summary.classes {
-            drop_file(&mut self.classes, &class.name, file);
+            drop_file(&mut self.classes, &class.name.to_ascii_lowercase(), file);
         }
         for function in &summary.functions {
-            drop_file(&mut self.functions, &function.name, file);
+            drop_file(
+                &mut self.functions,
+                &function.name.to_ascii_lowercase(),
+                file,
+            );
+        }
+        for constant in &summary.constants {
+            drop_file(&mut self.constants, &constant_key(&constant.name), file);
         }
     }
 
@@ -154,22 +207,28 @@ impl Index {
 
     /// 同じ名前のクラスの宣言すべてと、そのファイル。
     pub fn classes(&self, name: &str) -> impl Iterator<Item = (&Path, &Class)> {
-        self.locate(&self.classes, name)
+        self.locate(&self.classes, name.to_ascii_lowercase())
             .map(|(path, summary, at)| (path, &summary.classes[at]))
     }
 
     /// 同じ名前の関数の宣言すべてと、そのファイル。
     pub fn functions(&self, name: &str) -> impl Iterator<Item = (&Path, &Function)> {
-        self.locate(&self.functions, name)
+        self.locate(&self.functions, name.to_ascii_lowercase())
             .map(|(path, summary, at)| (path, &summary.functions[at]))
+    }
+
+    /// 同じ名前の、クラスの外の定数の宣言すべてと、そのファイル。
+    pub fn constants(&self, name: &str) -> impl Iterator<Item = (&Path, &Constant)> {
+        self.locate(&self.constants, constant_key(name))
+            .map(|(path, summary, at)| (path, &summary.constants[at]))
     }
 
     fn locate<'a>(
         &'a self,
         table: &'a HashMap<Box<str>, Vec<Location>>,
-        name: &str,
+        key: String,
     ) -> impl Iterator<Item = (&'a Path, &'a FileSummary, usize)> {
-        let locations = table.get(name.to_ascii_lowercase().as_str());
+        let locations = table.get(key.as_str());
         locations.into_iter().flatten().filter_map(|location| {
             let (path, summary) = self.files[location.file].as_ref()?;
             Some((&**path, &**summary, location.position))
@@ -177,19 +236,23 @@ impl Index {
     }
 }
 
-fn add(table: &mut HashMap<Box<str>, Vec<Location>>, name: &str, location: Location) {
-    table
-        .entry(name.to_ascii_lowercase().into())
-        .or_default()
-        .push(location);
+/// 名前空間だけ、大文字と小文字を区別しない。
+fn constant_key(name: &str) -> String {
+    match name.rsplit_once('\\') {
+        Some((namespace, name)) => format!("{}\\{name}", namespace.to_ascii_lowercase()),
+        None => name.to_owned(),
+    }
 }
 
-fn drop_file(table: &mut HashMap<Box<str>, Vec<Location>>, name: &str, file: usize) {
-    let name = name.to_ascii_lowercase();
-    if let Some(locations) = table.get_mut(name.as_str()) {
+fn add(table: &mut HashMap<Box<str>, Vec<Location>>, key: String, location: Location) {
+    table.entry(key.into()).or_default().push(location);
+}
+
+fn drop_file(table: &mut HashMap<Box<str>, Vec<Location>>, key: &str, file: usize) {
+    if let Some(locations) = table.get_mut(key) {
         locations.retain(|location| location.file != file);
         if locations.is_empty() {
-            table.remove(name.as_str());
+            table.remove(key);
         }
     }
 }
@@ -256,5 +319,57 @@ mod tests {
         assert_eq!(&*index.property("C", "p").unwrap().owner.name, "T");
         assert_eq!(&*index.constant("C", "X").unwrap().owner.name, "J");
         assert!(index.constant("C", "x").is_none());
+    }
+
+    #[test]
+    fn trait_methods_follow_insteadof_and_as() {
+        let mut index = Index::default();
+        index.set(
+            "a.php".into(),
+            summary(
+                "<?php
+                trait A { function hi() {} function own() {} }
+                trait B { function hi() {} function own() {} public $second; }
+                class C {
+                    use A, B { B::hi insteadof A; A::hi as protected first; own as second; hi as private; }
+                    function own() {}
+                }
+                class D extends C {}
+                trait Loop { use Loop { a as b; b as a; } }",
+            ),
+        );
+        let method = |class: &str, name: &str| {
+            let found = index.method(class, name)?;
+            Some(format!("{}::{}", found.owner.name, found.member.name))
+        };
+        assert_eq!(method("C", "hi").as_deref(), Some("B::hi"));
+        assert_eq!(method("C", "First").as_deref(), Some("A::hi"));
+        assert_eq!(method("D", "first").as_deref(), Some("A::hi"));
+        assert_eq!(method("C", "second").as_deref(), Some("A::own"));
+        assert_eq!(method("C", "own").as_deref(), Some("C::own"));
+        assert_eq!(&*index.property("C", "second").unwrap().owner.name, "B");
+        assert!(index.property("C", "first").is_none());
+        assert!(index.method("Loop", "a").is_none());
+    }
+
+    #[test]
+    fn constants_are_found_by_their_exact_name() {
+        let mut index = Index::default();
+        let source = "<?php
+            namespace App { const A = 1; if (!defined('App\\\\B')) { define('\\App\\B', 2); } }
+            namespace { if (X): define('C', 3); else: define('C', 4); endif; define($name, 5); }";
+        index.set("a.php".into(), summary(source));
+        let conditional = |name: &str| {
+            let found = index.constants(name);
+            found.map(|(_, c)| c.conditional).collect::<Vec<_>>()
+        };
+        assert_eq!(conditional("app\\A"), [false]);
+        assert_eq!(conditional("App\\B"), [true]);
+        assert!(conditional("App\\b").is_empty());
+        assert_eq!(conditional("C"), [true, true]);
+
+        index.set("a.php".into(), summary("<?php const C = 1;"));
+        assert_eq!(index.constants("App\\A").count(), 0);
+        assert_eq!(index.constants("C").count(), 1);
     }
 }

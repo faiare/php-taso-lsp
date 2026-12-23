@@ -9,20 +9,29 @@ use std::cmp::Ordering;
 
 use mago_syntax::cst::{
     Assignment, AssignmentOperator, Binary, BinaryOperator, CompositeString, Construct,
-    DirectVariable, Expression, Literal, MatchArm, PartialArgument, StringPart,
-    UnaryPostfixOperator, UnaryPrefixOperator, Variable,
+    DirectVariable, Expression, Literal, MagicConstant, MatchArm, StringPart, UnaryPostfixOperator,
+    UnaryPrefixOperator, Variable, Yield,
 };
 
+use super::callable::{referenced, this_property};
 use super::operator::{Operation, compare, identical, logical, operate};
-use super::{Analyzer, Scope, Symbol, join};
-use crate::names::{text, variable_name};
+use super::{Analyzer, Symbol, join};
+use crate::names::{text, variable_name, written};
 use crate::parse::TextRange;
 use crate::php_value::Arithmetic;
 use crate::types::{ArrayKey, Type};
 
+/// どこからでも読める配列。
+const SUPERGLOBALS: [&str; 9] = [
+    "GLOBALS", "_COOKIE", "_ENV", "_FILES", "_GET", "_POST", "_REQUEST", "_SERVER", "_SESSION",
+];
+
 impl Analyzer<'_> {
     pub(super) fn expression(&mut self, expression: &Expression) -> Type {
         let r#type = self.evaluate(expression);
+        if runs_other_code(expression) {
+            self.scope.forget_properties();
+        }
         self.observer.expression(TextRange::of(expression), &r#type);
         r#type
     }
@@ -55,6 +64,12 @@ impl Analyzer<'_> {
             Expression::ArrayAccess(access) => {
                 let array = self.expression(access.array);
                 let index = self.expression(access.index);
+                if array.class_name().is_some() {
+                    // 添字で読めるオブジェクトは `ArrayAccess` だけ。
+                    return self
+                        .find_method(&array, None, "offsetGet")
+                        .map_or(Type::Missing, |method| method.r#type);
+                }
                 match ArrayKey::from_type(&index) {
                     Some(key) => array.at(&key),
                     None if matches!(array, Type::String | Type::StringLiteral(_)) => Type::String,
@@ -69,47 +84,24 @@ impl Analyzer<'_> {
                 class
             }
             Expression::AnonymousClass(class) => {
-                for argument in class
-                    .argument_list
-                    .iter()
-                    .flat_map(|list| list.arguments.iter())
-                {
-                    match argument {
-                        PartialArgument::Positional(argument) => self.expression(argument.value),
-                        PartialArgument::Named(argument) => self.expression(argument.value),
-                        _ => continue,
-                    };
+                if let Some(arguments) = &class.argument_list {
+                    self.partial_arguments(arguments);
                 }
                 self.class_like("class@anonymous", class.members.as_slice());
-                Type::Object
-            }
-            Expression::Closure(closure) => {
-                let mut scope = Scope::default();
-                for used in closure
-                    .use_clause
-                    .iter()
-                    .flat_map(|clause| clause.variables.iter())
-                {
-                    // 外側の変数を読む。中で代入しても、外側は変わらない。
-                    let outer = self.read(&used.variable);
-                    self.observer
-                        .expression(TextRange::of(&used.variable), &outer);
-                    scope.keep(&variable_name(&used.variable), &self.scope);
+                // 名前がないので、親か、ただ 1 つのインターフェースの型とする。
+                let extends = class.extends.iter().flat_map(|e| e.types.iter()).next();
+                let implements = class.implements.iter().flat_map(|i| i.types.iter());
+                let mut interfaces = implements.collect::<Vec<_>>();
+                match (extends, interfaces.pop()) {
+                    (Some(parent), _) => Type::class(&self.names.class(parent)),
+                    (None, Some(only)) if interfaces.is_empty() => {
+                        Type::class(&self.names.class(only))
+                    }
+                    _ => Type::Object,
                 }
-                scope.keep("this", &self.scope);
-                self.isolated(scope, |this| {
-                    this.parameters(&closure.parameter_list);
-                    this.statements(closure.body.statements.as_slice());
-                });
-                Type::class("Closure")
             }
-            Expression::ArrowFunction(function) => {
-                self.isolated(self.scope.clone(), |this| {
-                    this.parameters(&function.parameter_list);
-                    this.expression(function.expression);
-                });
-                Type::class("Closure")
-            }
+            Expression::Closure(closure) => self.closure(closure),
+            Expression::ArrowFunction(function) => self.arrow_function(function),
             Expression::Match(r#match) => {
                 self.expression(r#match.expression);
                 let mut types = Vec::new();
@@ -128,11 +120,23 @@ impl Analyzer<'_> {
                     self.scope.types = join(before, std::mem::take(&mut self.scope.types));
                 }
                 types.retain(|t| *t != Type::Never);
-                known_union(types)
+                Type::known_union(types)
             }
             Expression::Call(call) => self.call(call),
             Expression::Access(access) => self.access(access),
             Expression::ConstantAccess(constant) => {
+                let candidates = self.names.constant(&constant.name);
+                let mut candidates = candidates.iter();
+                let found = candidates.find_map(|name| self.index.constants(name).next());
+                if let Some((_, found)) = found {
+                    let symbol = Symbol::GlobalConstant(found.name.clone());
+                    let r#type = self.global_constant(&symbol, &found.name);
+                    let written = written(&constant.name);
+                    let last = written.rsplit('\\').next().unwrap_or(&written);
+                    let range = TextRange::of(&constant.name).last(last.len());
+                    self.observer.reference(range, Some(&symbol));
+                    return r#type;
+                }
                 // `Foo instanceof Bar` の左辺のように、クラスの名前だけを書いたもの。
                 let class = self.names.class(&constant.name);
                 self.index
@@ -150,9 +154,33 @@ impl Analyzer<'_> {
             Expression::Clone(clone) => self.expression(clone.object),
             Expression::Pipe(pipe) => {
                 self.expression(pipe.input);
-                self.expression(pipe.callable);
+                let callable = self.expression(pipe.callable);
+                self.invoke(&callable)
+            }
+            Expression::PartialApplication(partial) => self.partial_application(partial),
+            Expression::Yield(r#yield) => {
+                match r#yield {
+                    Yield::Value(r#yield) => {
+                        let value = r#yield.value.map(|value| self.expression(value));
+                        self.outcome.yielded(None, value.unwrap_or(Type::Null));
+                    }
+                    Yield::Pair(r#yield) => {
+                        let key = self.expression(r#yield.key);
+                        let value = self.expression(r#yield.value);
+                        self.outcome.yielded(Some(key), value);
+                    }
+                    Yield::From(r#yield) => {
+                        let iterated = self.expression(r#yield.iterator);
+                        self.outcome.delegated(&iterated);
+                    }
+                }
+                // 呼び出した側が `send` で渡す値。
                 Type::Missing
             }
+            Expression::MagicConstant(constant) => match constant {
+                MagicConstant::Line(_) => Type::Int,
+                _ => Type::String,
+            },
             Expression::ArrayAppend(append) => {
                 self.expression(append.array);
                 Type::Missing
@@ -189,24 +217,43 @@ impl Analyzer<'_> {
         }
     }
 
-    fn read(&mut self, variable: &DirectVariable) -> Type {
+    pub(super) fn read(&mut self, variable: &DirectVariable) -> Type {
         let name = variable_name(variable);
         if let Some(declared) = self.scope.declared.get(&name) {
             let symbol = Symbol::Variable(*declared);
             self.observer
                 .reference(TextRange::of(variable), Some(&symbol));
         }
-        self.scope
-            .types
-            .get(&name)
-            .cloned()
-            .unwrap_or(Type::Missing)
+        if SUPERGLOBALS.contains(&name.as_str()) {
+            return Type::array_of(Type::Missing);
+        }
+        self.scope.value(&name)
+    }
+
+    /// 値の入っていない変数だと、言い切れるか。
+    fn is_undefined(&self, expression: &Expression) -> bool {
+        let Expression::Variable(Variable::Direct(variable)) = expression else {
+            return false;
+        };
+        let name = variable_name(variable);
+        let scope = &self.scope;
+        // ループの中では、後ろで入れた値が残っていることがある。
+        self.loops == 0
+            && !scope.has_unknown_names
+            && !scope.types.contains_key(&name)
+            && !scope.shared.contains_key(&name)
+            && !scope.written.contains_key(&name)
+            && name != "this"
+            && !SUPERGLOBALS.contains(&name.as_str())
     }
 
     fn binary(&mut self, binary: &Binary) -> Type {
         use BinaryOperator as Op;
 
-        let left = self.expression(binary.lhs);
+        let mut left = self.expression(binary.lhs);
+        if matches!(binary.operator, Op::NullCoalesce(_)) && self.is_undefined(binary.lhs) {
+            left = Type::Null;
+        }
         // 右辺は実行されないことがあるので、その中の代入は前と合わせる。
         let short_circuits = matches!(
             binary.operator,
@@ -341,6 +388,10 @@ impl Analyzer<'_> {
             Op::Assign(_) => {
                 let r#type = self.expression(assignment.rhs);
                 self.assign(assignment.lhs, r#type.clone());
+                if let Some(source) = referenced(assignment.rhs) {
+                    self.share_reference(source);
+                    self.share_reference(assignment.lhs);
+                }
                 return r#type;
             }
             Op::Addition(_) => Operation::Arithmetic(Arithmetic::Add),
@@ -357,7 +408,10 @@ impl Analyzer<'_> {
             Op::RightShift(_) => Operation::ShiftRight,
             Op::Coalesce(_) => Operation::Coalesce,
         };
-        let left = self.expression(assignment.lhs);
+        let mut left = self.expression(assignment.lhs);
+        if matches!(operation, Operation::Coalesce) && self.is_undefined(assignment.lhs) {
+            left = Type::Null;
+        }
         let right = self.expression(assignment.rhs);
         let mut r#type = operate(operation, left, right);
         if !matches!(operation, Operation::Coalesce) {
@@ -368,8 +422,9 @@ impl Analyzer<'_> {
     }
 
     pub(super) fn assign_variable(&mut self, variable: &Variable, r#type: Type) {
-        if let Variable::Direct(variable) = variable {
-            self.declare(variable, r#type);
+        match variable {
+            Variable::Direct(variable) => self.declare(variable, r#type),
+            Variable::Indirect(_) | Variable::Nested(_) => self.scope.has_unknown_names = true,
         }
     }
 
@@ -382,13 +437,21 @@ impl Analyzer<'_> {
             Expression::List(list) => self.destructure(list.elements.iter(), &r#type),
             Expression::ArrayAccess(access) => {
                 let index = self.expression(access.index);
-                let key = ArrayKey::from_type(&index);
-                self.assign_item(access.array, |array| array.with_item(key, r#type));
+                self.assign_item(access.array, |array| array.with_item(&index, r#type));
             }
             Expression::ArrayAppend(append) => {
                 self.assign_item(append.array, |array| array.with_pushed(r#type));
             }
+            // `foreach` と `[...] =` の、参照で受け取る変数。
+            target if referenced(target).is_some() => {
+                if let Some(target) = referenced(target) {
+                    self.assign(target, r#type);
+                }
+            }
             _ => {
+                if let Some(key) = this_property(target) {
+                    self.assign_property(key, &r#type);
+                }
                 self.expression(target);
             }
         }
@@ -416,6 +479,14 @@ impl Analyzer<'_> {
     }
 
     fn construct(&mut self, construct: &Construct) -> Type {
+        if let Construct::Eval(_)
+        | Construct::Include(_)
+        | Construct::IncludeOnce(_)
+        | Construct::Require(_)
+        | Construct::RequireOnce(_) = construct
+        {
+            self.scope.has_unknown_names = true;
+        }
         match construct {
             Construct::Isset(isset) => {
                 for value in &isset.values {
@@ -467,12 +538,19 @@ impl Analyzer<'_> {
     }
 }
 
-/// すべて分かるときだけ合わせる。1 つでも分からなければ、分からないとする。
-pub(super) fn known_union(types: Vec<Type>) -> Type {
-    if types.iter().all(Type::is_defined) {
-        Type::join(types)
-    } else {
-        Type::Missing
+/// 評価の途中で、`$this` のプロパティを変えるかもしれないほかのコードが動くか。
+fn runs_other_code(expression: &Expression) -> bool {
+    match expression {
+        Expression::Call(_)
+        | Expression::Instantiation(_)
+        | Expression::AnonymousClass(_)
+        | Expression::Pipe(_)
+        | Expression::Yield(_) => true,
+        Expression::Construct(construct) => !matches!(
+            construct,
+            Construct::Isset(_) | Construct::Empty(_) | Construct::Print(_)
+        ),
+        _ => false,
     }
 }
 

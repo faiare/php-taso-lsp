@@ -4,16 +4,17 @@
 
 use mago_syntax::cst::{
     Access, Argument, ArgumentList, Call, ClassLikeConstantSelector, ClassLikeMemberSelector,
-    Expression, Variable,
+    Expression, Identifier, Variable,
 };
 
-use super::{Analyzer, Symbol};
-use crate::index::Found;
+use super::callable::this_property;
+use super::{Analyzer, PROPERTY_PREFIX, Symbol};
+use crate::index::{Class, ClassKind, Found, Parameter};
 use crate::names::{text, variable_name, written};
 use crate::parse::TextRange;
 use crate::types::Type;
 
-impl Analyzer<'_> {
+impl<'a> Analyzer<'a> {
     /// いま評価しているクラス。
     pub(super) fn this_class(&self) -> Type {
         self.class.as_deref().map_or(Type::Missing, Type::class)
@@ -47,89 +48,158 @@ impl Analyzer<'_> {
     }
 
     pub(super) fn call(&mut self, call: &Call) -> Type {
-        match call {
+        let (member, null_safe_object) = match call {
             Call::Function(call) => {
                 let Expression::Identifier(name) = call.function else {
-                    self.expression(call.function);
+                    let callee = self.expression(call.function);
                     self.arguments(&call.argument_list);
-                    return Type::Missing;
+                    return self.invoke(&callee);
                 };
                 let arguments = self.arguments(&call.argument_list);
-                let written = written(name);
                 self.observer
-                    .call(TextRange::of(call), &written, &arguments);
-
-                let candidates = self.names.function(name);
-                let function = candidates.iter().find_map(|name| self.index.function(name));
-                let symbol = function.map(|function| Symbol::Function(function.name.clone()));
-                let last = written.rsplit('\\').next().unwrap_or(&written);
-                self.observer
-                    .reference(TextRange::of(name).last(last.len()), symbol.as_ref());
-                function.map_or(Type::Missing, |function| function.returned.clone())
+                    .call(TextRange::of(call), &written(name), &arguments);
+                if written(name).eq_ignore_ascii_case("extract") {
+                    self.scope.has_unknown_names = true;
+                }
+                let member = self.named_function(name);
+                self.pass_references(&call.argument_list, &member);
+                return member.r#type;
             }
             Call::Method(call) => {
                 let object = self.expression(call.object);
-                let returned = self.method(&object, &object, &call.method);
-                self.arguments(&call.argument_list);
-                returned
+                (self.method(&object, None, &call.method), None)
             }
             Call::NullSafeMethod(call) => {
                 let object = self.expression(call.object);
-                let returned = self.method(&object, &object, &call.method);
-                self.arguments(&call.argument_list);
-                null_safe(&object, returned)
+                (self.method(&object, None, &call.method), Some(object))
             }
-            Call::StaticMethod(call) => {
-                let class = self.static_class(call.class);
-                // `parent::` と `self::` は、いまのオブジェクトのまま呼ぶ。
-                let forwards = matches!(call.class, Expression::Parent(_) | Expression::Self_(_));
-                let r#static = if forwards {
-                    self.this_class()
-                } else {
-                    class.clone()
-                };
-                let returned = self.method(&class, &r#static, &call.method);
-                self.arguments(&call.argument_list);
-                returned
-            }
+            Call::StaticMethod(call) => (self.static_method(call.class, &call.method), None),
+        };
+        let list = call.get_argument_list();
+        self.arguments(list);
+        self.pass_references(list, &member);
+        match null_safe_object {
+            Some(object) => null_safe(&object, member.r#type),
+            None => member.r#type,
         }
     }
 
-    /// `class` のメソッドを呼んだ結果。`static` は、メソッドの中の `static` の指す型。
-    fn method(
+    /// 名前で呼ぶ関数。
+    pub(super) fn named_function(&mut self, name: &Identifier) -> Member<'a> {
+        let candidates = self.names.function(name);
+        let found = candidates.iter().find_map(|name| self.find_function(name));
+        let member = found.unwrap_or_default();
+        let written = written(name);
+        let last = written.rsplit('\\').next().unwrap_or(&written);
+        self.observer
+            .reference(TextRange::of(name).last(last.len()), member.symbol.as_ref());
+        member
+    }
+
+    pub(super) fn find_function(&self, name: &str) -> Option<Member<'a>> {
+        let function = self.index.function(name)?;
+        let symbol = Symbol::Function(function.name.clone());
+        Some(Member {
+            r#type: self.returned(function, &symbol),
+            callable: Some(Callable {
+                types: function
+                    .parameters
+                    .iter()
+                    .map(|p| p.r#type.clone())
+                    .collect(),
+                parameters: &function.parameters,
+            }),
+            symbol: Some(symbol),
+        })
+    }
+
+    pub(super) fn static_method(
         &mut self,
-        class: &Type,
-        r#static: &Type,
+        class: &Expression,
         selector: &ClassLikeMemberSelector,
-    ) -> Type {
+    ) -> Member<'a> {
+        let object = self.static_class(class);
+        // `parent::` と `self::` は、いまのオブジェクトのまま呼ぶ。
+        let forwards = matches!(class, Expression::Parent(_) | Expression::Self_(_));
+        let r#static = forwards.then(|| self.this_class());
+        self.method(&object, r#static.as_ref(), selector)
+    }
+
+    /// `object` のメソッド。`static` は、メソッドの中の `static` の指す型（なければ `object`）。
+    pub(super) fn method(
+        &mut self,
+        object: &Type,
+        r#static: Option<&Type>,
+        selector: &ClassLikeMemberSelector,
+    ) -> Member<'a> {
         let ClassLikeMemberSelector::Identifier(name) = selector else {
             self.selector(selector);
-            return Type::Missing;
+            return Member::default();
         };
-        let index = self.index;
-        let found = receiver(class).and_then(|class| index.method(class, &text(name.value)));
-        let symbol = found.as_ref().map(|found| Symbol::Method {
-            class: found.owner.name.clone(),
-            name: found.member.name.clone(),
-        });
+        let member = self
+            .find_method(object, r#static, &text(name.value))
+            .unwrap_or_default();
         self.observer
-            .reference(TextRange::of(name), symbol.as_ref());
-        found.map_or(Type::Missing, |found| {
-            bound(&found, &found.member.returned, r#static)
+            .reference(TextRange::of(name), member.symbol.as_ref());
+        member
+    }
+
+    pub(super) fn find_method(
+        &self,
+        object: &Type,
+        r#static: Option<&Type>,
+        name: &str,
+    ) -> Option<Member<'a>> {
+        each_class(object, &|class, object| {
+            let object = r#static.unwrap_or(object);
+            let implicit = self
+                .index
+                .class(class)
+                .and_then(|class| enum_method(class, name));
+            let Some(found) = self.index.method(class, name) else {
+                return implicit.map(Member::from);
+            };
+            let symbol = Symbol::Method {
+                class: found.owner.name.clone(),
+                name: found.member.name.clone(),
+            };
+            let returned = self.returned(found.member, &symbol);
+            let parameters = &found.member.parameters;
+            Some(Member {
+                r#type: implicit.unwrap_or_else(|| bound(&found, &returned, object)),
+                callable: Some(Callable {
+                    types: parameters
+                        .iter()
+                        .map(|p| bound(&found, &p.r#type, object))
+                        .collect(),
+                    parameters,
+                }),
+                symbol: Some(symbol),
+            })
         })
     }
 
     fn property(&mut self, object: &Type, name: &str, range: TextRange) -> Type {
-        let index = self.index;
-        let found = receiver(object).and_then(|class| index.property(class, name));
-        let symbol = found.as_ref().map(|found| Symbol::Property {
-            class: found.owner.name.clone(),
-            name: found.member.name.clone(),
+        let member = each_class(object, &|class, object| {
+            let implicit = self
+                .index
+                .class(class)
+                .and_then(|class| enum_property(class, name));
+            let Some(found) = self.index.property(class, name) else {
+                return implicit.map(Member::from);
+            };
+            Some(Member {
+                r#type: implicit.unwrap_or_else(|| bound(&found, &found.member.r#type, object)),
+                callable: None,
+                symbol: Some(Symbol::Property {
+                    class: found.owner.name.clone(),
+                    name: found.member.name.clone(),
+                }),
+            })
         });
-        self.observer.reference(range, symbol.as_ref());
-        found.map_or(Type::Missing, |found| {
-            bound(&found, &found.member.r#type, object)
-        })
+        let member = member.unwrap_or_default();
+        self.observer.reference(range, member.symbol.as_ref());
+        member.r#type
     }
 
     fn instance_property(&mut self, object: &Type, selector: &ClassLikeMemberSelector) -> Type {
@@ -140,13 +210,30 @@ impl Analyzer<'_> {
         self.property(object, &text(name.value), TextRange::of(name))
     }
 
+    /// `$this` のプロパティに入れた値の型を覚える。`key` は [`this_property`] の名前。
+    pub(super) fn assign_property(&mut self, key: String, value: &Type) {
+        let name = &key[PROPERTY_PREFIX.len()..];
+        let this = self.scope.value("this");
+        let found = this
+            .class_name()
+            .and_then(|class| self.index.property(class, name));
+        // 宣言のないもの（`__set`）と、フックのあるものは、入れた値がそのまま残るとは限らない。
+        let stored = match found {
+            Some(found) if !found.member.hooked => {
+                let declared = bound(&found, &found.member.r#type, &this);
+                Some(value.stored_as(&declared)).filter(|stored| *stored != declared)
+            }
+            _ => None,
+        };
+        match stored {
+            Some(stored) => self.scope.types.insert(key, stored),
+            None => self.scope.types.remove(&key),
+        };
+    }
+
     /// `::` の左のクラス。
     fn static_class(&mut self, class: &Expression) -> Type {
-        match self.expression(class) {
-            Type::ClassString(Some(name)) => Type::class(&name),
-            Type::StringLiteral(name) => Type::class(name.trim_start_matches('\\')),
-            other => other,
-        }
+        self.expression(class).named_class()
     }
 
     fn selector(&mut self, selector: &ClassLikeMemberSelector) {
@@ -163,9 +250,17 @@ impl Analyzer<'_> {
 
     pub(super) fn access(&mut self, access: &Access) -> Type {
         match access {
-            Access::Property(access) => {
-                let object = self.expression(access.object);
-                self.instance_property(&object, &access.property)
+            Access::Property(property) => {
+                let object = self.expression(property.object);
+                let declared = self.instance_property(&object, &property.property);
+                let stored = this_property(&Expression::Access(access.clone()))
+                    .filter(|key| self.scope.types.contains_key(key))
+                    .map_or(Type::Missing, |key| self.scope.value(&key));
+                if stored.is_defined() {
+                    stored
+                } else {
+                    declared
+                }
             }
             Access::NullSafeProperty(access) => {
                 let object = self.expression(access.object);
@@ -197,33 +292,130 @@ impl Analyzer<'_> {
                     let exact = !matches!(access.class, Expression::Static(_));
                     return Type::ClassString(class.class_name().filter(|_| exact).cloned());
                 }
-                let index = self.index;
-                let found = receiver(&class).and_then(|class| index.constant(class, &written));
-                let symbol = found.as_ref().map(|found| Symbol::Constant {
-                    class: found.owner.name.clone(),
-                    name: found.member.name.clone(),
+                // `static::` と `$object::` は、子クラスの定数のことがある。
+                let exact = matches!(
+                    access.class,
+                    Expression::Identifier(_) | Expression::Self_(_) | Expression::Parent(_)
+                );
+                let member = each_class(&class, &|class, object| {
+                    let found = self.index.constant(class, &written)?;
+                    let r#type = if exact {
+                        self.class_constant(found.member, found.user)
+                    } else {
+                        found.member.r#type.clone()
+                    };
+                    Some(Member {
+                        r#type: bound(&found, &r#type, object),
+                        callable: None,
+                        symbol: Some(Symbol::Constant {
+                            class: found.owner.name.clone(),
+                            name: found.member.name.clone(),
+                        }),
+                    })
                 });
+                let member = member.unwrap_or_default();
                 self.observer
-                    .reference(TextRange::of(name), symbol.as_ref());
-                found.map_or(Type::Missing, |found| {
-                    bound(&found, &found.member.r#type, &class)
-                })
+                    .reference(TextRange::of(name), member.symbol.as_ref());
+                member.r#type
             }
         }
     }
 }
 
-/// メンバーを探すクラス。null のことがある値も、呼べたときはクラスのもの。
-fn receiver(object: &Type) -> Option<&str> {
+/// 見つけた関数かメンバー。
+#[derive(Default)]
+pub(super) struct Member<'a> {
+    pub(super) symbol: Option<Symbol>,
+    /// 関数とメソッドでは、戻り値の型。
+    pub(super) r#type: Type,
+    /// 宣言の見つかった関数とメソッドの引数。
+    pub(super) callable: Option<Callable<'a>>,
+}
+
+pub(super) struct Callable<'a> {
+    /// `self` と `static` を、使う場所のものにした引数の型。
+    pub(super) types: Vec<Type>,
+    pub(super) parameters: &'a [Parameter],
+}
+
+impl From<Type> for Member<'_> {
+    fn from(r#type: Type) -> Self {
+        Self {
+            r#type,
+            ..Self::default()
+        }
+    }
+}
+
+/// `object` のクラスのそれぞれで `find` を呼び、結果を合わせる。
+///
+/// null と、メンバーを持てない値は、使えたときには含まれないので除く。1 つでも分からなければ `None`。
+fn each_class<'a>(
+    object: &Type,
+    find: &dyn Fn(&str, &Type) -> Option<Member<'a>>,
+) -> Option<Member<'a>> {
     match object {
-        Type::Nullable(inner) => receiver(inner),
-        other => other.class_name().map(|name| &**name),
+        Type::Nullable(inner) => each_class(inner, find),
+        Type::Union(types) => {
+            let classes = types.iter().filter(|t| {
+                let scalar = matches!(t, Type::Null | Type::Void);
+                !scalar && !t.is_array() && !t.is_number_or_bool()
+            });
+            let mut members = classes.map(|t| each_class(t, find));
+            let first = members.next()??;
+            let mut types = vec![first.r#type];
+            let mut symbol = first.symbol;
+            let mut callable = first.callable;
+            for member in members {
+                let member = member?;
+                types.push(member.r#type);
+                if member.symbol != symbol {
+                    // どれを指すかは決まらない。
+                    (symbol, callable) = (None, None);
+                }
+            }
+            Some(Member {
+                symbol,
+                r#type: Type::known_union(types),
+                callable,
+            })
+        }
+        Type::Intersection(types) => types.iter().find_map(|t| each_class(t, find)),
+        other => find(other.class_name()?, other),
+    }
+}
+
+/// すべての列挙型にあるメソッドの戻り値。
+fn enum_method(class: &Class, name: &str) -> Option<Type> {
+    if class.kind != ClassKind::Enum {
+        return None;
+    }
+    let of = Type::class(&class.name);
+    match name.to_ascii_lowercase().as_str() {
+        "cases" => Some(Type::array_of(of)),
+        "from" if class.backing.is_some() => Some(of),
+        "tryfrom" if class.backing.is_some() => Some(Type::Nullable(Box::new(of))),
+        _ => None,
+    }
+}
+
+/// すべての列挙型にあるプロパティ。
+///
+/// Phpactor は `value` をいつも `int|string` とするが、書かれた型に決まる。
+fn enum_property(class: &Class, name: &str) -> Option<Type> {
+    match name {
+        "name" if class.kind == ClassKind::Enum => Some(Type::String),
+        "value" => class.backing.clone(),
+        _ => None,
     }
 }
 
 /// メンバーの型の `self` と `static` を、`object` から使ったときのものにする。
 fn bound<T>(found: &Found<T>, declared: &Type, object: &Type) -> Type {
-    let r#static = object.clone().strip_null();
+    let r#static = match object {
+        Type::EnumCase { class, .. } => Type::class(class),
+        other => other.clone().strip_null(),
+    };
     declared.bind(&Type::class(found.user), &r#static)
 }
 
