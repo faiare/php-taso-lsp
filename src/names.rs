@@ -2,12 +2,14 @@
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
+
 use mago_syntax::cst::{
     DirectVariable, Identifier, Namespace, NamespaceBody, Statement, Use, UseItem, UseItems,
     UseType,
 };
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct NameScope {
     namespace: String,
     classes: HashMap<String, String>,

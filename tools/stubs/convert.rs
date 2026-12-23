@@ -1,0 +1,428 @@
+//! `jetbrains/phpstorm-stubs` を、最新の PHP の宣言の要約に変換する。
+//!
+//! 版による違いをソースの上で解いてから、プロジェクトのファイルと同じ `summarize` に渡す。
+
+use std::collections::HashSet;
+use std::fs;
+use std::ops::Range;
+use std::path::Path;
+
+use mago_allocator::LocalArena;
+use mago_span::HasSpan;
+use mago_syntax::cst::{
+    ArrayElement, Attribute, AttributeList, ClassLikeMember, Expression, FunctionLikeParameterList,
+    FunctionLikeReturnTypeHint, Literal, NamespaceBody, PartialArgument, Program, Property,
+    Statement, TriviaKind,
+};
+use php_taso_lsp::index::{Constant, FileSummary, Index, summarize};
+use php_taso_lsp::infer::{Observer, analyze};
+use php_taso_lsp::names::NameScope;
+use php_taso_lsp::parse::{TextRange, parse};
+use php_taso_lsp::project::php_files;
+use php_taso_lsp::types::Type;
+
+/// 最新の PHP の版。
+const LATEST: Version = (8, 6);
+
+/// PHP 本体のソースに入っている拡張。元のデータのディレクトリの名前。
+///
+/// PECL の拡張は入れない。大域のクラス（`Event` など）が、Laravel の別名と衝突する。
+const EXTENSIONS: [&str; 67] = [
+    "Core",
+    "FFI",
+    "PDO",
+    "Phar",
+    "Reflection",
+    "SPL",
+    "SimpleXML",
+    "Zend OPcache",
+    "apache",
+    "bcmath",
+    "bz2",
+    "calendar",
+    "com_dotnet",
+    "ctype",
+    "curl",
+    "date",
+    "dba",
+    "dom",
+    "enchant",
+    "exif",
+    "fileinfo",
+    "filter",
+    "fpm",
+    "ftp",
+    "gd",
+    "gettext",
+    "gmp",
+    "hash",
+    "iconv",
+    "intl",
+    "io",
+    "json",
+    "ldap",
+    "libsodium",
+    "libxml",
+    "litespeed",
+    "mbstring",
+    "mysqli",
+    "odbc",
+    "openssl",
+    "pcntl",
+    "pcre",
+    "pgsql",
+    "phpdbg",
+    "posix",
+    "random",
+    "readline",
+    "session",
+    "shmop",
+    "snmp",
+    "soap",
+    "sockets",
+    "sodium",
+    "sqlite3",
+    "standard",
+    "sysvmsg",
+    "sysvsem",
+    "sysvshm",
+    "tidy",
+    "tokenizer",
+    "uri",
+    "xml",
+    "xmlreader",
+    "xmlwriter",
+    "xsl",
+    "zip",
+    "zlib",
+];
+
+/// PHP の予約語と同じ名前に、元のデータが付けている印。
+const RESERVED: &[u8] = b"PS_UNRESERVE_PREFIX_";
+
+/// PHP にはない、元のデータの説明用のクラスの名前空間。
+const HELPERS: &str = "___PHPSTORM_HELPERS\\";
+
+type Version = (u32, u32);
+
+/// 元のデータ（`root`）を変換して、保存する形にする。
+pub fn convert(root: &Path) -> Vec<u8> {
+    let mut merged = FileSummary::default();
+    for extension in EXTENSIONS {
+        for path in php_files(&root.join(extension)).unwrap() {
+            let source = fs::read(&path).unwrap();
+            let arena = LocalArena::new();
+            let program = parse(&arena, &source);
+            assert!(!program.has_errors(), "{path:?}: {:?}", program.errors);
+            let latest = latest(program);
+            let program = parse(&arena, &latest);
+            assert!(!program.has_errors(), "{path:?}: {:?}", program.errors);
+            let summary = summarize(program);
+            merged.classes.extend(summary.classes);
+            merged.functions.extend(summary.functions);
+            merged.constants.extend(summary.constants);
+        }
+    }
+    // 同じ名前のものは、先のものだけを残す。
+    let mut seen = HashSet::new();
+    merged.classes.retain(|class| {
+        !class.name.starts_with(HELPERS) && seen.insert(class.name.to_ascii_lowercase())
+    });
+    seen.clear();
+    merged
+        .functions
+        .retain(|function| seen.insert(function.name.to_ascii_lowercase()));
+    seen.clear();
+    merged
+        .constants
+        .retain(|constant| seen.insert(constant.name.to_string()));
+    evaluate_constants(&mut merged);
+    postcard::to_allocvec(&merged).unwrap()
+}
+
+/// 定数の値の式を、その型に置き換える。
+///
+/// 書かれた値は、元のデータを作った環境のもの（`PHP_VERSION` など）なので使わない。
+fn evaluate_constants(summary: &mut FileSummary) {
+    let copy = postcard::to_allocvec(summary).unwrap();
+    let index = Index::with_php(postcard::from_bytes(&copy).unwrap());
+    let evaluate = |constant: &mut Constant, expression: String| {
+        // `case` には値がない。
+        if constant.value.take().is_some() {
+            let source = format!("<?php {expression};");
+            let mut last = Last(Type::Missing);
+            let arena = LocalArena::new();
+            analyze(parse(&arena, source.as_bytes()), &index, &mut last);
+            constant.r#type = last.0.generalize();
+        }
+    };
+    for constant in &mut summary.constants {
+        let expression = format!("\\{}", constant.name);
+        evaluate(constant, expression);
+    }
+    for class in &mut summary.classes {
+        for constant in &mut class.constants {
+            let expression = format!("\\{}::{}", class.name, constant.name);
+            evaluate(constant, expression);
+        }
+    }
+}
+
+/// 最後に評価した式の型。
+struct Last(Type);
+
+impl Observer for Last {
+    fn expression(&mut self, _: TextRange, r#type: &Type) {
+        self.0 = r#type.clone();
+    }
+}
+
+/// 最新の版にない宣言を消し、型を最新の版のものに書き換えたソース。
+fn latest(program: &Program) -> Vec<u8> {
+    let mut rewriter = Rewriter {
+        program,
+        edits: Vec::new(),
+    };
+    rewriter.statements(program.statements.as_slice(), &mut NameScope::default());
+    let mut source = program.source_text.to_vec();
+    rewriter.edits.sort_by_key(|(range, _)| range.start);
+    for (range, text) in rewriter.edits.into_iter().rev() {
+        source.splice(range, text.into_bytes());
+    }
+    source
+}
+
+struct Rewriter<'a> {
+    program: &'a Program<'a>,
+    /// 置き換える範囲と、新しい文字列。重ならない。
+    edits: Vec<(Range<usize>, String)>,
+}
+
+impl Rewriter<'_> {
+    fn statements(&mut self, statements: &[Statement], names: &mut NameScope) {
+        for statement in statements {
+            self.statement(statement, names);
+        }
+    }
+
+    fn statement(&mut self, statement: &Statement, names: &mut NameScope) {
+        let (attributes, members) = match statement {
+            Statement::Namespace(namespace) => {
+                let body = match &namespace.body {
+                    NamespaceBody::Implicit(body) => &body.statements,
+                    NamespaceBody::BraceDelimited(block) => &block.statements,
+                };
+                return self.statements(body.as_slice(), &mut NameScope::of(namespace));
+            }
+            Statement::Use(r#use) => return names.import(r#use),
+            Statement::Function(function) => {
+                // `isset` などは関数ではなく構文。
+                if function.name.value.starts_with(RESERVED) {
+                    return self.remove(range(statement));
+                }
+                let attributes = function.attribute_lists.as_slice();
+                if !self.removed(statement, attributes, names) {
+                    let (parameters, hint) = (&function.parameter_list, &function.return_type_hint);
+                    self.returned(attributes, parameters, hint.as_ref(), names);
+                }
+                return;
+            }
+            Statement::Class(class) => (&class.attribute_lists, &class.members),
+            Statement::Interface(class) => (&class.attribute_lists, &class.members),
+            Statement::Trait(class) => (&class.attribute_lists, &class.members),
+            Statement::Enum(class) => (&class.attribute_lists, &class.members),
+            Statement::Constant(_) | Statement::Expression(_) => {
+                self.removed(statement, &[], names);
+                return;
+            }
+            _ => return,
+        };
+        if !self.removed(statement, attributes.as_slice(), names) {
+            for member in members {
+                self.member(member, names);
+            }
+        }
+    }
+
+    fn member(&mut self, member: &ClassLikeMember, names: &NameScope) {
+        let attributes = match member {
+            ClassLikeMember::TraitUse(_) => return,
+            ClassLikeMember::Constant(constant) => &constant.attribute_lists,
+            ClassLikeMember::EnumCase(case) => &case.attribute_lists,
+            ClassLikeMember::Property(Property::Plain(property)) => &property.attribute_lists,
+            ClassLikeMember::Property(Property::Hooked(property)) => &property.attribute_lists,
+            ClassLikeMember::Method(method) => &method.attribute_lists,
+        };
+        let attributes = attributes.as_slice();
+        if self.removed(member, attributes, names) {
+            return;
+        }
+        match member {
+            ClassLikeMember::Method(method) => {
+                if method.name.value.starts_with(RESERVED) {
+                    let start = range(&method.name).start;
+                    let mark = start..start + RESERVED.len();
+                    self.edits.push((mark, String::new()));
+                }
+                let (parameters, hint) = (&method.parameter_list, &method.return_type_hint);
+                self.returned(attributes, parameters, hint.as_ref(), names);
+            }
+            ClassLikeMember::Property(property) => {
+                let Some(r#type) = latest_type(attributes, names) else {
+                    return;
+                };
+                if let Some(hint) = property.hint() {
+                    self.edits.push((range(hint), r#type));
+                } else {
+                    let start = range(property.variables()[0]).start;
+                    self.edits.push((start..start, format!("{type} ")));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 最新の版にない宣言なら消す。
+    fn removed(
+        &mut self,
+        node: &impl HasSpan,
+        attributes: &[AttributeList],
+        names: &NameScope,
+    ) -> bool {
+        let range = range(node);
+        let removed = self.docblock(range.start).is_some_and(|docblock| {
+            let text = String::from_utf8_lossy(&self.program.source_text[docblock]);
+            text.split_once("@removed").is_some_and(|(_, rest)| {
+                let since = rest.split_whitespace().next().unwrap();
+                version(since) <= LATEST
+            })
+        });
+        if !removed && available(attributes, names) {
+            return false;
+        }
+        self.remove(range);
+        true
+    }
+
+    /// docblock も消す。残すと、次の宣言のものになる。
+    fn remove(&mut self, mut range: Range<usize>) {
+        if let Some(docblock) = self.docblock(range.start) {
+            range.start = docblock.start;
+        }
+        self.edits.push((range, String::new()));
+    }
+
+    /// `start` から始まる宣言の docblock。
+    fn docblock(&self, start: usize) -> Option<Range<usize>> {
+        let trivia = self.program.trivia.as_slice();
+        let next = trivia.partition_point(|trivia| range(trivia).start < start);
+        let mut end = start;
+        for trivia in trivia[..next].iter().rev() {
+            let range = range(trivia);
+            if range.end != end {
+                return None;
+            }
+            if trivia.kind == TriviaKind::DocBlockComment {
+                return Some(range);
+            }
+            end = range.start;
+        }
+        None
+    }
+
+    fn returned(
+        &mut self,
+        attributes: &[AttributeList],
+        parameters: &FunctionLikeParameterList,
+        hint: Option<&FunctionLikeReturnTypeHint>,
+        names: &NameScope,
+    ) {
+        let Some(r#type) = latest_type(attributes, names) else {
+            return;
+        };
+        if let Some(hint) = hint {
+            self.edits.push((range(&hint.hint), r#type));
+        } else {
+            let end = range(parameters).end;
+            self.edits.push((end..end, format!(": {type}")));
+        }
+    }
+}
+
+fn range(node: &impl HasSpan) -> Range<usize> {
+    let range = TextRange::of(node);
+    range.start as usize..range.end as usize
+}
+
+/// 属性（`JetBrains\PhpStorm\Internal\<name>`）の引数。
+fn arguments<'a>(
+    attributes: &'a [AttributeList<'a>],
+    name: &str,
+    names: &NameScope,
+) -> Option<impl Iterator<Item = &'a PartialArgument<'a>>> {
+    let name = format!("JetBrains\\PhpStorm\\Internal\\{name}");
+    let mut attributes = attributes.iter().flat_map(|list| list.attributes.iter());
+    let attribute: &Attribute = attributes.find(|a| names.class(&a.name) == name)?;
+    Some(attribute.argument_list.as_ref()?.arguments.iter())
+}
+
+/// 最新の版にあるか。
+fn available(attributes: &[AttributeList], names: &NameScope) -> bool {
+    let Some(arguments) = arguments(attributes, "PhpStormStubsElementAvailable", names) else {
+        return true;
+    };
+    arguments.enumerate().all(|(position, argument)| {
+        let (name, value) = match argument {
+            PartialArgument::Positional(argument) => {
+                let name: &[u8] = if position == 0 { b"from" } else { b"to" };
+                (name, argument.value)
+            }
+            PartialArgument::Named(argument) => (argument.name.value, argument.value),
+            other => panic!("知らない引数: {other:?}"),
+        };
+        let version = version(&string(value));
+        match name {
+            b"from" => version <= LATEST,
+            b"to" => version >= LATEST,
+            other => panic!("知らない引数: {}", String::from_utf8_lossy(other)),
+        }
+    })
+}
+
+/// `LanguageLevelTypeAware` の、最も新しい版の型。`T[]` は PHP の宣言に書けないので `array` にする。
+fn latest_type(attributes: &[AttributeList], names: &NameScope) -> Option<String> {
+    let argument = arguments(attributes, "LanguageLevelTypeAware", names)?.next()?;
+    let PartialArgument::Positional(argument) = argument else {
+        panic!("知らない引数: {argument:?}");
+    };
+    let Expression::Array(types) = argument.value else {
+        panic!("版と型の配列でない: {argument:?}");
+    };
+    let types = types.elements.iter().map(|element| match element {
+        ArrayElement::KeyValue(item) => (version(&string(item.key)), string(item.value)),
+        other => panic!("版と型の組でない: {other:?}"),
+    });
+    types
+        .filter(|(version, _)| *version <= LATEST)
+        .max_by_key(|(version, _)| *version)
+        .map(|(_, r#type)| {
+            let members = r#type
+                .split('|')
+                .map(|t| if t.ends_with("[]") { "array" } else { t });
+            members.collect::<Vec<_>>().join("|")
+        })
+}
+
+fn string(expression: &Expression) -> String {
+    match expression {
+        Expression::Literal(Literal::String(string)) => {
+            String::from_utf8(string.value.unwrap().to_vec()).unwrap()
+        }
+        other => panic!("文字列でない: {other:?}"),
+    }
+}
+
+fn version(text: &str) -> Version {
+    let mut parts = text.split('.').map(|part| part.parse().unwrap());
+    (parts.next().unwrap(), parts.next().unwrap_or(0))
+}

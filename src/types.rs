@@ -5,6 +5,8 @@
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 
+use serde::{Deserialize, Serialize};
+
 use crate::php_value::{Scalar, float_to_string};
 
 /// 文字列のリテラルを表示するときの、最大のバイト数。
@@ -15,13 +17,13 @@ const MAX_ELEMENT_LITERALS: usize = 32;
 
 static CLOSURE: LazyLock<Arc<str>> = LazyLock::new(|| "Closure".into());
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ArrayKey {
     Int(i64),
     String(Arc<str>),
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Type {
     /// 分からない。推測で別の型にしない。
     #[default]
@@ -114,12 +116,16 @@ impl Type {
         }
     }
 
-    /// `yield` を含む関数の戻り値。`key` は、キーを書いた `yield` があるときだけ。
+    /// `yield` を含む関数の戻り値。`key` は、キーを書いた `yield` があるときだけ。`returned` は、中の
+    /// `return` の値（なければ分からないとする）。
     #[must_use]
-    pub fn generator(key: Option<Self>, value: Self) -> Self {
+    pub fn generator(key: Option<Self>, value: Self, returned: Self) -> Self {
         Self::Class {
             name: "Generator".into(),
             arguments: match key {
+                key if returned.is_defined() => {
+                    vec![key.unwrap_or(Self::Int), value, Self::Mixed, returned]
+                }
                 Some(key) if key.is_defined() || value.is_defined() => vec![key, value],
                 None if value.is_defined() => vec![value],
                 _ => Vec::new(),
@@ -134,6 +140,17 @@ impl Type {
             Self::ClassString(Some(name)) => Self::class(&name),
             Self::StringLiteral(name) => Self::class(name.trim_start_matches('\\')),
             other => other,
+        }
+    }
+
+    /// `yield from` の結果になる、ジェネレーターの `return` の値。
+    #[must_use]
+    pub fn generator_return(&self) -> Self {
+        match self {
+            Self::Class { name, arguments } if is_generator(name) => {
+                arguments.get(3).cloned().unwrap_or(Self::Missing)
+            }
+            _ => Self::Missing,
         }
     }
 
@@ -367,6 +384,10 @@ impl Type {
             Self::ArrayLiteral(_) => Self::Array {
                 key: Some(Box::new(self.key_type().generalize())),
                 value: Box::new(self.value_type().generalize()),
+            },
+            Self::Array { key, value } => Self::Array {
+                key: key.as_deref().map(|key| Box::new(key.generalize())),
+                value: Box::new(value.generalize()),
             },
             Self::EnumCase { class, .. } => Self::class(class),
             Self::Nullable(inner) => Self::Nullable(Box::new(inner.generalize())),

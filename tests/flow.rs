@@ -180,8 +180,8 @@ fn arithmetic_on_unknown_values_is_not_an_integer() {
             "int|float",
             "int",
             "int",
-            "int|float",
-            "int|float",
+            "<missing>",
+            "<missing>",
             "<missing>",
             "int|float",
         ],
@@ -358,12 +358,15 @@ fn generators_give_what_they_yield() {
          function unknown() { yield $gone; }
          foreach (plain() as $k => $v) { show($k, $v); }
          foreach (keyed() as $k => $v) { show($k, $v); }
-         show(outer(), unknown());",
+         function total() { $sum = yield from keyed(); show($sum); }
+         show(keyed(), outer(), unknown());",
         &[
             "<missing>",
             "1|\"a\"",
             "\"k\"|int",
             "1|2.5",
+            "\"done\"",
+            "Generator<\"k\"|int,1|2.5,mixed,\"done\">",
             "Generator<\"k\"|int|0,1|2.5|true>",
             "Generator",
         ],
@@ -441,7 +444,7 @@ fn members_of_unions_must_agree() {
          function f(A|B|null $ab, A|C $ac, A|Gone $ag, A&I $both, A $c) {
              show($ab->id(), $ab->s(), $ac->id(), $ag->id(), $both->id(), clone $c); }
          class L implements ArrayAccess { function offsetGet(mixed $o): A {} }
-         show((new L)['x'], new class extends A {}, new class implements I {}, new class {}, __LINE__, $_GET);",
+         show((new L)['x'], new class extends A {}, __LINE__, $_GET);",
         &[
             "int",
             "string|null|int",
@@ -450,8 +453,6 @@ fn members_of_unions_must_agree() {
             "int",
             "A",
             "A",
-            "A",
-            "I",
             "object",
             "int",
             "array",
@@ -490,8 +491,18 @@ fn array_keys_that_are_not_literals_keep_their_type() {
         "function f(string $k, int $i) { $a = []; $a[$k] = 1; show($a); $a[$i] = 'x'; show($a); $b = [1]; $b[] = $i; show($b); }",
         &[
             "array<string,1>",
-            "array<string|int,1|string>",
+            "array<string|int,int|string>",
             "array<int,int>",
         ],
+    );
+}
+
+/// 片方の経路で分からない値を、もう片方の型だけとしない。
+#[test]
+fn joining_an_unknown_value_is_unknown() {
+    check(
+        "function f($p) { $a = 0; if ($p) { $a = $p; } show($a);
+             $b = 0; foreach ($p as $v) { $b += $v; } show($b); }",
+        &["<missing>", "<missing>"],
     );
 }

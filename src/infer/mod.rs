@@ -144,7 +144,8 @@ fn join(mut left: Env, right: Env) -> Env {
         match left.remove(&name) {
             None if name.starts_with(PROPERTY_PREFIX) => {}
             Some(before) if before != r#type => {
-                left.insert(name, Type::join([before, r#type]));
+                // 片方の経路で分からなければ、もう片方の型だけとは言えない。
+                left.insert(name, Type::known_union([before, r#type]));
             }
             _ => {
                 left.insert(name, r#type);

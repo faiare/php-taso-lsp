@@ -101,7 +101,10 @@ fn calculate(operator: Arithmetic, left: &Type, right: &Type) -> Type {
     let is_float = |r#type: &Type, value: &Option<Scalar>| {
         *r#type == Type::Float || matches!(value, Some(Scalar::Float(_)))
     };
-    if operator != Arithmetic::Modulo && (is_float(left, &numbers.0) || is_float(right, &numbers.1))
+    let known = left.is_defined() && right.is_defined();
+    if known
+        && operator != Arithmetic::Modulo
+        && (is_float(left, &numbers.0) || is_float(right, &numbers.1))
     {
         return Type::Float;
     }
@@ -113,6 +116,7 @@ fn calculate(operator: Arithmetic, left: &Type, right: &Type) -> Type {
     };
     match operator {
         Arithmetic::Modulo => Type::Int,
+        _ if !left.is_defined() || !right.is_defined() => Type::Missing,
         // 割り切れなければ `float` になる。負の数のべき乗も同じ。
         Arithmetic::Divide | Arithmetic::Power => Type::Union(vec![Type::Int, Type::Float]),
         _ if is_integer(left) && is_integer(right) => Type::Int,

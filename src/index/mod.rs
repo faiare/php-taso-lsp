@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::names::NameScope;
 use crate::parse::TextRange;
 use crate::types::Type;
@@ -17,7 +19,9 @@ pub use declare::summarize;
 pub use members::Found;
 
 /// 1 つのファイルの宣言。
-#[derive(Debug, Default)]
+///
+/// 保存できる（[`crate::stubs`]）。名前の範囲は、ソースと離れると意味がないので保存しない。
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct FileSummary {
     pub classes: Vec<Class>,
     pub functions: Vec<Function>,
@@ -25,7 +29,7 @@ pub struct FileSummary {
     pub constants: Vec<Constant>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClassKind {
     Class,
     Interface,
@@ -34,12 +38,13 @@ pub enum ClassKind {
 }
 
 /// クラス・インターフェース・トレイト・列挙型。
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Class {
     /// 完全な名前（先頭の `\` は付けない）。
     pub name: Arc<str>,
     pub kind: ClassKind,
     /// 名前の範囲。以下の宣言も同じ。
+    #[serde(skip)]
     pub range: TextRange,
     /// `extends`。インターフェースでは複数のことがある。
     pub parents: Vec<Arc<str>>,
@@ -56,7 +61,7 @@ pub struct Class {
 }
 
 /// トレイトのメソッドに付けた別の名前（`as`）。
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct TraitAlias {
     /// 書かれていなければ、使うトレイトのどれか。
     pub r#trait: Option<Arc<str>>,
@@ -65,16 +70,17 @@ pub struct TraitAlias {
 }
 
 /// 関数かメソッド。
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Function {
     /// 関数は完全な名前、メソッドは書かれたとおりの名前。
     pub name: Arc<str>,
+    #[serde(skip)]
     pub range: TextRange,
     pub parameters: Vec<Parameter>,
     pub returned: Type,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Parameter {
     /// `$` は付けない。
     pub name: Arc<str>,
@@ -84,10 +90,11 @@ pub struct Parameter {
     pub variadic: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Property {
     /// `$` は付けない。
     pub name: Arc<str>,
+    #[serde(skip)]
     pub range: TextRange,
     pub r#type: Type,
     /// 読み書きのときに動く処理（フック）がある。
@@ -95,10 +102,11 @@ pub struct Property {
 }
 
 /// 定数か、列挙型の `case`。
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Constant {
     /// クラスの外の定数は完全な名前。
     pub name: Arc<str>,
+    #[serde(skip)]
     pub range: TextRange,
     /// 書かれた型か、`case` の型。
     pub r#type: Type,
@@ -109,7 +117,7 @@ pub struct Constant {
 }
 
 /// 定数の値の式。ほかの定数を使うことがあるので、書かれたまま残し、使うときに評価する。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConstantValue {
     pub source: Arc<[u8]>,
     pub names: Arc<NameScope>,
@@ -130,9 +138,37 @@ pub struct Index {
     classes: HashMap<Box<str>, Vec<Location>>,
     functions: HashMap<Box<str>, Vec<Location>>,
     constants: HashMap<Box<str>, Vec<Location>>,
+    php: Arc<Php>,
+}
+
+/// PHP の標準の宣言と、小文字にした完全な名前からの位置。変わらないので、索引の写しで共有する。
+#[derive(Debug, Default)]
+struct Php {
+    summary: FileSummary,
+    classes: HashMap<Box<str>, usize>,
+    functions: HashMap<Box<str>, usize>,
+    constants: HashMap<Box<str>, usize>,
 }
 
 impl Index {
+    /// PHP の標準の宣言（`php`）だけを知る索引。
+    #[must_use]
+    pub fn with_php(php: FileSummary) -> Self {
+        let classes = php.classes.iter().map(|class| &class.name);
+        let functions = php.functions.iter().map(|function| &function.name);
+        let constants = php.constants.iter().map(|constant| &constant.name);
+        let php = Php {
+            classes: positions(classes, str::to_ascii_lowercase),
+            functions: positions(functions, str::to_ascii_lowercase),
+            constants: positions(constants, constant_key),
+            summary: php,
+        };
+        Self {
+            php: Arc::new(php),
+            ..Self::default()
+        }
+    }
+
     /// ファイルを加える。すでにあれば置き換える。
     pub fn set(&mut self, path: PathBuf, summary: FileSummary) {
         let path: Arc<Path> = path.into();
@@ -206,29 +242,41 @@ impl Index {
     }
 
     /// 同じ名前のクラスの宣言すべてと、そのファイル。
-    pub fn classes(&self, name: &str) -> impl Iterator<Item = (&Path, &Class)> {
-        self.locate(&self.classes, name.to_ascii_lowercase())
-            .map(|(path, summary, at)| (path, &summary.classes[at]))
+    ///
+    /// PHP の標準の宣言はソースがないので、ファイルを `None` として最後に返す。
+    pub fn classes(&self, name: &str) -> impl Iterator<Item = (Option<&Path>, &Class)> {
+        let key = name.to_ascii_lowercase();
+        let php = self.php.classes.get(key.as_str());
+        self.locate(&self.classes, &key)
+            .map(|(path, summary, at)| (Some(path), &summary.classes[at]))
+            .chain(php.map(|at| (None, &self.php.summary.classes[*at])))
     }
 
-    /// 同じ名前の関数の宣言すべてと、そのファイル。
-    pub fn functions(&self, name: &str) -> impl Iterator<Item = (&Path, &Function)> {
-        self.locate(&self.functions, name.to_ascii_lowercase())
-            .map(|(path, summary, at)| (path, &summary.functions[at]))
+    /// 同じ名前の関数の宣言すべてと、そのファイル。標準の関数は [`Self::classes`] と同じ。
+    pub fn functions(&self, name: &str) -> impl Iterator<Item = (Option<&Path>, &Function)> {
+        let key = name.to_ascii_lowercase();
+        let php = self.php.functions.get(key.as_str());
+        self.locate(&self.functions, &key)
+            .map(|(path, summary, at)| (Some(path), &summary.functions[at]))
+            .chain(php.map(|at| (None, &self.php.summary.functions[*at])))
     }
 
     /// 同じ名前の、クラスの外の定数の宣言すべてと、そのファイル。
-    pub fn constants(&self, name: &str) -> impl Iterator<Item = (&Path, &Constant)> {
-        self.locate(&self.constants, constant_key(name))
-            .map(|(path, summary, at)| (path, &summary.constants[at]))
+    /// 標準の定数は [`Self::classes`] と同じ。
+    pub fn constants(&self, name: &str) -> impl Iterator<Item = (Option<&Path>, &Constant)> {
+        let key = constant_key(name);
+        let php = self.php.constants.get(key.as_str());
+        self.locate(&self.constants, &key)
+            .map(|(path, summary, at)| (Some(path), &summary.constants[at]))
+            .chain(php.map(|at| (None, &self.php.summary.constants[*at])))
     }
 
     fn locate<'a>(
         &'a self,
         table: &'a HashMap<Box<str>, Vec<Location>>,
-        key: String,
-    ) -> impl Iterator<Item = (&'a Path, &'a FileSummary, usize)> {
-        let locations = table.get(key.as_str());
+        key: &str,
+    ) -> impl Iterator<Item = (&'a Path, &'a FileSummary, usize)> + use<'a> {
+        let locations = table.get(key);
         locations.into_iter().flatten().filter_map(|location| {
             let (path, summary) = self.files[location.file].as_ref()?;
             Some((&**path, &**summary, location.position))
@@ -242,6 +290,17 @@ fn constant_key(name: &str) -> String {
         Some((namespace, name)) => format!("{}\\{name}", namespace.to_ascii_lowercase()),
         None => name.to_owned(),
     }
+}
+
+/// `key` は、名前から表の見出しを作る。
+fn positions<'a>(
+    names: impl Iterator<Item = &'a Arc<str>>,
+    key: impl Fn(&str) -> String,
+) -> HashMap<Box<str>, usize> {
+    names
+        .enumerate()
+        .map(|(at, name)| (key(name).into(), at))
+        .collect()
 }
 
 fn add(table: &mut HashMap<Box<str>, Vec<Location>>, key: String, location: Location) {
@@ -278,7 +337,7 @@ mod tests {
         index.set("a.php".into(), summary("<?php class C {}"));
         assert_eq!(
             index.classes("A").map(|(path, _)| path).collect::<Vec<_>>(),
-            [Path::new("b.php")]
+            [Some(Path::new("b.php"))]
         );
         assert!(index.function("f").is_none());
         assert!(index.class("C").is_some());

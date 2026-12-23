@@ -88,17 +88,8 @@ impl Analyzer<'_> {
                     self.partial_arguments(arguments);
                 }
                 self.class_like("class@anonymous", class.members.as_slice());
-                // 名前がないので、親か、ただ 1 つのインターフェースの型とする。
-                let extends = class.extends.iter().flat_map(|e| e.types.iter()).next();
-                let implements = class.implements.iter().flat_map(|i| i.types.iter());
-                let mut interfaces = implements.collect::<Vec<_>>();
-                match (extends, interfaces.pop()) {
-                    (Some(parent), _) => Type::class(&self.names.class(parent)),
-                    (None, Some(only)) if interfaces.is_empty() => {
-                        Type::class(&self.names.class(only))
-                    }
-                    _ => Type::Object,
-                }
+                // 親やインターフェースの型とすると、ここで宣言したメンバーを取り違える。
+                Type::Object
             }
             Expression::Closure(closure) => self.closure(closure),
             Expression::ArrowFunction(function) => self.arrow_function(function),
@@ -172,6 +163,7 @@ impl Analyzer<'_> {
                     Yield::From(r#yield) => {
                         let iterated = self.expression(r#yield.iterator);
                         self.outcome.delegated(&iterated);
+                        return iterated.generator_return();
                     }
                 }
                 // 呼び出した側が `send` で渡す値。

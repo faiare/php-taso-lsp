@@ -40,36 +40,45 @@ impl Outcome {
 
     /// `flow` は、`body` の後に続きが実行されるか。
     pub(super) fn r#type(self, flow: Flow, body: &[Statement]) -> Type {
+        let returned = returned(self.returned, flow, body);
         if self.is_generator {
+            let returned = match returned {
+                Type::Void | Type::Never => Type::Missing,
+                returned => returned,
+            };
             let (keys, values): (Vec<_>, Vec<_>) = self.yielded.into_iter().unzip();
             // キーのない `yield` のキーは整数。
             let key = keys
                 .iter()
                 .any(Option::is_some)
                 .then(|| Type::known_union(keys.into_iter().map(|key| key.unwrap_or(Type::Int))));
-            return Type::generator(key, Type::known_union(values));
+            return Type::generator(key, Type::known_union(values), returned);
         }
-        let mut types = self.returned;
-        if types.iter().all(|t| *t == Type::Void) {
-            return if types.is_empty() && flow == Flow::Leaves {
-                Type::Never
-            } else {
-                Type::Void
-            };
-        }
-        if flow == Flow::Next {
-            if may_not_finish(body) {
-                return Type::Missing;
-            }
-            types.push(Type::Null);
-        }
-        // `return;` で受け取る値は null。
-        let values = types.into_iter().map(|t| match t {
-            Type::Void => Type::Null,
-            other => other,
-        });
-        Type::known_union(values.filter(|t| *t != Type::Never))
+        returned
     }
+}
+
+/// 関数が `return` で返す値。
+fn returned(mut types: Vec<Type>, flow: Flow, body: &[Statement]) -> Type {
+    if types.iter().all(|t| *t == Type::Void) {
+        return if types.is_empty() && flow == Flow::Leaves {
+            Type::Never
+        } else {
+            Type::Void
+        };
+    }
+    if flow == Flow::Next {
+        if may_not_finish(body) {
+            return Type::Missing;
+        }
+        types.push(Type::Null);
+    }
+    // `return;` で受け取る値は null。
+    let values = types.into_iter().map(|t| match t {
+        Type::Void => Type::Null,
+        other => other,
+    });
+    Type::known_union(values.filter(|t| *t != Type::Never))
 }
 
 /// 最後まで進んだように見えても、実際には必ず途中で抜けるかもしれない文。

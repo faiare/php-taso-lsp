@@ -1,0 +1,167 @@
+//! 埋め込んだ PHP の標準の宣言（`src/stubs`）のテスト。
+
+use std::path::Path;
+use std::{env, fs};
+
+use mago_allocator::LocalArena;
+use php_taso_lsp::index::{Index, summarize};
+use php_taso_lsp::infer::{Observer, analyze};
+use php_taso_lsp::parse::{TextRange, parse};
+use php_taso_lsp::stubs;
+use php_taso_lsp::types::Type;
+
+#[path = "../tools/stubs/convert.rs"]
+mod convert;
+
+/// 元のデータから作り直して、埋め込んだものと同じになること。
+///
+/// `UPDATE_STUBS=1` で書き直す（`tools/stubs/update.sh` が使う）。
+#[test]
+fn embedded_data_matches_its_source() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = root.join("tools/stubs/target/phpstorm-stubs");
+    assert!(source.exists(), "先に tools/stubs/fetch.sh を実行する");
+    let converted = convert::convert(&source);
+    let data = root.join("src/stubs/php.postcard");
+    if env::var_os("UPDATE_STUBS").is_some() {
+        fs::write(&data, &converted).unwrap();
+    }
+    assert!(
+        fs::read(&data).unwrap() == converted,
+        "埋め込んだデータが古い。tools/stubs/update.sh で作り直す"
+    );
+}
+
+fn php() -> Index {
+    Index::with_php(stubs::summary())
+}
+
+fn returned(index: &Index, function: &str) -> Option<String> {
+    Some(index.function(function)?.returned.to_string())
+}
+
+#[test]
+fn functions_and_classes_of_php_are_known() {
+    let index = php();
+    for (name, expected) in [
+        ("strlen", "int"),
+        ("STR_CONTAINS", "bool"),
+        ("json_encode", "string|false"),
+        ("preg_match", "int|false"),
+        ("curl_init", "CurlHandle|false"),
+        ("mb_strlen", "int"),
+    ] {
+        assert_eq!(returned(&index, name).as_deref(), Some(expected), "{name}");
+    }
+    for name in ["ArrayAccess", "Closure", "DateTimeImmutable", "PDO"] {
+        assert!(index.class(name).is_some(), "{name}");
+    }
+    let method = |class: &str, name: &str| {
+        let found = index.method(class, name)?;
+        let owner = found.owner.name.to_string();
+        Some((owner, found.member.returned.to_string()))
+    };
+    let of = |owner: &str, returned: &str| Some((owner.to_owned(), returned.to_owned()));
+    assert_eq!(
+        method("InvalidArgumentException", "getMessage"),
+        of("Exception", "string")
+    );
+    assert_eq!(
+        method("ArrayObject", "offsetExists"),
+        of("ArrayObject", "bool")
+    );
+    assert_eq!(method("BackedEnum", "from"), of("BackedEnum", "static"));
+    assert_eq!(method("BackedEnum", "cases"), of("UnitEnum", "array"));
+    // 元のデータでは、予約語を避けた別の名前になっている。
+    assert_eq!(method("Generator", "throw"), of("Generator", "mixed"));
+}
+
+#[test]
+fn declarations_are_those_of_the_latest_php() {
+    let index = php();
+    // なくなった関数（docblock の `@removed`）。
+    assert!(index.function("each").is_none());
+    // 版ごとに 2 つある宣言は、今のものだけ。
+    let exception = index.class("Exception").unwrap();
+    let clones = exception.methods.iter().filter(|m| &*m.name == "__clone");
+    assert_eq!(clones.count(), 1);
+    // 版で変わる戻り値とプロパティの型。
+    assert_eq!(
+        returned(&index, "ftp_connect").as_deref(),
+        Some("FTP\\Connection|false")
+    );
+    assert_eq!(index.constants("MCRYPT_ENCRYPT").count(), 0);
+    let line = index.property("Exception", "line").unwrap();
+    assert_eq!(line.member.r#type, Type::Int);
+}
+
+struct Shown(Vec<String>);
+
+impl Observer for Shown {
+    fn call(&mut self, _: TextRange, name: &str, arguments: &[Type]) {
+        if name == "show" {
+            self.0.extend(arguments.iter().map(ToString::to_string));
+        }
+    }
+}
+
+#[test]
+fn code_that_uses_php_is_inferred() {
+    let source = "<?php namespace App;
+        enum Suit: string { case Hearts = 'h'; }
+        class Failed extends \\RuntimeException {}
+        show(strlen('a'), (new Failed)->getMessage(), (new Failed)->getPrevious(),
+            Suit::from('h'), Suit::tryFrom('x'));
+        preg_match('/a/', 'a', $matches);
+        show(PHP_VERSION, PHP_INT_MAX, \\M_PI, strlen(...), 'a' |> trim(...), $matches);";
+    let arena = LocalArena::new();
+    let program = parse(&arena, source.as_bytes());
+    let mut index = php();
+    index.set("a.php".into(), summarize(program));
+    let mut shown = Shown(Vec::new());
+    analyze(program, &index, &mut shown);
+    assert_eq!(
+        shown.0,
+        [
+            "int",
+            "string",
+            "?Throwable",
+            "App\\Suit",
+            "?App\\Suit",
+            "string",
+            "int",
+            "float",
+            "Closure(string): int",
+            "string",
+            "?array",
+        ]
+    );
+}
+
+#[test]
+fn declarations_of_the_project_come_first() {
+    let mut index = php();
+    let source = "<?php
+        if (! function_exists('str_contains')) { function str_contains($a, $b): int {} }
+        interface Stringable { function own(): int; }";
+    let path = Path::new("polyfill.php");
+    let summary = summarize(parse(&LocalArena::new(), source.as_bytes()));
+    index.set(path.into(), summary);
+
+    assert_eq!(returned(&index, "str_contains").as_deref(), Some("int"));
+    assert!(index.method("Stringable", "own").is_some());
+    // PHP の標準の宣言にはファイルがない。
+    let files = |name| {
+        index
+            .classes(name)
+            .map(|(file, _)| file)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(files("stringable"), [Some(path), None]);
+    assert_eq!(files("Exception"), [None]);
+    let functions = index.functions("str_contains").map(|(file, _)| file);
+    assert_eq!(functions.collect::<Vec<_>>(), [Some(path), None]);
+
+    index.remove(path);
+    assert_eq!(returned(&index, "str_contains").as_deref(), Some("bool"));
+}
