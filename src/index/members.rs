@@ -65,7 +65,7 @@ impl Member for Function {
 
 impl Member for Property {
     fn find<'a>(index: &'a Index, class: &'a Class, name: &str) -> Option<Found<'a, Self>> {
-        index.ancestors(class).find_map(|(owner, user)| {
+        index.lineage(class).find_map(|(owner, user)| {
             let property = owner.properties.iter().find(|p| p.is_named(name))?;
             Some(Found::new(owner, user, property, &property.r#type))
         })
@@ -112,11 +112,10 @@ impl Index {
 
     #[must_use]
     pub fn constant(&self, class: &str, name: &str) -> Option<Found<'_, Constant>> {
-        self.ancestors(self.class(class)?)
-            .find_map(|(owner, user)| {
-                let constant = owner.constants.iter().find(|c| *c.name == *name)?;
-                Some(Found::new(owner, user, constant, &constant.r#type))
-            })
+        self.lineage(self.class(class)?).find_map(|(owner, user)| {
+            let constant = owner.constants.iter().find(|c| *c.name == *name)?;
+            Some(Found::new(owner, user, constant, &constant.r#type))
+        })
     }
 
     /// `class` で `range` の場所に宣言したメソッド。
@@ -160,7 +159,7 @@ impl Index {
         if method.eq_ignore_ascii_case("__construct") || !can_be_narrowed(declared) {
             return None;
         }
-        let inherited = self.ancestors(class).skip(1).find_map(|(owner, user)| {
+        let inherited = self.lineage(class).skip(1).find_map(|(owner, user)| {
             let method = owner.methods.iter().find(|m| m.is_named(method))?;
             let mut parameters = method.parameters.iter();
             let parameter = parameters.find(|p| p.documented && *p.name == *parameter)?;
@@ -219,7 +218,7 @@ impl Index {
         searched.push(&class.name);
         let declared = T::find(self, class, name);
         let documented = self
-            .ancestors(class)
+            .lineage(class)
             .take_while(|(owner, _)| {
                 let declared = declared.as_ref();
                 declared.is_none_or(|found| !std::ptr::eq(found.owner, *owner))
@@ -245,7 +244,7 @@ impl Index {
             }
             (Some(found), _) | (None, Some(found)) => Some(found),
             (None, None) => {
-                let ancestors = self.ancestors(class);
+                let ancestors = self.lineage(class);
                 let docs = ancestors.filter_map(|(owner, _)| owner.documented.as_ref());
                 let mixins = docs.flat_map(|docs| &docs.mixins);
                 mixins
@@ -262,7 +261,7 @@ impl Index {
 
     /// `class` の親とインターフェースのうち、最も近い docblock の戻り値の型。
     fn inherited_return(&self, class: &Class, name: &str) -> Option<Type> {
-        self.ancestors(class).skip(1).find_map(|(owner, user)| {
+        self.lineage(class).skip(1).find_map(|(owner, user)| {
             let docs = owner.documented.iter().flat_map(|docs| &docs.methods);
             let documented = docs.filter(|method| method.returned.is_defined());
             let methods = owner.methods.iter().filter(|method| {
@@ -287,16 +286,13 @@ impl Index {
 
     fn is_subclass(&self, class: &str, parent: &str) -> bool {
         self.class(class).is_some_and(|class| {
-            let mut ancestors = self.ancestors(class);
+            let mut ancestors = self.lineage(class);
             ancestors.any(|(ancestor, _)| ancestor.name.eq_ignore_ascii_case(parent))
         })
     }
 
     /// 自身・トレイト・親・インターフェースの順の、クラスと、その中の `self` の指すクラス。
-    fn ancestors<'a>(
-        &'a self,
-        class: &'a Class,
-    ) -> impl Iterator<Item = (&'a Class, &'a Arc<str>)> {
+    fn lineage<'a>(&'a self, class: &'a Class) -> impl Iterator<Item = (&'a Class, &'a Arc<str>)> {
         let mut pending: Vec<(&Class, &Arc<str>)> = vec![(class, &class.name)];
         // 自分自身を継承する書きかけのコードで止まらないように、見たクラスを覚える。
         let mut seen: Vec<&str> = Vec::new();

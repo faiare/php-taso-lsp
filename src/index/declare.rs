@@ -8,14 +8,15 @@ use mago_syntax::comments::docblock::get_docblock_before_position;
 use mago_syntax::cst::{
     Argument, Call, ClassLikeMember, EnumCaseItem, Expression, FunctionCall,
     FunctionLikeParameterList, FunctionLikeReturnTypeHint, Hint, Identifier, IfBody, Literal,
-    LocalIdentifier, Method, Program, Property as PropertySyntax, PropertyItem, Statement,
-    TraitUse, TraitUseAdaptation, TraitUseMethodReference, TraitUseSpecification, Trivia,
+    LocalIdentifier, Method, Modifier, Program, Property as PropertySyntax, PropertyItem,
+    Statement, TraitUse, TraitUseAdaptation, TraitUseMethodReference, TraitUseSpecification,
+    Trivia,
 };
 
 use super::narrow::narrow;
 use super::{
     Class, ClassDocs, ClassKind, Constant, ConstantValue, FileSummary, Function, FunctionDocs,
-    Parameter, Property, Template, TraitAlias, local_names,
+    Parameter, Property, Template, TraitAlias, Words, local_names,
 };
 use crate::docblock::{Name, Tag, TagKind, TypeSyntax, tags};
 use crate::documented::{DocScope, LocalNames};
@@ -30,7 +31,10 @@ pub fn summarize(program: &Program) -> FileSummary {
     let mut collector = Collector {
         source: program.source_text,
         trivia: program.trivia.as_slice(),
-        summary: FileSummary::default(),
+        summary: FileSummary {
+            words: Words::of(program),
+            ..FileSummary::default()
+        },
     };
     collector.statements(program.statements.as_slice(), &mut Arc::default());
     collector.summary
@@ -212,6 +216,7 @@ impl<'a> Collector<'a> {
                 names: names.clone(),
             }),
             conditional: false,
+            private: false,
         }
     }
 
@@ -249,6 +254,7 @@ impl<'a> Collector<'a> {
             parameters: declared_parameters(parameters, names),
             returned: declared_type(hint.map(|hint| &hint.hint), names),
             documented: None,
+            private: false,
         };
         let Some(docblock) = self.docblock(node) else {
             return function;
@@ -352,6 +358,7 @@ impl<'a> Collector<'a> {
                         .constants
                         .extend(constant.items.iter().map(|item| Constant {
                             r#type: variable_type(&declared, docblock.as_ref(), "", scope),
+                            private: constant.modifiers.iter().any(Modifier::is_private),
                             ..self.constant(
                                 text(item.name.value),
                                 TextRange::of(&item.name),
@@ -375,17 +382,25 @@ impl<'a> Collector<'a> {
                         },
                         value: None,
                         conditional: false,
+                        private: false,
                     });
                 }
                 ClassLikeMember::Property(property) => {
-                    let (hint, items, hooked) = match property {
-                        PropertySyntax::Plain(property) => {
-                            (&property.hint, property.items.as_slice(), false)
-                        }
-                        PropertySyntax::Hooked(property) => {
-                            (&property.hint, std::slice::from_ref(&property.item), true)
-                        }
+                    let (modifiers, hint, items, hooked) = match property {
+                        PropertySyntax::Plain(property) => (
+                            &property.modifiers,
+                            &property.hint,
+                            property.items.as_slice(),
+                            false,
+                        ),
+                        PropertySyntax::Hooked(property) => (
+                            &property.modifiers,
+                            &property.hint,
+                            std::slice::from_ref(&property.item),
+                            true,
+                        ),
                     };
+                    let private = modifiers.iter().any(Modifier::is_private);
                     let declared = declared_type(hint.as_ref(), names);
                     let docblock = self.docblock(property);
                     class.properties.extend(items.iter().map(|item| {
@@ -399,11 +414,12 @@ impl<'a> Collector<'a> {
                             name: name.into(),
                             range: TextRange::of(variable),
                             hooked,
+                            private,
                         }
                     }));
                 }
                 ClassLikeMember::Method(method) => {
-                    let function = self.function(
+                    let mut function = self.function(
                         method,
                         &method.name,
                         method.return_type_hint.as_ref(),
@@ -411,6 +427,7 @@ impl<'a> Collector<'a> {
                         names,
                         &local,
                     );
+                    function.private = method.modifiers.iter().any(Modifier::is_private);
                     self.promoted(method, &function, scope, &mut class.properties);
                     class.methods.push(function);
                 }
@@ -442,6 +459,7 @@ impl<'a> Collector<'a> {
                 name: declared.name.clone(),
                 range: TextRange::of(&parameter.variable),
                 hooked: parameter.hooks.is_some(),
+                private: parameter.modifiers.iter().any(Modifier::is_private),
             });
         }
     }
@@ -611,6 +629,7 @@ fn class_docs(docblock: &Docblock, names: &NameScope) -> ClassDocs {
                 parameters: Vec::new(),
                 returned: known(returned.as_ref(), scope),
                 documented: None,
+                private: false,
             }),
             TagKind::Property {
                 r#type,
@@ -621,6 +640,7 @@ fn class_docs(docblock: &Docblock, names: &NameScope) -> ClassDocs {
                 r#type: known(r#type.as_ref(), scope),
                 // 読み書きは `__get` と `__set` を通る。
                 hooked: true,
+                private: false,
             }),
             _ => {}
         }

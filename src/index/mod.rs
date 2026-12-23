@@ -3,8 +3,10 @@
 //! 構文木は持たず、ファイルごとの要約（[`FileSummary`]）だけを残す。
 
 mod declare;
+mod hierarchy;
 mod members;
 mod narrow;
+mod words;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,15 +20,19 @@ use crate::parse::TextRange;
 use crate::types::Type;
 
 pub use declare::summarize;
+pub use hierarchy::Ancestors;
 pub use members::Found;
+pub use words::{Words, is_word_byte};
 
 /// 1 つのファイルの宣言。
 ///
-/// 保存できる（[`crate::stubs`]）。名前の範囲は、ソースと離れると意味がないので保存しない。
+/// 保存できる（[`crate::stubs`]）。名前の範囲と単語は、ソースと離れると意味がないので保存しない。
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct FileSummary {
     pub classes: Vec<Class>,
     pub functions: Vec<Function>,
+    #[serde(skip)]
+    pub words: Words,
     /// `const` と `define` の定数。
     pub constants: Vec<Constant>,
 }
@@ -137,6 +143,8 @@ pub struct Function {
     pub returned: Type,
     /// ないことが多いので、別に置く。
     pub documented: Option<Box<FunctionDocs>>,
+    /// `private` のメソッドか。
+    pub private: bool,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -158,6 +166,7 @@ pub struct Property {
     #[serde(skip)]
     pub range: TextRange,
     pub r#type: Type,
+    pub private: bool,
     /// 読み書きのときに動く処理（フック）がある。
     pub hooked: bool,
 }
@@ -171,6 +180,7 @@ pub struct Constant {
     pub range: TextRange,
     /// 書かれた型か、`case` の型。
     pub r#type: Type,
+    pub private: bool,
     /// `case` にはない。
     pub value: Option<ConstantValue>,
     /// `if` の中の宣言。別の値で宣言されていることがある。
@@ -198,6 +208,7 @@ pub struct Index {
     /// 小文字にした完全な名前から、宣言の場所（先に入れたものから）。
     classes: HashMap<Box<str>, Vec<Location>>,
     functions: HashMap<Box<str>, Vec<Location>>,
+    children: hierarchy::Children,
     constants: HashMap<Box<str>, Vec<Location>>,
     php: Arc<Php>,
 }
@@ -257,6 +268,7 @@ impl Index {
             let name = constant_key(&constant.name);
             add(&mut self.constants, name, Location { file, position });
         }
+        self.children.add(file, &summary);
         self.files[file] = Some((path, Arc::new(summary)));
     }
 
@@ -284,6 +296,7 @@ impl Index {
         for constant in &summary.constants {
             drop_file(&mut self.constants, &constant_key(&constant.name), file);
         }
+        self.children.forget(file, &summary);
     }
 
     #[must_use]
@@ -351,7 +364,7 @@ impl Index {
 }
 
 /// 名前空間だけ、大文字と小文字を区別しない。
-fn constant_key(name: &str) -> String {
+pub(crate) fn constant_key(name: &str) -> String {
     match name.rsplit_once('\\') {
         Some((namespace, name)) => format!("{}\\{name}", namespace.to_ascii_lowercase()),
         None => name.to_owned(),
@@ -479,6 +492,54 @@ mod tests {
         assert_eq!(&*index.property("C", "p").unwrap().owner.name, "T");
         assert_eq!(&*index.constant("C", "X").unwrap().owner.name, "J");
         assert!(index.constant("C", "x").is_none());
+    }
+
+    #[test]
+    fn relatives_follow_changes_of_files() {
+        let mut index = Index::default();
+        index.set(
+            "a.php".into(),
+            summary("<?php interface I {} trait T {} class P implements I {} class Loop extends Loop {}"),
+        );
+        index.set(
+            "b.php".into(),
+            summary("<?php class C extends p { use T; } class D extends C implements Gone {}"),
+        );
+        let descendants = |index: &Index, name: &str| {
+            let found = index.descendants(name);
+            let mut names: Vec<String> = found.iter().map(|(_, c)| c.name.to_string()).collect();
+            names.sort();
+            names.join(" ")
+        };
+        assert_eq!(descendants(&index, "i"), "C D P");
+        assert_eq!(descendants(&index, "T"), "C D");
+        assert_eq!(descendants(&index, "Loop"), "");
+
+        let ancestors = index.ancestors(index.class("D").unwrap());
+        let mut names: Vec<&str> = ancestors.classes.iter().map(|(_, c)| &*c.name).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["C", "I", "P", "T"]);
+        assert_eq!(ancestors.unknown, ["Gone"]);
+
+        index.set("b.php".into(), summary("<?php class D implements I {}"));
+        assert_eq!(descendants(&index, "I"), "D P");
+        index.remove(Path::new("a.php"));
+        assert_eq!(descendants(&index, "I"), "D");
+    }
+
+    #[test]
+    fn files_are_found_by_the_words_in_them() {
+        let mut index = Index::default();
+        index.set(
+            "a.php".into(),
+            summary("<?php /** @see Foo */ $a->makeSlug('x\\Bar', \"{$b->baz}\");"),
+        );
+        index.set("b.php".into(), summary("<?php makeSlugs();"));
+        let files = |word: &str| index.files_with(word).count();
+        for word in ["MAKESLUG", "foo", "bar", "baz", "a"] {
+            assert_eq!(files(word), 1, "{word}");
+        }
+        assert_eq!(files("slug"), 0);
     }
 
     #[test]

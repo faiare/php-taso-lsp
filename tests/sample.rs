@@ -15,66 +15,12 @@ use php_taso_lsp::parse::{TextRange, parse};
 use php_taso_lsp::project::{index_directory, php_files};
 use php_taso_lsp::types::Type;
 
+use annotations::{Annotation, SAMPLES, annotations};
+
+mod annotations;
+
 /// まだ直していない誤りと、その理由。直したら除く。
 const KNOWN_WRONG: [(&str, &str); 0] = [];
-
-/// サンプルの名前と、正解を読むディレクトリ。名前は、フレームワークの知識が要る印にも使う。
-const SAMPLES: [(&str, &[&str]); 2] = [
-    ("laravel", &["app", "bootstrap", "database", "routes"]),
-    ("symfony", &["config", "src"]),
-];
-
-struct Annotation<'a> {
-    line: usize,
-    /// 指している名前の位置。
-    start: usize,
-    kind: &'a str,
-    /// フレームワークの知識が要る。
-    framework: bool,
-    value: &'a str,
-}
-
-fn annotations<'a>(source: &'a str, sample: &str) -> Vec<Annotation<'a>> {
-    let mut found = Vec::new();
-    let (mut offset, mut code) = (0, 0);
-    for (index, line) in source.split('\n').enumerate() {
-        let start = offset;
-        offset += line.len() + 1;
-        let trimmed = line.trim_start();
-        let Some(comment) = trimmed.strip_prefix("//") else {
-            code = start;
-            continue;
-        };
-        let indent = line.len() - trimmed.len();
-        let marked = comment.trim_start();
-        let (column, text) = if let Some(text) = marked.strip_prefix("<- ") {
-            (indent, text)
-        } else if marked.starts_with('^') {
-            (
-                line.len() - marked.len(),
-                marked.trim_start_matches('^').trim_start(),
-            )
-        } else {
-            continue;
-        };
-        let (kind, value) = text.split_once(": ").unwrap_or((text, ""));
-        let (kind, framework) = match kind.split_once('(') {
-            Some((kind, tag)) => {
-                assert_eq!(tag.strip_suffix(')'), Some(sample), "{line}");
-                (kind, true)
-            }
-            None => (kind, false),
-        };
-        found.push(Annotation {
-            line: index + 1,
-            start: code + column,
-            kind,
-            framework,
-            value,
-        });
-    }
-    found
-}
 
 /// 名前の位置から、答え。
 #[derive(Default)]

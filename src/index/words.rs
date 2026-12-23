@@ -1,0 +1,51 @@
+//! ファイルに出てくる単語。名前を探すときに、読むファイルを絞る。
+
+use std::path::Path;
+
+use mago_syntax::cst::Program;
+
+use super::Index;
+
+/// 1 つのファイルの単語（識別子の形の並び）の要約値。小さい順で、重複はない。
+///
+/// 構文によらず、コメントと文字列の中も含む。大文字と小文字は区別しない。違う単語の要約値が重なると、
+/// 余分なファイルが候補に入るが、漏れることはない。
+#[derive(Debug, Default)]
+pub struct Words(Box<[u32]>);
+
+impl Words {
+    pub(super) fn of(program: &Program) -> Self {
+        let words = program
+            .source_text
+            .split(|byte| !is_word_byte(*byte))
+            .filter(|word| word.first().is_some_and(|first| !first.is_ascii_digit()));
+        let mut hashes: Vec<u32> = words.map(hash).collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        Self(hashes.into())
+    }
+}
+
+impl Index {
+    /// `word` が出てくるかもしれないファイル。`word` は、名前空間の区切りを含まない 1 つの単語。
+    pub fn files_with(&self, word: &str) -> impl Iterator<Item = &Path> {
+        let word = hash(word.as_bytes());
+        self.files.iter().flatten().filter_map(move |file| {
+            let (path, summary) = file;
+            summary.words.0.binary_search(&word).ok().map(|_| &**path)
+        })
+    }
+}
+
+/// PHP の識別子に使えるバイト。
+#[must_use]
+pub fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || !byte.is_ascii()
+}
+
+/// FNV-1a。
+fn hash(word: &[u8]) -> u32 {
+    word.iter().fold(0x811c_9dc5, |hash, byte| {
+        (hash ^ u32::from(byte.to_ascii_lowercase())).wrapping_mul(0x0100_0193)
+    })
+}
