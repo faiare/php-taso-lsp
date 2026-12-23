@@ -7,6 +7,7 @@ mod parser;
 
 use std::ops::Range;
 
+pub(crate) use parser::is_callable;
 pub use parser::tags;
 
 /// タグ 1 つ。

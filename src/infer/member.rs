@@ -114,9 +114,7 @@ impl Analyzer<'_> {
         });
         self.observer
             .reference(TextRange::of(name), symbol.as_ref());
-        found.map_or(Type::Missing, |found| {
-            bound(&found, &found.member.returned, r#static)
-        })
+        found.map_or(Type::Missing, |found| bound(&found, r#static))
     }
 
     fn property(&mut self, object: &Type, name: &str, range: TextRange) -> Type {
@@ -127,9 +125,7 @@ impl Analyzer<'_> {
             name: found.member.name.clone(),
         });
         self.observer.reference(range, symbol.as_ref());
-        found.map_or(Type::Missing, |found| {
-            bound(&found, &found.member.r#type, object)
-        })
+        found.map_or(Type::Missing, |found| bound(&found, object))
     }
 
     fn instance_property(&mut self, object: &Type, selector: &ClassLikeMemberSelector) -> Type {
@@ -205,9 +201,7 @@ impl Analyzer<'_> {
                 });
                 self.observer
                     .reference(TextRange::of(name), symbol.as_ref());
-                found.map_or(Type::Missing, |found| {
-                    bound(&found, &found.member.r#type, &class)
-                })
+                found.map_or(Type::Missing, |found| bound(&found, &class))
             }
         }
     }
@@ -221,10 +215,10 @@ fn receiver(object: &Type) -> Option<&str> {
     }
 }
 
-/// メンバーの型の `self` と `static` を、`object` から使ったときのものにする。
-fn bound<T>(found: &Found<T>, declared: &Type, object: &Type) -> Type {
+/// メンバーの型の `static` を、`object` から使ったときのものにする。
+fn bound<T>(found: &Found<T>, object: &Type) -> Type {
     let r#static = object.clone().strip_null();
-    declared.bind(&Type::class(found.user), &r#static)
+    found.r#type.bind(&Type::SelfClass, &r#static)
 }
 
 fn null_safe(object: &Type, returned: Type) -> Type {

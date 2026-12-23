@@ -58,6 +58,8 @@ pub enum Type {
     Nullable(Box<Type>),
     Union(Vec<Type>),
     Intersection(Vec<Type>),
+    /// docblock の型引数（`@template T` の `T`）。同じ名前のクラスとは別のもの。
+    Template(Arc<str>),
 }
 
 /// 空（`empty()`）かどうか。
@@ -530,6 +532,7 @@ impl fmt::Display for Type {
             Self::Nullable(inner) => write!(f, "?{inner}"),
             Self::Union(types) => write_joined(f, types, "|"),
             Self::Intersection(types) => write_joined(f, types, "&"),
+            Self::Template(name) => f.write_str(name),
         }
     }
 }
