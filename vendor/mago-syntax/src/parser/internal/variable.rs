@@ -11,6 +11,7 @@ use crate::cst::cst::LocalIdentifier;
 use crate::cst::cst::NestedVariable;
 use crate::cst::cst::Variable;
 use crate::error::ParseError;
+use crate::parser::MAX_RECURSION_DEPTH;
 use crate::parser::Parser;
 
 impl<'arena, A> Parser<'_, 'arena, A>
@@ -67,9 +68,15 @@ where
     }
 
     pub(crate) fn parse_nested_variable(&mut self) -> Result<NestedVariable<'arena>, ParseError> {
-        Ok(NestedVariable {
-            dollar: self.stream.eat_span(T!["$"])?,
-            variable: self.arena.alloc(self.parse_variable()?),
-        })
+        let dollar = self.stream.eat_span(T!["$"])?;
+        self.state.recursion_depth += 1;
+        let variable = if self.state.recursion_depth > MAX_RECURSION_DEPTH {
+            Err(ParseError::RecursionLimitExceeded(dollar))
+        } else {
+            self.parse_variable()
+        };
+        self.state.recursion_depth -= 1;
+
+        Ok(NestedVariable { dollar, variable: self.arena.alloc(variable?) })
     }
 }

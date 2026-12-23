@@ -38,6 +38,7 @@ use crate::cst::cst::UnaryPostfixOperator;
 use crate::cst::cst::UnaryPrefix;
 use crate::cst::cst::UnaryPrefixOperator;
 use crate::error::ParseError;
+use crate::parser::MAX_EXPRESSION_HEIGHT;
 use crate::parser::MAX_RECURSION_DEPTH;
 use crate::parser::Parser;
 use crate::token::Associativity;
@@ -140,7 +141,9 @@ where
             return Err(ParseError::RecursionLimitExceeded(span));
         }
 
+        let outer = std::mem::take(&mut self.state.expression_height);
         let result = self.parse_expression_with_precedence_inner(precedence);
+        self.state.expression_height = outer.max(self.state.expression_height.saturating_add(1));
         self.state.recursion_depth -= 1;
         result
     }
@@ -222,6 +225,15 @@ where
                 }
             } else {
                 break;
+            }
+
+            self.state.expression_height = self.state.expression_height.saturating_add(1);
+            if self.recovery_end.is_some() && self.state.expression_height > MAX_EXPRESSION_HEIGHT {
+                // 続きを読めるように、ここまでの部分だけを捨てる。
+                let span = left.span();
+                self.errors.push(ParseError::RecursionLimitExceeded(span));
+                left = self.arena.alloc(Expression::Error(span));
+                self.state.expression_height = 0;
             }
         }
 

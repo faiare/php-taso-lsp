@@ -25,11 +25,17 @@ use crate::types::Type;
 /// 中身の評価を重ねる深さ。スタックを使い切らないようにする。
 const MAX_DEPTH: usize = 16;
 
+/// 評価する式の数の上限の、ファイルの長さによらない分。使う定数の値の分も含む。
+const MIN_EVALUATIONS: usize = 100_000;
+
 pub(super) struct Deferred<'a> {
     bodies: HashMap<Symbol, Body<'a>>,
     /// 評価した結果。評価している途中のものは、分からないとする。
     known: RefCell<HashMap<Symbol, Type>>,
     depth: Cell<usize>,
+    /// まだ評価してよい式の数。代入先は 2 回評価するので、`$a[$a[$a[0]++]++]++` のような入れ子では、
+    /// 段数の指数の時間がかかる。
+    evaluations: Cell<usize>,
 }
 
 /// 戻り値の書かれていない関数。
@@ -53,9 +59,17 @@ impl<'a> Deferred<'a> {
             bodies: HashMap::new(),
             known: RefCell::default(),
             depth: Cell::default(),
+            evaluations: Cell::new(MIN_EVALUATIONS + program.source_text.len() * 8),
         };
         deferred.collect(program.statements.as_slice(), &mut Arc::default());
         deferred
+    }
+
+    /// 式を 1 つ評価してよいか。上限を超えたら、残りは分からないとする。
+    pub(super) fn may_evaluate(&self) -> bool {
+        let left = self.evaluations.get();
+        self.evaluations.set(left.saturating_sub(1));
+        left > 0
     }
 
     fn collect(&mut self, statements: &'a [Statement<'a>], names: &mut Arc<NameScope>) {

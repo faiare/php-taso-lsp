@@ -36,6 +36,9 @@ impl Analyzer<'_> {
 
     /// 評価だけをして、型は知らせない。
     pub(super) fn evaluate(&mut self, expression: &Expression) -> Type {
+        if !self.deferred.may_evaluate() {
+            return Type::Missing;
+        }
         let r#type = self.value_of(expression);
         if self.may_change_properties(expression) {
             self.forget_properties();

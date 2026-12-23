@@ -5,6 +5,7 @@ use crate::cst::cst::NullableHint;
 use crate::cst::cst::ParenthesizedHint;
 use crate::cst::cst::UnionHint;
 use crate::error::ParseError;
+use crate::parser::MAX_RECURSION_DEPTH;
 use crate::parser::Parser;
 use mago_allocator::prelude::*;
 
@@ -38,6 +39,17 @@ where
     }
 
     pub(crate) fn parse_type_hint(&mut self) -> Result<Hint<'arena>, ParseError> {
+        self.state.recursion_depth += 1;
+        let result = if self.state.recursion_depth > MAX_RECURSION_DEPTH {
+            Err(ParseError::RecursionLimitExceeded(self.empty_span()))
+        } else {
+            self.parse_type_hint_inner()
+        };
+        self.state.recursion_depth -= 1;
+        result
+    }
+
+    fn parse_type_hint_inner(&mut self) -> Result<Hint<'arena>, ParseError> {
         let token = self.stream.lookahead(0)?.ok_or_else(|| self.stream.unexpected(None, &[]))?;
 
         let hint = match &token.kind {
