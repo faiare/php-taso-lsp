@@ -8,16 +8,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use annotations::{Annotation, SAMPLES, annotations};
-use marked::{Marked, constant, method, parse_symbol, property, variable};
+use marked::{Marked, variable};
 use php_taso_lsp::infer::Symbol;
 use php_taso_lsp::parse::TextRange;
 use php_taso_lsp::project::{index_directory, php_files};
 use php_taso_lsp::references::{Location, Project, References, Stopped, find};
+use symbol::{constant, method, parse_symbol, property};
 
 #[path = "../annotations/mod.rs"]
 mod annotations;
 mod marked;
 mod rename;
+#[path = "../annotations/symbol.rs"]
+mod symbol;
 
 #[track_caller]
 fn check(symbol: &Symbol, files: &[(&str, &str)]) {
@@ -163,7 +166,7 @@ fn members_only_in_docblocks_are_uncertain() {
         ),
         (
             "b.php",
-            "<?php /** @method static void go() */ class Facade {} Facade::{?go?}();",
+            "<?php /** @method static void {?go?}() */ class Facade {} Facade::{?go?}();",
         ),
         (
             "c.php",
@@ -206,13 +209,99 @@ fn classes_are_found_wherever_they_are_written() {
             (
                 "b.php",
                 "<?php namespace M; use N\\‹Foo›; use N\\{‹Foo› as Bar, Other}; use N;
-                /** @param {?Foo?}[] $a a foo @see \\N\\{?Foo?} \\M\\Foo */
+                /** @param ‹Foo›[] $a a foo {?Foo?} @see \\N\\‹Foo› \\M\\Foo */
                 #[‹Foo›] class C extends ‹Foo› implements \\N\\‹Foo› { use N\\‹Foo›; }
                 ‹Bar›::X; ‹Foo›::class; $x instanceof ‹foo›; try {} catch (‹Foo› $e) {} Foo(); Foo; $x->Foo;
                 'N\\{?Foo?}'; \"N\\\\{?Foo?}\"; '\\\\N\\\\{?Foo?}'; 'N\\{?Foo?}::bar'; 'Foo';",
             ),
             ("c.php", "<?php namespace M; new Foo; new \\Foo; new namespace\\Foo;"),
         ],
+    );
+}
+
+#[test]
+fn classes_written_in_docblocks_are_found() {
+    let other = "<?php namespace M; use N\\‹Foo›; use N\\‹Foo› as Bar; use N\\Other;
+        /**
+         * @template T of ‹Foo›
+         * @template Foo2
+         * @extends Base<int, ‹Foo›>
+         * @method ‹Foo› make(‹Foo›|null $a, Other $b)
+         * @property-read array{a: ‹Foo›, b?: list<‹Bar›>} $all
+         * @mixin ‹Foo›
+         * @phpstan-type Alias callable(‹Foo›): ?‹Foo›
+         */
+        class C {
+            /** @var \\N\\‹Foo›::A|Foo2 {@see ‹Foo›::run()} {@link ‹Foo›} */
+            public $a;
+            /** @param class-string<‹Foo›> $a @return ($a is ‹Foo› ? ‹Foo› : int) @throws ‹Foo› {?Foo?} */
+            function f($a) { /** @var ‹Foo› $x */ $x = 1; }
+            /** @see Foo.php @see https://Foo @see Food foo */
+            public $b;
+        }";
+    check(
+        &Symbol::Class("N\\Foo".into()),
+        &[
+            ("a.php", "<?php namespace N; class «Foo» {}"),
+            (
+                "b.php",
+                &other
+                    .replace("@see Foo.php", "@see {?Foo?}.php")
+                    .replace("https://Foo", "https://{?Foo?}"),
+            ),
+            // 型引数と、ほかの名前空間のクラス。
+            (
+                "c.php",
+                "<?php namespace N; /** @template Bar */ class D { /** @return Bar */ function f() {} }",
+            ),
+            (
+                "d.php",
+                "<?php namespace M; /** @see Foo @var N\\Foo */ class E {}",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn members_written_in_docblocks_are_found() {
+    check(
+        &method("A", "run"),
+        &[
+            (
+                "a.php",
+                "<?php /** @see self::‹run›() @see {?run?}() run() */ class A { function «run»() {} /** @see static::‹run› @see run2() */ function a() {} }",
+            ),
+            (
+                "b.php",
+                "<?php /** @method A ‹run›() @see parent::‹run›() */ class B extends A {}
+                /** @see A::‹run›() @see B::‹run› @see A::$run Other::run() */ class Other { function run() {} /** @see run() */ public $x; }
+                /** @method A {?run?}() */ class Facade {}
+                /** @see Unknown::{?run?}() calls A::{?run?}() to run @see Both::run */ class X {}
+                class Both extends Other { const run = 1; }",
+            ),
+        ],
+    );
+    check(
+        &property("A", "x"),
+        &[(
+            "a.php",
+            "<?php class A { public $«x»; /** @see A::$‹x› A::{?x?} */ function x() {} }
+            /** @property int $‹x› @property-read int $y */ class B extends A {} /** @property A $x */ class C { public $x; }",
+        )],
+    );
+    check(
+        &constant("A", "ONE"),
+        &[(
+            "a.php",
+            "<?php class A { const «ONE» = 1; /** @var self::‹ONE›|A::ONE_*|B::ONE $a @see A::‹ONE› */ public $a; } class B { const ONE = 1; }",
+        )],
+    );
+    check(
+        &Symbol::Function("N\\foo".into()),
+        &[(
+            "a.php",
+            "<?php namespace N; function «foo»() {} /** @see {?foo?}() @see \\N\\{?foo?}() @see \\foo() */ class A {}",
+        )],
     );
 }
 
@@ -375,6 +464,23 @@ fn aliases_of_trait_methods_are_followed() {
     check(&method("I", "run"), &[("a.php", &files("run", "«run»"))]);
 }
 
+/// docblock の中の参照の正解。コメントには注釈を付けられないので、ここに並べる。
+const DOCBLOCKS: [(&str, &str, &str); 5] = [
+    ("app/Models/Post.php:34", "Comment", "App\\Models\\Comment"),
+    (
+        "src/Repository/BookRepository.php:11",
+        "Book>",
+        "App\\Entity\\Book",
+    ),
+    (
+        "src/Repository/BookRepository.php:21",
+        "Book",
+        "App\\Entity\\Book",
+    ),
+    ("src/Security/BookVoter.php:12", "Book", "App\\Entity\\Book"),
+    ("src/Service/Catalog.php:65", "Book", "App\\Entity\\Book"),
+];
+
 /// サンプルの 1 つの記号の正解。
 #[derive(Default)]
 struct Expected {
@@ -403,6 +509,23 @@ fn samples() {
             }
         }
         let mut symbols: BTreeMap<String, Expected> = BTreeMap::new();
+        for (at, name, symbol) in DOCBLOCKS {
+            let (file, line) = at.split_once(':').unwrap();
+            let path = root.join(file);
+            let Some(source) = sources.get(&path) else {
+                continue;
+            };
+            let line: usize = line.parse().unwrap();
+            let before: usize = source
+                .split_inclusive('\n')
+                .take(line - 1)
+                .map(str::len)
+                .sum();
+            let text = source[before..].lines().next().unwrap();
+            let start = before + text.find(name).unwrap_or_else(|| panic!("{at}"));
+            let expected = symbols.entry(symbol.to_owned()).or_default();
+            expected.references.insert(locate(&path, source, start));
+        }
         let mut variables: Vec<(PathBuf, usize, usize, BTreeSet<Location>)> = Vec::new();
         let mut elsewhere: BTreeSet<Location> = BTreeSet::new();
         for (path, source) in &sources {

@@ -180,8 +180,10 @@ src/Entity/Book.php:100 count def: Countable::count
 src/Entity/Book.php:16 BookRepository def: App\Repository\BookRepository
 src/Entity/Book.php:18 Book decl: App\Entity\Book
 src/Entity/Book.php:22 Labelled def: App\Entity\Concerns\Labelled
+src/Entity/Book.php:23 describe def: App\Entity\Concerns\Labelled::describe
 src/Entity/Book.php:24 Shelved def: App\Entity\Concerns\Shelved
 src/Entity/Book.php:26 Shelved def: App\Entity\Concerns\Shelved
+src/Entity/Book.php:27 describe def: App\Entity\Concerns\Shelved::describe
 src/Entity/Book.php:35 $title decl: App\Entity\Book::$title
 src/Entity/Book.php:40 $caption decl: App\Entity\Book::$caption
 src/Entity/Book.php:43 $shelf type: string
