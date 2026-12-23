@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use mago_syntax::cst::{
     ClassLikeMember, EnumCaseItem, FunctionLikeReturnTypeHint, Hint, Identifier, IfBody,
-    LocalIdentifier, Method, Program, Property as PropertySyntax, PropertyItem, Statement,
+    LocalIdentifier, Method, Modifier, Program, Property as PropertySyntax, PropertyItem,
+    Statement,
 };
 
-use super::{Class, ClassKind, Constant, FileSummary, Function, Property};
+use super::{Class, ClassKind, Constant, FileSummary, Function, Property, Words};
 use crate::hint::hint_type;
 use crate::names::{NameScope, text, variable_name};
 use crate::parse::TextRange;
@@ -16,7 +17,10 @@ use crate::types::Type;
 /// ファイルの宣言を集める。
 #[must_use]
 pub fn summarize(program: &Program) -> FileSummary {
-    let mut summary = FileSummary::default();
+    let mut summary = FileSummary {
+        words: Words::of(program),
+        ..FileSummary::default()
+    };
     statements(
         program.statements.as_slice(),
         &mut NameScope::default(),
@@ -53,6 +57,7 @@ fn declaration(statement: &Statement, names: &mut NameScope, summary: &mut FileS
                 name: names.qualify(&text(function.name.value)).into(),
                 range: TextRange::of(&function.name),
                 returned: returned(function.return_type_hint.as_ref(), names),
+                private: false,
             });
             return;
         }
@@ -151,6 +156,7 @@ fn class(
                         name: text(item.name.value).into(),
                         range: TextRange::of(&item.name),
                         r#type: r#type.clone(),
+                        private: constant.modifiers.iter().any(Modifier::is_private),
                     }));
             }
             ClassLikeMember::EnumCase(case) => {
@@ -162,15 +168,23 @@ fn class(
                     name: text(name.value).into(),
                     range: TextRange::of(name),
                     r#type: Type::SelfClass,
+                    private: false,
                 });
             }
             ClassLikeMember::Property(property) => {
-                let (hint, items) = match property {
-                    PropertySyntax::Plain(property) => (&property.hint, property.items.as_slice()),
-                    PropertySyntax::Hooked(property) => {
-                        (&property.hint, std::slice::from_ref(&property.item))
-                    }
+                let (modifiers, hint, items) = match property {
+                    PropertySyntax::Plain(property) => (
+                        &property.modifiers,
+                        &property.hint,
+                        property.items.as_slice(),
+                    ),
+                    PropertySyntax::Hooked(property) => (
+                        &property.modifiers,
+                        &property.hint,
+                        std::slice::from_ref(&property.item),
+                    ),
                 };
+                let private = modifiers.iter().any(Modifier::is_private);
                 let r#type = declared_type(hint.as_ref(), names);
                 class.properties.extend(items.iter().map(|item| {
                     let variable = match item {
@@ -181,6 +195,7 @@ fn class(
                         name: variable_name(variable).into(),
                         range: TextRange::of(variable),
                         r#type: r#type.clone(),
+                        private,
                     }
                 }));
             }
@@ -190,6 +205,7 @@ fn class(
                     name: text(method.name.value).into(),
                     range: TextRange::of(&method.name),
                     returned: returned(method.return_type_hint.as_ref(), names),
+                    private: method.modifiers.iter().any(Modifier::is_private),
                 });
             }
         }
@@ -206,5 +222,6 @@ fn promoted(method: &Method, names: &NameScope) -> impl Iterator<Item = Property
             name: variable_name(&parameter.variable).into(),
             range: TextRange::of(&parameter.variable),
             r#type: declared_type(parameter.hint.as_ref(), names),
+            private: parameter.modifiers.iter().any(Modifier::is_private),
         })
 }
