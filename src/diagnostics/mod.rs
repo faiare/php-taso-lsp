@@ -22,6 +22,9 @@ use crate::types::Type;
 use context::Context;
 pub use project::{is_checked, is_complete};
 
+/// ファイルの内容。読めなければ `None`。
+pub type Read<'a> = dyn Fn(&Path) -> Option<Vec<u8>> + 'a;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     pub range: TextRange,
@@ -44,12 +47,13 @@ pub enum Kind {
 
 /// `program` の誤りを、位置の順に並べる。
 ///
-/// `knows_every_name` は、動かすときに使える宣言がすべて索引にあるか（[`is_complete`]）。索引にない名前が
+/// `read` はファイルのいまの内容を返す。`knows_every_name` は、動かすときに使える宣言がすべて索引にあるか（[`is_complete`]）。索引にない名前が
 /// あるときだけ尋ねる。
 #[must_use]
 pub fn diagnose(
     program: &Program,
     index: &Index,
+    read: &Read,
     knows_every_name: &dyn Fn() -> bool,
 ) -> Vec<Diagnostic> {
     if program.has_errors() {
@@ -58,7 +62,7 @@ pub fn diagnose(
     }
     let mut missing = Missing::default();
     analyze(program, index, &mut missing);
-    let mut found = missing.certain(program, index, knows_every_name);
+    let mut found = missing.certain(program, index, read, knows_every_name);
     found.extend(imports::unused(program));
     found.sort_by_key(|diagnostic| diagnostic.range);
     found
@@ -111,6 +115,7 @@ impl Missing {
         &self,
         program: &Program,
         index: &Index,
+        read: &Read,
         knows_every_name: &dyn Fn() -> bool,
     ) -> Vec<Diagnostic> {
         let mut context = None;
@@ -125,7 +130,7 @@ impl Missing {
                 continue;
             };
             let context = context.get_or_insert_with(|| Context::of(program));
-            if wanted.names().any(|name| context.excuses(name)) {
+            if context.is_in_attribute(*range) || wanted.names().any(|name| context.excuses(name)) {
                 continue;
             }
             let is_certain = match wanted {
@@ -135,7 +140,7 @@ impl Missing {
                         && (*kind != MemberKind::Property
                             || !context.writes_unknown
                                 && !context.writes(name)
-                                && !members::may_be_created(index, object, name))
+                                && !members::may_be_created(index, read, object, name))
                 }
                 Wanted::Class(_) if context.is_optional(*range) => false,
                 Wanted::Function(_) | Wanted::Constant(_) if context.checks_functions => false,

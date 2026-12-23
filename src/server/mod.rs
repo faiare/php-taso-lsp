@@ -4,6 +4,7 @@
 //! 要求には、その時点の写し（[`Snapshot`]）を渡し、専用のスレッドで答えを作る。
 
 mod completion;
+mod diagnostics;
 mod php_files;
 mod pointed;
 mod position;
@@ -27,18 +28,19 @@ use lsp_types::notification::{
     DidOpenTextDocument, Exit, Initialized, Notification as _, Progress, ShowMessage,
 };
 use lsp_types::request::{
-    Completion, DocumentHighlightRequest, GotoDefinition, HoverRequest, Initialize,
-    PrepareRenameRequest, References, Rename, Request as _, ResolveCompletionItem, Shutdown,
-    SignatureHelpRequest, WorkDoneProgressCreate,
+    Completion, DocumentDiagnosticRequest, DocumentHighlightRequest, GotoDefinition, HoverRequest,
+    Initialize, PrepareRenameRequest, References, Rename, Request as _, ResolveCompletionItem,
+    Shutdown, SignatureHelpRequest, WorkDoneProgressCreate,
 };
 use lsp_types::{
-    CompletionOptions, HoverProviderCapability, InitializeParams, InitializeResult, MessageType,
-    NumberOrString, OneOf, Position, ProgressParams, ProgressParamsValue, RenameOptions,
-    ServerCapabilities, ServerInfo, ShowMessageParams, SignatureHelpOptions,
-    TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind,
-    TextDocumentSyncOptions, Uri, VersionedTextDocumentIdentifier, WorkDoneProgress,
-    WorkDoneProgressBegin, WorkDoneProgressCreateParams, WorkDoneProgressEnd,
-    WorkDoneProgressOptions, WorkDoneProgressReport,
+    CompletionOptions, DiagnosticOptions, DiagnosticServerCapabilities, HoverProviderCapability,
+    InitializeParams, InitializeResult, MessageType, NumberOrString, OneOf, Position,
+    ProgressParams, ProgressParamsValue, RenameOptions, ServerCapabilities, ServerInfo,
+    ShowMessageParams, SignatureHelpOptions, TextDocumentPositionParams,
+    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions, Uri,
+    VersionedTextDocumentIdentifier, WorkDoneProgress, WorkDoneProgressBegin,
+    WorkDoneProgressCreateParams, WorkDoneProgressEnd, WorkDoneProgressOptions,
+    WorkDoneProgressReport,
 };
 use mago_allocator::LocalArena;
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -299,6 +301,13 @@ impl Server {
                     trigger_characters: Some(characters(&["(", ","])),
                     ..SignatureHelpOptions::default()
                 }),
+                diagnostic_provider: Some(DiagnosticServerCapabilities::Options(
+                    DiagnosticOptions {
+                        // 宣言を直すと、それを使うファイルの誤りも変わる。
+                        inter_file_dependencies: true,
+                        ..DiagnosticOptions::default()
+                    },
+                )),
                 references_provider: Some(OneOf::Left(true)),
                 document_highlight_provider: Some(OneOf::Left(true)),
                 // 相手が使わないなら、`prepareRename` のことは書けない。
@@ -401,6 +410,17 @@ impl Server {
                         let kind = Kind::Resolve(Box::new(item));
                         self.start(id, kind, PathBuf::new(), Position::default());
                     }
+                    Err(error) => self.respond(id, Err(error)),
+                }
+                return;
+            }
+            DocumentDiagnosticRequest::METHOD => {
+                match params::<DocumentDiagnosticRequest>(request.params) {
+                    Ok(params) => match uri::to_path(&params.text_document.uri) {
+                        Some(path) => self.start(id, Kind::Diagnostics, path, Position::default()),
+                        // 保存していないファイルなど。`null` では応えられない。
+                        None => self.respond(id, Ok(diagnostics::full(&[]))),
+                    },
                     Err(error) => self.respond(id, Err(error)),
                 }
                 return;

@@ -48,6 +48,8 @@ pub(super) struct Context {
     imported: HashSet<String>,
     /// なくても動く所に書いた、クラスの名前の範囲と、`use` で付けたかもしれない名前。
     optional: Vec<(TextRange, Option<String>)>,
+    /// 属性。読まれるまで評価されないので、中の名前はなくても動く。
+    attributes: Vec<TextRange>,
     /// 持ち主の型が、推論したものとは違うことのあるメンバーの名前の始まり。
     uncertain: HashSet<u32>,
     /// 代入されるプロパティの名前。宣言がなくても、代入で作られる。
@@ -74,13 +76,19 @@ impl Context {
         self.excused.contains(&last) || self.checks_unknown && self.mentioned.contains(&last)
     }
 
+    pub(super) fn is_in_attribute(&self, range: TextRange) -> bool {
+        self.attributes
+            .iter()
+            .any(|around| contains(*around, range))
+    }
+
     /// `range` のクラスが、なくても動く所にあり、使うパッケージを入れていないだけかもしれないか。
     ///
     /// `use` も名前空間もない名前は、書き忘れなので当てはまらない。
     pub(super) fn is_optional(&self, range: TextRange) -> bool {
         let mut optional = self.optional.iter();
         optional.any(|(around, local)| {
-            let is_inside = around.start <= range.start && range.end <= around.end;
+            let is_inside = contains(*around, range);
             let is_local = local
                 .as_ref()
                 .is_some_and(|name| !self.imported.contains(name));
@@ -96,6 +104,10 @@ impl Context {
     pub(super) fn is_uncertain(&self, member: TextRange) -> bool {
         self.uncertain.contains(&member.start)
     }
+}
+
+fn contains(around: TextRange, range: TextRange) -> bool {
+    around.start <= range.start && range.end <= around.end
 }
 
 /// 名前空間を除いて、小文字にした名前。
@@ -163,11 +175,7 @@ impl Reader {
             Node::TryCatchClause(clause) => {
                 Node::Hint(&clause.hint).visit_children(|child| self.caught(child));
             }
-            // 付いた名前は、読まれるまで要らない。
-            Node::Attribute(attribute) => {
-                let range = TextRange::of(&attribute.name);
-                self.context.optional.push((range, None));
-            }
+            Node::AttributeList(list) => self.context.attributes.push(TextRange::of(list)),
             Node::Use(r#use) => {
                 let aliases = imports(r#use).into_iter();
                 let aliases = aliases.map(|import| import.alias.to_lowercase());

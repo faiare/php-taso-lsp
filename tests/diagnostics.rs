@@ -28,10 +28,14 @@ fn sample(name: &str) -> Index {
     index_directory(&root(name)).unwrap()
 }
 
+fn read(path: &Path) -> Option<Vec<u8>> {
+    fs::read(path).ok()
+}
+
 /// `source` の誤りの、種類と、その範囲のソース。
 fn found(index: &Index, source: &str) -> Vec<(Kind, String)> {
     let arena = LocalArena::new();
-    let found = diagnose(parse(&arena, source.as_bytes()), index, &|| true);
+    let found = diagnose(parse(&arena, source.as_bytes()), index, &read, &|| true);
     let found = found.into_iter().map(|diagnostic| {
         let range = diagnostic.range.start as usize..diagnostic.range.end as usize;
         (diagnostic.kind, source[range].to_owned())
@@ -72,7 +76,7 @@ fn message(source: &str, expected: &str) {
     let program = parse(&arena, source.as_bytes());
     let mut index = PHP.clone();
     index.set("a.php".into(), summarize(program));
-    let found = diagnose(program, &index, &|| true);
+    let found = diagnose(program, &index, &read, &|| true);
     let found: Vec<_> = found.iter().map(|d| d.message.as_str()).collect();
     assert_eq!(found, [expected], "{source}");
 }
@@ -129,7 +133,7 @@ fn names_that_may_exist_are_left_alone() {
     // 関数の中の宣言は、索引にない。
     silent("function f() { class Inner {} function inner() {} } new Inner; inner();");
     // 属性と docblock は、読まれるまで要らない。
-    silent("#[Gone] class A { /** @var Gone */ public $a; }");
+    silent("#[Gone(Lost::X, A::NO, new Other, HERE)] class A { /** @var Gone */ public $a; }");
     // なくても動く所では、パッケージを入れていないだけかもしれない。
     silent("use Lib\\Gone; try {} catch (Gone $e) {} $a instanceof Gone; $a = Gone::class;");
     check(
@@ -143,7 +147,7 @@ fn names_that_may_exist_are_left_alone() {
     let source = "<?php new Gone; gone(); echo GONE;";
     let arena = LocalArena::new();
     assert_eq!(
-        diagnose(parse(&arena, source.as_bytes()), &PHP, &|| false),
+        diagnose(parse(&arena, source.as_bytes()), &PHP, &read, &|| false),
         []
     );
 }
@@ -350,7 +354,7 @@ fn samples_have_no_errors() {
             checked += 1;
             let source = fs::read(&path).unwrap();
             let arena = LocalArena::new();
-            let found = diagnose(parse(&arena, &source), index, &|| true);
+            let found = diagnose(parse(&arena, &source), index, &read, &|| true);
             assert_eq!(found, [], "{path:?}");
         }
         assert!(checked > 20, "{name}: {checked}");

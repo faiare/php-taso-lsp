@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::pointed::{Pointed, declarations};
 use super::position::Encoding;
 use super::search::Search;
-use super::{completion, php_files, uri};
+use super::{completion, diagnostics, php_files, uri};
 use crate::index::{ClassKind, Found, Function, Index, summarize};
 use crate::infer::Symbol;
 use crate::parse::parse;
@@ -137,6 +137,8 @@ pub enum Kind {
         typed: Option<char>,
     },
     Signature,
+    /// ファイル全体の誤り。位置は使わない。
+    Diagnostics,
     /// 候補に説明を足す。位置は使わない。
     Resolve(Box<CompletionItem>),
 }
@@ -187,6 +189,10 @@ impl Query {
             let value = completion::resolve(snapshot, item, client.markdown);
             return Some(Ok(value.into()));
         }
+        if matches!(self.kind, Kind::Diagnostics) {
+            let report = diagnostics::report(snapshot, &self.path, client.encoding);
+            return Some(Ok(report.into()));
+        }
         let source = snapshot.source(&self.path);
         let text = source
             .as_deref()
@@ -229,7 +235,9 @@ impl Query {
             } => return into_answer(search(pointed).references(*include_declaration)),
             Kind::PrepareRename => return into_answer(search(pointed).prepare_rename()),
             Kind::Rename(new_name) => return search(pointed).rename(new_name),
-            Kind::Completion { .. } | Kind::Signature | Kind::Resolve(_) => Value::Null,
+            Kind::Completion { .. } | Kind::Signature | Kind::Diagnostics | Kind::Resolve(_) => {
+                Value::Null
+            }
         };
         Some(Ok(value.into()))
     }

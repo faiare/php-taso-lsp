@@ -1,0 +1,62 @@
+//! 診断への答え。誤りは [`crate::diagnostics`] が見つける。
+
+use std::borrow::Cow;
+use std::path::Path;
+
+use lsp_types::{Diagnostic, DiagnosticSeverity, DiagnosticTag, NumberOrString};
+use mago_allocator::LocalArena;
+use serde_json::{Value, json};
+
+use super::php_files;
+use super::position::Encoding;
+use super::query::Snapshot;
+use crate::diagnostics::{Kind, diagnose, is_checked, is_complete};
+use crate::parse::parse;
+
+/// ファイル `path` の誤りすべて。調べないファイルでは空。
+pub fn report(snapshot: &Snapshot, path: &Path, encoding: Encoding) -> Value {
+    let root = snapshot.root.as_deref();
+    if !is_checked(root, path) || php_files::contains(path) {
+        return full(&[]);
+    }
+    let Some(source) = snapshot.source(path) else {
+        return full(&[]);
+    };
+    let arena = LocalArena::new();
+    let program = parse(&arena, &source);
+    let read = |path: &Path| snapshot.source(path).map(Cow::into_owned);
+    let knows_every_name = || root.is_some_and(|root| is_complete(root, path));
+    let found = diagnose(program, &snapshot.index, &read, &knows_every_name);
+    let found = found.into_iter().map(|diagnostic| {
+        let (severity, code) = described(diagnostic.kind);
+        Diagnostic {
+            range: encoding.range(&source, diagnostic.range),
+            severity: Some(severity),
+            code: Some(NumberOrString::String(code.into())),
+            source: Some(env!("CARGO_PKG_NAME").into()),
+            message: diagnostic.message,
+            tags: (diagnostic.kind == Kind::UnusedImport).then(|| vec![DiagnosticTag::UNNECESSARY]),
+            ..Diagnostic::default()
+        }
+    });
+    full(&found.collect::<Vec<_>>())
+}
+
+/// 誤りの一覧の全体を渡す答え。
+pub fn full(items: &[Diagnostic]) -> Value {
+    json!({ "kind": "full", "items": items })
+}
+
+fn described(kind: Kind) -> (DiagnosticSeverity, &'static str) {
+    match kind {
+        Kind::Syntax => (DiagnosticSeverity::ERROR, "syntax"),
+        Kind::UndefinedClass => (DiagnosticSeverity::ERROR, "undefined-class"),
+        Kind::UndefinedFunction => (DiagnosticSeverity::ERROR, "undefined-function"),
+        Kind::UndefinedConstant => (DiagnosticSeverity::ERROR, "undefined-constant"),
+        Kind::UndefinedMethod => (DiagnosticSeverity::ERROR, "undefined-method"),
+        // PHP は警告だけを出して、`null` として動き続ける。
+        Kind::UndefinedProperty => (DiagnosticSeverity::WARNING, "undefined-property"),
+        Kind::UndefinedClassConstant => (DiagnosticSeverity::ERROR, "undefined-class-constant"),
+        Kind::UnusedImport => (DiagnosticSeverity::HINT, "unused-import"),
+    }
+}

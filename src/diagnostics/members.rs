@@ -4,12 +4,12 @@
 //!
 //! Phpactor は宣言された型だけで決めるが、実際の値は子クラスのことがある。子クラスにもないときだけ、ないとする。
 
-use std::fs;
 use std::path::Path;
 
 use foldhash::HashSet;
 use mago_allocator::LocalArena;
 
+use super::Read;
 use super::context::Context;
 use crate::index::{Class, ClassKind, Index, MemberKind};
 use crate::parse::parse;
@@ -108,7 +108,7 @@ fn class_name(object: &Type) -> Option<&str> {
 /// 宣言のないプロパティ `name` を、`object` に代入で作るコードがあるかもしれないか。
 ///
 /// 索引は代入を持たないので、ファイルを読んで確かめる。
-pub(super) fn may_be_created(index: &Index, object: &Type, name: &str) -> bool {
+pub(super) fn may_be_created(index: &Index, read: &Read, object: &Type, name: &str) -> bool {
     let Some(class) = class_name(object).and_then(|name| index.class(name)) else {
         return true;
     };
@@ -125,7 +125,7 @@ pub(super) fn may_be_created(index: &Index, object: &Type, name: &str) -> bool {
     }
     own.union(&writers).any(|path| {
         // 消えたファイルは、使われない。
-        fs::read(path).is_ok_and(|source| {
+        read(path).is_some_and(|source| {
             let context = Context::of(parse(&LocalArena::new(), &source));
             context.writes(name) || own.contains(path) && context.writes_unknown
         })
