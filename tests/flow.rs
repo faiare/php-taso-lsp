@@ -2,7 +2,7 @@
 
 use mago_allocator::LocalArena;
 use php_taso_lsp::index::{Index, summarize};
-use php_taso_lsp::infer::{Observer, analyze};
+use php_taso_lsp::infer::{Observer, Symbol, analyze};
 use php_taso_lsp::parse::{TextRange, parse};
 use php_taso_lsp::types::Type;
 
@@ -90,10 +90,10 @@ fn branches_are_joined() {
 
 #[test]
 fn values_changed_in_loops_are_not_literals() {
-    check("$i = 0; while ($x) { $i++; } show($i);", &["0|int"]);
+    check("$i = 0; while ($x) { $i++; } show($i);", &["int"]);
     check(
         "for ($i = 0, $s = ''; $i < 3; $i++) { $s .= 'a'; } show($s);",
-        &["\"\"|string"],
+        &["string"],
     );
 }
 
@@ -504,5 +504,276 @@ fn joining_an_unknown_value_is_unknown() {
         "function f($p) { $a = 0; if ($p) { $a = $p; } show($a);
              $b = 0; foreach ($p as $v) { $b += $v; } show($b); }",
         &["<missing>", "<missing>"],
+    );
+}
+
+const CLASSES: &str = "interface I {} class A { public ?B $b; function ok(): bool {} } class B extends A implements I {} class C {}";
+
+#[track_caller]
+fn check_classes(source: &str, expected: &[&str]) {
+    check(&format!("{CLASSES} {source}"), expected);
+}
+
+#[test]
+fn conditions_narrow_both_branches() {
+    check_classes(
+        "function f(A|C|null $a) {
+            if ($a instanceof B) { show($a); } elseif ($a === null) { show($a); } else { show($a); }
+            show($a);
+        }",
+        &["B", "null", "A|C", "A|C|null"],
+    );
+    check(
+        "function f(int|string|null $a, mixed $b) {
+            if (is_string($a)) { show($a); } else { show($a); }
+            if (!is_array($b)) { return; }
+            show($a, $b);
+        }",
+        &["string", "?int", "int|string|null", "array"],
+    );
+    check(
+        "function f(string|false $a) { if ($a === false) { show($a); return; } show($a); }",
+        &["false", "string"],
+    );
+    check(
+        "function f(string|false|null $a) { if ($a == null) { show($a); return; } show($a); }",
+        &["string|false|null", "string"],
+    );
+}
+
+#[test]
+fn every_kind_of_condition_narrows() {
+    check_classes(
+        "function f(?A $a, ?A $b, ?A $c, ?A $d) {
+            show($a ? $a : null, $a ?: 1, $a && show($a), $a === null || show($a));
+            show(match (true) { $a === null => show($a), default => show($a) });
+            while ($a === null) { show($a); $a = new A; }
+            assert($b !== null);
+            show($b);
+            if (!isset($c->b)) { return; }
+            show($c);
+            if (empty($d)) { return; }
+            show($d);
+        }",
+        &[
+            "A",
+            "A",
+            "?A",
+            "A|1",
+            "bool",
+            "bool",
+            "null",
+            "A",
+            "<missing>",
+            "null",
+            "A",
+            "A",
+            "A",
+        ],
+    );
+    check_classes(
+        "function f(?A $a, ?A $b) {
+            $a !== null || throw new E;
+            $b === null and exit;
+            show($a, $b);
+            if (($c = $a->b) === null) { return; }
+            show($c);
+        }",
+        &["A", "A", "B"],
+    );
+}
+
+#[test]
+fn only_conditions_that_must_hold_are_used() {
+    check_classes(
+        "function f(A|C $a, bool $x) {
+            if ($a instanceof A && $x) { return; }
+            show($a);
+            if ($a instanceof A || $x) { show($a); }
+        }",
+        &["C|A", "A|C"],
+    );
+    // 右辺がオブジェクトや数の範囲なら、等しくなくても型は除けない。
+    check_classes(
+        "function f(A|C $a, A $b, int $c, string $d) {
+            if ($a !== $b) { show($a); }
+            if ($a !== new A) { show($a); }
+            if ($c !== 1) { show($c); }
+            if (!is_numeric($d)) { show($d); }
+        }",
+        &["A|C", "A|C", "int", "string"],
+    );
+    // 真とみなされる値でも、`true` とは限らない。
+    check_classes(
+        "function f(?A $a) { match (true) { $a => 1, default => show($a) }; }",
+        &["?A"],
+    );
+    // 標準の関数と同じ名前の、別の関数。
+    check(
+        "namespace N; function is_string($a) {} function f(?int $a) { if (is_string($a)) { show($a); } }",
+        &["?int"],
+    );
+}
+
+/// 宣言と食い違う条件の中は、実行されないとは限らない（誤った宣言や、ループの 2 周目）。
+#[test]
+fn impossible_types_are_not_answered() {
+    check_classes(
+        "function f(A $a, array $list) {
+            if ($a) { show($a); } else { show($a); }
+            show($a);
+            if (!$a instanceof A) { show($a); }
+            if (is_array($a)) { show($a); }
+            $last = null;
+            foreach ($list as $item) {
+                if ($last !== null) { show($last); }
+                $last = new C;
+            }
+            show($last);
+        }",
+        &[
+            "A",
+            "<missing>",
+            "A",
+            "<missing>",
+            "array",
+            "<missing>",
+            "?C",
+        ],
+    );
+    check_classes(
+        "function f(A $a) { if ($a instanceof A || $a instanceof C) { show($a); } }",
+        &["A"],
+    );
+}
+
+#[test]
+fn leaving_a_loop_keeps_its_variables() {
+    check(
+        "$a = null; foreach ($x as $y) { if ($y) { $a = 'b'; break; } } show($a);",
+        &["?\"b\""],
+    );
+    check(
+        "$a = null; foreach ($x as $y) { switch ($y) { case 1: $a = 1; continue 2; default: $a = 'c'; break 2; } $a = 2; } show($a);",
+        &["null|1|\"c\""],
+    );
+    check(
+        "function f($x) { switch ($x) { case 1: $a = 1; break; default: return; } show($a); }",
+        &["1"],
+    );
+}
+
+#[test]
+fn narrowed_objects_keep_their_members() {
+    check_classes(
+        "interface J { function j(): int; }
+         function f(A $a, $u) {
+             if ($a instanceof J) { show($a, $a->ok(), $a->j()); }
+             if (!$a instanceof I) { $a = new B; }
+             show($a);
+             if ($u instanceof A) {}
+             show($u);
+         }",
+        // `A&I` か `B` のどちらか。`B` は `A&I` でもある。
+        &["A&J", "bool", "int", "A&I", "<missing>"],
+    );
+    check(
+        "function make(string $a): Unknown {}
+         function f(Other $a) { if (!$a instanceof Unknown) { $a = make($a); } show($a); }",
+        &["Unknown"],
+    );
+}
+
+#[test]
+fn narrowed_properties_last_until_other_code_runs() {
+    check_classes(
+        "class P { private ?A $a; function f() {
+            if (!$this->a instanceof B) { return; }
+            show($this->a);
+            $this->g();
+            show($this->a);
+            if ($this->a === null) { $this->a = new B; }
+            show($this->a);
+            if ($this->a === null) { return; }
+            show($this->a);
+            foreach ([1] as $x) { show($this->a); $this->g(); }
+            assert($this->a !== null);
+            show($this->a, fn () => show($this->a));
+        } function g() {} }",
+        // 代入した `B` も覚えるので、null のときに代入した後は `A`。
+        &["B", "?A", "A", "A", "?A", "?A", "A", "Closure()"],
+    );
+}
+
+/// メソッドを指す名前ごとに、宣言したクラス。
+struct Methods(Vec<Option<String>>);
+
+impl Observer for Methods {
+    fn reference(&mut self, _: TextRange, symbol: Option<&Symbol>) {
+        match symbol {
+            Some(Symbol::Method { class, .. }) => self.0.push(Some(class.to_string())),
+            Some(_) => {}
+            None => self.0.push(None),
+        }
+    }
+}
+
+/// 合併型のメンバーは、全員が同じ宣言に行き着くときだけ、指すものを答える。戻り値は、それぞれの
+/// `static` にしてから合わせる。
+#[test]
+fn members_of_a_union_point_to_one_declaration() {
+    let answer = |body: &str| {
+        let source = format!(
+            "class Base {{ function same(): static {{}} function own(): int {{}} }}
+             class Left extends Base {{ function own(): string {{}} function only(): int {{}} }}
+             class Right extends Base {{}}
+             function f(Left|Right $a, Left|Right|null $b, Left|Gone $c, Left|string $d) {{ {body}; }}"
+        );
+        let arena = LocalArena::new();
+        let source = format!("<?php {source}");
+        let program = parse(&arena, source.as_bytes());
+        let mut index = Index::default();
+        index.set("a.php".into(), summarize(program));
+        let mut methods = Methods(Vec::new());
+        analyze(program, &index, &mut methods);
+        methods.0.pop().flatten()
+    };
+    let base = Some("Base".to_owned());
+    assert_eq!(answer("$a->same()"), base);
+    assert_eq!(answer("$b->same()"), base);
+    assert_eq!(answer("$a->own()"), None);
+    assert_eq!(answer("$a->only()"), None);
+    assert_eq!(answer("$c->same()"), None);
+    assert_eq!(answer("$d->same()"), None);
+    check(
+        "class Base { function same(): static {} function own(): int {} }
+         class Left extends Base { function own(): string {} function only(): int {} }
+         class Right extends Base {}
+         function f(Left|Right $a, Left|Right|null $b, Left|Gone $c, Left|string $d) {
+             show($a->same(), $b->same(), $a->own(), $a->only(), $c->same(), $d->same()); }",
+        &[
+            "Left|Right",
+            "Left|Right",
+            "string|int",
+            "<missing>",
+            "<missing>",
+            "<missing>",
+        ],
+    );
+}
+
+#[test]
+fn conditions_do_not_narrow_what_changes_elsewhere() {
+    check(
+        "class A { private ?int $n; private ?int $m; function f(A $other) {
+            $this->n = 1; $this->m = 2; show($this->n);
+            $other->n = null; show($this->n);
+            if ($this->n !== null) { $r = &$this->n; $r = null; show($this->n); }
+        } }
+        function g(?int $x) { $f = function () use (&$x) { $x = null; };
+            if ($x !== null) { $f(); show($x); } }
+        final class B { function s($x) { switch ($x) { case 1: return 1; default: return 'a'; } } }
+        show((new B)->s(0));",
+        &["1", "?int", "?int", "?int", "1|\"a\""],
     );
 }

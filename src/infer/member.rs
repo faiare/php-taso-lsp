@@ -7,8 +7,8 @@ use mago_syntax::cst::{
     Expression, Identifier, Variable,
 };
 
-use super::callable::this_property;
-use super::{Analyzer, PROPERTY_PREFIX, Symbol};
+use super::narrow::PROPERTY;
+use super::{Analyzer, Symbol};
 use crate::index::{Class, ClassKind, Found, Parameter};
 use crate::names::{text, variable_name, written};
 use crate::parse::TextRange;
@@ -55,7 +55,7 @@ impl<'a> Analyzer<'a> {
                     self.arguments(&call.argument_list);
                     return self.invoke(&callee);
                 };
-                let arguments = self.arguments(&call.argument_list);
+                let arguments = self.function_arguments(call);
                 self.observer
                     .call(TextRange::of(call), &written(name), &arguments);
                 if written(name).eq_ignore_ascii_case("extract") {
@@ -210,9 +210,9 @@ impl<'a> Analyzer<'a> {
         self.property(object, &text(name.value), TextRange::of(name))
     }
 
-    /// `$this` のプロパティに入れた値の型を覚える。`key` は [`this_property`] の名前。
+    /// `$this` のプロパティに入れた値の型を覚える。`key` は [`super::narrow::property`] の名前。
     pub(super) fn assign_property(&mut self, key: String, value: &Type) {
-        let name = &key[PROPERTY_PREFIX.len()..];
+        let name = &key[PROPERTY.len()..];
         let this = self.scope.value("this");
         let found = this
             .class_name()
@@ -223,7 +223,10 @@ impl<'a> Analyzer<'a> {
                 let declared = bound(&found, &found.member.r#type, &this);
                 Some(value.stored_as(&declared)).filter(|stored| *stored != declared)
             }
-            _ => None,
+            Some(_) | None => {
+                self.forget_properties();
+                None
+            }
         };
         match stored {
             Some(stored) => self.scope.types.insert(key, stored),
@@ -252,15 +255,7 @@ impl<'a> Analyzer<'a> {
         match access {
             Access::Property(property) => {
                 let object = self.expression(property.object);
-                let declared = self.instance_property(&object, &property.property);
-                let stored = this_property(&Expression::Access(access.clone()))
-                    .filter(|key| self.scope.types.contains_key(key))
-                    .map_or(Type::Missing, |key| self.scope.value(&key));
-                if stored.is_defined() {
-                    stored
-                } else {
-                    declared
-                }
+                self.instance_property(&object, &property.property)
             }
             Access::NullSafeProperty(access) => {
                 let object = self.expression(access.object);

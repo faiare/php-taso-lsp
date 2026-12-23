@@ -70,6 +70,7 @@ app/Services/PostPublisher.php:33 $item def: @item
 app/Services/PostPublisher.php:34 $item type: App\Contracts\Publishable
 app/Services/PostPublisher.php:39 newsletter def: App\Services\PostPublisher::$newsletter
 app/Services/PostPublisher.php:40 publish def: App\Mail\Newsletter::publish
+app/Services/PostPublisher.php:43 $item type: App\Models\Post
 app/Services/PostPublisher.php:47 newsletter def: App\Services\PostPublisher::$newsletter
 app/Services/PostPublisher.php:48 summary def: App\Mail\Newsletter::summary
 app/Services/PostPublisher.php:57 publish maybe: App\Contracts\Publishable::publish
@@ -140,6 +141,7 @@ src/Controller/BookController.php:45 titled def: App\Repository\BookRepository::
 src/Controller/BookController.php:46 title def: App\Dto\BookInput::$title
 src/Controller/BookController.php:49 $book type: App\Entity\Book
 src/Controller/BookController.php:50 toBook def: App\Dto\BookInput::toBook
+src/Controller/BookController.php:56 $book type: App\Entity\Book
 src/Controller/BookController.php:57 present def: App\Controller\BookController::present
 src/Controller/BookController.php:58 HTTP_CREATED def: Symfony\Component\HttpFoundation\Response::HTTP_CREATED
 src/Controller/BookController.php:63 borrow decl: App\Controller\BookController::borrow
@@ -290,6 +292,7 @@ src/Repository/BookRepository.php:30 setMaxResults def: Doctrine\ORM\QueryBuilde
 src/Repository/BookRepository.php:33 andWhere def: Doctrine\ORM\QueryBuilder::andWhere
 src/Repository/BookRepository.php:34 setParameter def: Doctrine\ORM\QueryBuilder::setParameter
 src/Repository/BookRepository.php:35 $genre def: @genre
+src/Repository/BookRepository.php:36 $genre type: App\Enum\Genre
 src/Repository/BookRepository.php:40 getQuery def: Doctrine\ORM\QueryBuilder::getQuery
 src/Repository/BookRepository.php:41 getResult def: Doctrine\ORM\AbstractQuery::getResult
 src/Repository/BookRepository.php:46 Book def: App\Entity\Book
@@ -301,12 +304,17 @@ src/Security/BookVoter.php:21 BORROW def: App\Security\BookVoter::BORROW
 src/Security/BookVoter.php:22 Book def: App\Entity\Book
 src/Security/BookVoter.php:28 $user type: Symfony\Component\Security\Core\User\UserInterface|null
 src/Security/BookVoter.php:29 getUser def: Symfony\Component\Security\Core\Authentication\Token\TokenInterface::getUser
+src/Security/BookVoter.php:32 $user type: App\Entity\Member
+src/Security/BookVoter.php:33 currentLoan def: App\Entity\Member::currentLoan
 src/Security/BookVoter.php:6 Book def: App\Entity\Book
 src/Service/Catalog.php:102 $total def: @sum
 src/Service/Catalog.php:109 $item type: App\Contract\Describable&Countable
 src/Service/Catalog.php:110 count def: Countable::count
 src/Service/Catalog.php:113 $item def: @item
 src/Service/Catalog.php:114 describe def: App\Contract\Describable::describe
+src/Service/Catalog.php:121 $item type: App\Entity\Loan
+src/Service/Catalog.php:122 borrower def: App\Entity\Loan::$borrower
+src/Service/Catalog.php:123 email def: App\Entity\Member::$email
 src/Service/Catalog.php:125 $item type: App\Contract\Describable
 src/Service/Catalog.php:126 Book def: App\Entity\Book
 src/Service/Catalog.php:128 describe def: App\Contract\Describable::describe
@@ -326,6 +334,7 @@ src/Service/Catalog.php:49 exporter def: App\Service\Catalog::exporter
 src/Service/Catalog.php:52 $exporter type: App\Export\CsvExporter
 src/Service/Catalog.php:53 withHeader def: App\Export\Exporter::withHeader
 src/Service/Catalog.php:54 withSeparator def: App\Export\CsvExporter::withSeparator
+src/Service/Catalog.php:58 $exporter type: App\Export\Exporter
 src/Service/Catalog.php:59 export def: App\Export\Exporter::export
 src/Service/Catalog.php:60 onShelf def: App\Repository\BookRepository::onShelf
 src/Service/Catalog.php:61 pageSize def: App\Service\Catalog::$pageSize

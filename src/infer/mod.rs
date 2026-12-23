@@ -9,6 +9,7 @@ mod class_names;
 mod deferred;
 mod expression;
 mod member;
+mod narrow;
 mod observer;
 mod operator;
 mod outcome;
@@ -17,10 +18,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use mago_syntax::cst::{
-    Block, ClassLikeMember, DeclareBody, DirectVariable, EnumCaseItem, ForBody, ForeachBody,
-    ForeachTarget, Function, FunctionLikeParameterList, IfBody, MethodBody, Program, Property,
-    PropertyHookBody, PropertyHookConcreteBody, PropertyHookList, PropertyItem, Statement,
-    StaticItem, SwitchBody, SwitchCase, WhileBody,
+    Block, ClassLikeMember, DeclareBody, DirectVariable, EnumCaseItem, Expression, ForBody,
+    ForeachBody, ForeachTarget, Function, FunctionLikeParameterList, IfBody, MethodBody, Program,
+    Property, PropertyHookBody, PropertyHookConcreteBody, PropertyHookList, PropertyItem,
+    Statement, StaticItem, SwitchBody, SwitchCase, WhileBody,
 };
 
 use crate::hint::{hint_type, parameter_type};
@@ -30,19 +31,12 @@ use crate::parse::TextRange;
 use crate::types::Type;
 
 use deferred::Deferred;
+use narrow::known;
 pub use observer::{Observer, Symbol};
 use outcome::Outcome;
 
-/// 変数の名前（`$` は付けない）から型。
-///
-/// `$this` のプロパティに入れた値の型も、[`property_key`] の名前で持つ。なければ宣言の型。
+/// 変数の名前（`$` は付けない）から型。`$this` のプロパティの、分かっている型も入れる（[`narrow`]）。
 type Env = HashMap<String, Type>;
-
-const PROPERTY_PREFIX: &str = "this->";
-
-fn property_key(name: &str) -> String {
-    format!("{PROPERTY_PREFIX}{name}")
-}
 
 /// 1 つの関数の中の変数。
 #[derive(Clone, Default)]
@@ -71,14 +65,9 @@ impl Scope {
         );
     }
 
-    fn forget_properties(&mut self) {
-        self.types
-            .retain(|name, _| !name.starts_with(PROPERTY_PREFIX));
-    }
-
     /// 変数の値の型。
     fn value(&self, name: &str) -> Type {
-        let r#type = self.types.get(name).cloned().unwrap_or(Type::Missing);
+        let r#type = self.types.get(name).map_or(Type::Missing, known);
         match self.shared.get(name) {
             Some(shared) => Type::known_union([r#type, shared.clone()]),
             None => r#type,
@@ -111,6 +100,7 @@ pub fn analyze(program: &Program, index: &Index, observer: &mut dyn Observer) {
         scope: Scope::default(),
         loops: 0,
         outcome: Outcome::default(),
+        exits: Vec::new(),
     };
     analyzer.statements(program.statements.as_slice());
 }
@@ -127,6 +117,8 @@ struct Analyzer<'a> {
     loops: usize,
     /// 評価している関数が返すもの。
     outcome: Outcome,
+    /// 囲んでいるループと `switch` ごとの、`break` と `continue` で抜けたときの変数。
+    exits: Vec<Option<Env>>,
 }
 
 /// 文の後に、続きが実行されるか。
@@ -134,25 +126,6 @@ struct Analyzer<'a> {
 enum Flow {
     Next,
     Leaves,
-}
-
-/// 2 つの経路のどちらかを通った後の変数。
-fn join(mut left: Env, right: Env) -> Env {
-    // 片方でだけ入れたプロパティは、もう片方では宣言の型のまま。
-    left.retain(|name, _| !name.starts_with(PROPERTY_PREFIX) || right.contains_key(name));
-    for (name, r#type) in right {
-        match left.remove(&name) {
-            None if name.starts_with(PROPERTY_PREFIX) => {}
-            Some(before) if before != r#type => {
-                // 片方の経路で分からなければ、もう片方の型だけとは言えない。
-                left.insert(name, Type::known_union([before, r#type]));
-            }
-            _ => {
-                left.insert(name, r#type);
-            }
-        }
-    }
-    left
 }
 
 impl Analyzer<'_> {
@@ -217,7 +190,7 @@ impl Analyzer<'_> {
             Statement::If(r#if) => return self.r#if(&r#if.body, r#if.condition),
             Statement::Foreach(foreach) => {
                 let iterated = self.expression(foreach.expression);
-                self.repeat(|this| {
+                self.repeat(&[], |this| {
                     match &foreach.target {
                         ForeachTarget::Value(target) => {
                             this.assign(target.value, iterated.value_type());
@@ -232,7 +205,7 @@ impl Analyzer<'_> {
                         ForeachBody::ColonDelimited(body) => {
                             this.statements(body.statements.as_slice())
                         }
-                    };
+                    }
                 });
                 self.finish_references(foreach.expression, &foreach.target, &iterated);
             }
@@ -240,11 +213,9 @@ impl Analyzer<'_> {
                 for expression in &r#for.initializations {
                     self.expression(expression);
                 }
-                self.repeat(|this| {
-                    for expression in &r#for.conditions {
-                        this.expression(expression);
-                    }
-                    match &r#for.body {
+                let conditions: Vec<_> = r#for.conditions.iter().copied().collect();
+                self.repeat(&conditions, |this| {
+                    let flow = match &r#for.body {
                         ForBody::Statement(body) => this.statement(body),
                         ForBody::ColonDelimited(body) => {
                             this.statements(body.statements.as_slice())
@@ -253,20 +224,33 @@ impl Analyzer<'_> {
                     for expression in &r#for.increments {
                         this.expression(expression);
                     }
+                    flow
                 });
             }
-            Statement::While(r#while) => self.repeat(|this| {
-                this.expression(r#while.condition);
-                match &r#while.body {
+            Statement::While(r#while) => {
+                self.repeat(&[r#while.condition], |this| match &r#while.body {
                     WhileBody::Statement(body) => this.statement(body),
                     WhileBody::ColonDelimited(body) => this.statements(body.statements.as_slice()),
-                };
-            }),
+                });
+            }
             Statement::DoWhile(r#do) => {
+                self.forget_properties();
                 self.loops += 1;
-                self.statement(r#do.statement);
-                self.expression(r#do.condition);
+                self.exits.push(None);
+                let flow = self.statement(r#do.statement);
+                let left = self.exits.pop().flatten();
+                // `continue` の後は、条件を調べる。
+                let mut end = left.clone();
+                if flow == Flow::Next || end.is_none() {
+                    let types = std::mem::take(&mut self.scope.types);
+                    self.add_path(&mut end, types);
+                }
+                self.scope.types = end.unwrap_or_default();
+                let (_, outcomes) = self.condition(r#do.condition);
                 self.loops -= 1;
+                let mut after = left;
+                self.add_path(&mut after, outcomes.when_false);
+                self.scope.types = after.unwrap_or_default();
             }
             Statement::Switch(switch) => {
                 self.expression(switch.expression);
@@ -274,13 +258,13 @@ impl Analyzer<'_> {
                     SwitchBody::BraceDelimited(body) => body.cases.as_slice(),
                     SwitchBody::ColonDelimited(body) => body.cases.as_slice(),
                 };
-                self.switch(cases);
+                return self.switch(cases);
             }
             Statement::Try(r#try) => {
                 let before = self.scope.types.clone();
                 let mut flow = self.statements(r#try.block.statements.as_slice());
                 // 例外は、ブロックのどこからでも投げられうる。
-                let thrown = join(before, self.scope.types.clone());
+                let thrown = self.join(before, self.scope.types.clone());
                 for clause in &r#try.catch_clauses {
                     let after = std::mem::replace(&mut self.scope.types, thrown.clone());
                     if let Some(variable) = &clause.variable {
@@ -318,6 +302,7 @@ impl Analyzer<'_> {
                 for value in &unset.values {
                     self.unset(value);
                 }
+                self.forget_properties();
             }
             Statement::Declare(declare) => match &declare.body {
                 DeclareBody::Statement(body) => return self.statement(body),
@@ -325,28 +310,72 @@ impl Analyzer<'_> {
                     return self.statements(body.statements.as_slice());
                 }
             },
-            // `break` と `continue` の後の変数は、ループの前後を合わせるときに含める。
-            Statement::Break(_) | Statement::Continue(_) | Statement::Goto(_) => {}
+            Statement::Break(r#break) => return self.exit(r#break.level),
+            Statement::Continue(r#continue) => return self.exit(r#continue.level),
             Statement::HaltCompiler(_) => return Flow::Leaves,
             _ => {}
         }
         Flow::Next
     }
 
-    /// 0 回以上くり返す。
-    fn repeat(&mut self, body: impl FnOnce(&mut Self)) {
+    /// `conditions` の最後が真の間、0 回以上くり返す。
+    fn repeat(&mut self, conditions: &[&Expression], body: impl FnOnce(&mut Self) -> Flow) {
+        // 前の回に変わっていることがある。
+        self.forget_properties();
         let before = self.scope.types.clone();
         self.loops += 1;
-        body(self);
+        self.exits.push(None);
+        let mut after = match conditions.split_last() {
+            Some((last, others)) => {
+                for condition in others {
+                    self.expression(condition);
+                }
+                let (_, outcomes) = self.condition(last);
+                self.scope.types = outcomes.when_true;
+                Some(outcomes.when_false)
+            }
+            None => Some(before.clone()),
+        };
+        if body(self) == Flow::Next {
+            let end = std::mem::take(&mut self.scope.types);
+            self.add_path(&mut after, end);
+        }
+        if let Some(left) = self.exits.pop().flatten() {
+            self.add_path(&mut after, left);
+        }
         self.loops -= 1;
-        self.scope.types = join(before, std::mem::take(&mut self.scope.types));
+        self.scope.types = after.unwrap_or_default();
+        self.settle(&before);
+    }
+
+    /// `break` か `continue` で、囲んでいるループか `switch` を抜ける。
+    fn exit(&mut self, level: Option<&Expression>) -> Flow {
+        let level = match level.map(|level| self.expression(level)) {
+            Some(Type::IntLiteral { value, .. }) => usize::try_from(value).unwrap_or(1).max(1),
+            _ => 1,
+        };
+        if let Some(position) = self.exits.len().checked_sub(level) {
+            let mut left = self.exits[position].take();
+            self.add_path(&mut left, self.scope.types.clone());
+            self.exits[position] = left;
+        }
+        Flow::Leaves
+    }
+
+    /// 続きに合わさる経路を加える。
+    fn add_path(&self, paths: &mut Option<Env>, path: Env) {
+        *paths = Some(match paths.take() {
+            Some(paths) => self.join(paths, path),
+            None => path,
+        });
     }
 
     /// いまの経路に、もう 1 つの経路（`other`）を合わせる。続きのない経路は含めない。
     fn merge(&mut self, other: Env, other_flow: Flow, flow: Flow) -> Flow {
         match (other_flow, flow) {
             (Flow::Next, Flow::Next) => {
-                self.scope.types = join(other, std::mem::take(&mut self.scope.types));
+                let types = std::mem::take(&mut self.scope.types);
+                self.scope.types = self.join(other, types);
                 Flow::Next
             }
             (Flow::Next, Flow::Leaves) => {
@@ -357,8 +386,7 @@ impl Analyzer<'_> {
         }
     }
 
-    fn r#if(&mut self, body: &IfBody, condition: &mago_syntax::cst::Expression) -> Flow {
-        use mago_syntax::cst::Expression;
+    fn r#if(&mut self, body: &IfBody, condition: &Expression) -> Flow {
         type Branch<'a> = (Option<&'a Expression<'a>>, &'a [Statement<'a>]);
 
         let mut branches: Vec<Branch> = Vec::new();
@@ -388,56 +416,80 @@ impl Analyzer<'_> {
             }
         };
 
-        // 条件を順に調べ、どれにも入らなかったときの変数。
-        let mut skipped = std::mem::take(&mut self.scope.types);
-        let mut joined: Option<Env> = None;
+        let before = self.scope.types.clone();
+        let mut after = None;
+        let mut paths = usize::from(!has_else);
         for (condition, statements) in branches {
-            self.scope.types = skipped;
-            if let Some(condition) = condition {
-                self.expression(condition);
-            }
-            skipped = self.scope.types.clone();
-            if self.statements(statements) == Flow::Next {
-                let after = std::mem::take(&mut self.scope.types);
-                joined = Some(match joined {
-                    Some(joined) => join(joined, after),
-                    None => after,
-                });
-            }
-        }
-        match (joined, has_else) {
-            (Some(joined), true) => self.scope.types = joined,
-            (Some(joined), false) => self.scope.types = join(skipped, joined),
-            (None, false) => self.scope.types = skipped,
-            (None, true) => {
-                self.scope.types = skipped;
-                return Flow::Leaves;
+            // 条件を順に調べ、ここまでのどれにも入らなかったときの変数。
+            let skipped = condition.map(|condition| {
+                let (_, outcomes) = self.condition(condition);
+                self.scope.types = outcomes.when_true;
+                outcomes.when_false
+            });
+            let flow = self.statements(statements);
+            let end = std::mem::replace(&mut self.scope.types, skipped.unwrap_or_default());
+            if flow == Flow::Next {
+                paths += 1;
+                self.add_path(&mut after, end);
             }
         }
-        Flow::Next
+        if !has_else {
+            let skipped = std::mem::take(&mut self.scope.types);
+            after = Some(match after {
+                Some(after) => self.join(skipped, after),
+                None => skipped,
+            });
+        }
+        let flow = if after.is_some() {
+            Flow::Next
+        } else {
+            Flow::Leaves
+        };
+        self.scope.types = after.unwrap_or_else(|| before.clone());
+        if paths > 1 {
+            self.settle(&before);
+        }
+        flow
     }
 
-    fn switch(&mut self, cases: &[SwitchCase]) {
+    fn switch(&mut self, cases: &[SwitchCase]) -> Flow {
         let before = self.scope.types.clone();
-        let mut after = before.clone();
+        self.exits.push(None);
+        let mut flow = Flow::Leaves;
+        let mut has_default = false;
         for case in cases {
-            let statements = match case {
+            // `break` がなければ、次の `case` に続く。
+            let previous = std::mem::replace(&mut self.scope.types, before.clone());
+            if flow == Flow::Next {
+                self.scope.types = self.join(before.clone(), previous);
+            }
+            flow = match case {
                 SwitchCase::Expression(case) => {
                     self.expression(case.expression);
-                    case.statements.as_slice()
+                    self.statements(case.statements.as_slice())
                 }
-                SwitchCase::Default(case) => case.statements.as_slice(),
+                SwitchCase::Default(case) => {
+                    has_default = true;
+                    self.statements(case.statements.as_slice())
+                }
             };
-            let flow = self.statements(statements);
-            if flow == Flow::Next {
-                after = join(after, self.scope.types.clone());
-                // `break` がなければ、次の `case` に続く。
-                self.scope.types = join(before.clone(), std::mem::take(&mut self.scope.types));
-            } else {
-                self.scope.types = before.clone();
-            }
         }
-        self.scope.types = after;
+        let mut after = (!has_default).then(|| before.clone());
+        if let Some(left) = self.exits.pop().flatten() {
+            self.add_path(&mut after, left);
+        }
+        if flow == Flow::Next {
+            let last = std::mem::take(&mut self.scope.types);
+            self.add_path(&mut after, last);
+        }
+        let flow = if after.is_some() {
+            Flow::Next
+        } else {
+            Flow::Leaves
+        };
+        self.scope.types = after.unwrap_or_else(|| before.clone());
+        self.settle(&before);
+        flow
     }
 
     fn function(&mut self, function: &Function) {
@@ -532,9 +584,11 @@ impl Analyzer<'_> {
     fn isolated<T>(&mut self, scope: Scope, evaluate: impl FnOnce(&mut Self) -> T) -> T {
         let outer = std::mem::replace(&mut self.scope, scope);
         let loops = std::mem::take(&mut self.loops);
+        let exits = std::mem::take(&mut self.exits);
         let outcome = std::mem::take(&mut self.outcome);
         let result = evaluate(self);
         self.outcome = outcome;
+        self.exits = exits;
         self.loops = loops;
         self.scope = outer;
         result

@@ -31,7 +31,17 @@ pub fn hint_type(hint: &Hint, names: &NameScope) -> Type {
         Hint::Identifier(name) => Type::class(&names.class(name)),
         Hint::Parenthesized(inner) => of(inner.hint),
         Hint::Nullable(inner) => Type::Nullable(Box::new(of(inner.hint))),
-        Hint::Union(hint) => Type::union([of(hint.left), of(hint.right)]).reduce(),
+        Hint::Union(_) => {
+            // 右の 2 つを先にまとめると、`null` の順が変わる。
+            let mut types = Vec::new();
+            let mut rest = hint;
+            while let Hint::Union(union) = rest {
+                types.push(of(union.left));
+                rest = union.right;
+            }
+            types.push(of(rest));
+            Type::union(types).reduce()
+        }
         Hint::Intersection(hint) => Type::intersection([of(hint.left), of(hint.right)]).reduce(),
         Hint::Null(_) => Type::Null,
         Hint::True(_) => Type::BoolLiteral(true),

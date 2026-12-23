@@ -167,6 +167,7 @@ impl Analyzer<'_> {
                 scope: Scope::default(),
                 loops: 0,
                 outcome: Outcome::default(),
+                exits: Vec::new(),
             };
             if !body.is_static {
                 analyzer.scope = analyzer.instance_scope();
@@ -233,6 +234,7 @@ impl Analyzer<'_> {
             scope: Scope::default(),
             loops: 0,
             outcome: Outcome::default(),
+            exits: Vec::new(),
         };
         expression.map_or(Type::Missing, |expression| analyzer.expression(expression))
     }

@@ -8,6 +8,7 @@ use mago_syntax::cst::{
 };
 
 use super::member::Member;
+use super::narrow::property;
 use super::{Analyzer, Scope};
 use crate::hint::hint_type;
 use crate::index::Parameter;
@@ -64,12 +65,12 @@ impl Analyzer<'_> {
 
     pub(super) fn arrow_function(&mut self, function: &ArrowFunction) -> Type {
         let mut scope = self.scope.clone();
-        // 呼ばれるまでに、プロパティは変わっていることがある。
-        scope.forget_properties();
         if function.r#static.is_some() {
             scope.types.remove("this");
         }
         let (parameters, returned) = self.isolated(scope, |this| {
+            // 呼ばれるまでに、プロパティは変わっていることがある。
+            this.forget_properties();
             let parameters = this.parameters(&function.parameter_list);
             (parameters, this.expression(function.expression))
         });
@@ -220,8 +221,8 @@ impl Analyzer<'_> {
             }
             Expression::ArrayAccess(access) => self.share_reference(access.array),
             Expression::ArrayAppend(append) => self.share_reference(append.array),
-            Expression::Access(_) => {
-                if let Some(key) = this_property(target) {
+            Expression::Access(access) => {
+                if let Some(key) = property(access) {
                     self.scope.share(&key, Type::Missing);
                 }
             }
@@ -239,20 +240,4 @@ pub(super) fn referenced<'a>(expression: &Expression<'a>) -> Option<&'a Expressi
         }) => Some(operand),
         _ => None,
     }
-}
-
-/// `$this->name` なら、その値を持つ名前。
-pub(super) fn this_property(expression: &Expression) -> Option<String> {
-    use mago_syntax::cst::{Access, ClassLikeMemberSelector};
-
-    let Expression::Access(Access::Property(access)) = expression else {
-        return None;
-    };
-    let Expression::Variable(Variable::Direct(object)) = access.object else {
-        return None;
-    };
-    let ClassLikeMemberSelector::Identifier(name) = &access.property else {
-        return None;
-    };
-    (variable_name(object) == "this").then(|| super::property_key(&text(name.value)))
 }

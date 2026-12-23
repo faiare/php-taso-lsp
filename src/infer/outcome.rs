@@ -2,7 +2,7 @@
 
 //! 関数の中身から分かる戻り値。
 
-use mago_syntax::cst::{Expression, IfBody, Literal, Statement, SwitchBody, SwitchCase};
+use mago_syntax::cst::{Expression, IfBody, Literal, Statement};
 
 use super::Flow;
 use crate::types::Type;
@@ -83,7 +83,7 @@ fn returned(mut types: Vec<Type>, flow: Flow, body: &[Statement]) -> Type {
 
 /// 最後まで進んだように見えても、実際には必ず途中で抜けるかもしれない文。
 ///
-/// `while (true)` や、すべての `case` で抜ける `switch` の、続きの有無までは調べていない。
+/// `while (true)` などのループの、続きの有無までは調べていない。
 fn may_not_finish(statements: &[Statement]) -> bool {
     let one = |statement: &Statement| may_not_finish(std::slice::from_ref(statement));
     match statements.last() {
@@ -92,15 +92,6 @@ fn may_not_finish(statements: &[Statement]) -> bool {
         Some(Statement::For(r#for)) => r#for.conditions.is_empty(),
         Some(Statement::While(r#while)) => {
             matches!(r#while.condition, Expression::Literal(Literal::True(_)))
-        }
-        Some(Statement::Switch(switch)) => {
-            let cases = match &switch.body {
-                SwitchBody::BraceDelimited(body) => body.cases.as_slice(),
-                SwitchBody::ColonDelimited(body) => body.cases.as_slice(),
-            };
-            cases
-                .iter()
-                .any(|case| matches!(case, SwitchCase::Default(_)))
         }
         Some(Statement::If(r#if)) => match &r#if.body {
             IfBody::Statement(body) => {
