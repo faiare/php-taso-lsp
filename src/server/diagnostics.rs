@@ -8,13 +8,12 @@ use mago_allocator::LocalArena;
 use serde_json::{Value, json};
 
 use super::php_files;
-use super::position::Encoding;
-use super::query::Snapshot;
+use super::query::{Client, Snapshot};
 use crate::diagnostics::{Kind, diagnose, is_checked, is_complete};
 use crate::parse::parse;
 
 /// ファイル `path` の誤りすべて。調べないファイルでは空。
-pub fn report(snapshot: &Snapshot, path: &Path, encoding: Encoding) -> Value {
+pub fn report(snapshot: &Snapshot, path: &Path, client: Client) -> Value {
     let root = snapshot.root.as_deref();
     if !is_checked(root, path) || php_files::contains(path) {
         return full(&[]);
@@ -30,12 +29,13 @@ pub fn report(snapshot: &Snapshot, path: &Path, encoding: Encoding) -> Value {
     let found = found.into_iter().map(|diagnostic| {
         let (severity, code) = described(diagnostic.kind);
         Diagnostic {
-            range: encoding.range(&source, diagnostic.range),
+            range: client.encoding.range(&source, diagnostic.range),
             severity: Some(severity),
             code: Some(NumberOrString::String(code.into())),
             source: Some(env!("CARGO_PKG_NAME").into()),
             message: diagnostic.message,
-            tags: (diagnostic.kind == Kind::UnusedImport).then(|| vec![DiagnosticTag::UNNECESSARY]),
+            tags: (client.unnecessary_tag && diagnostic.kind == Kind::UnusedImport)
+                .then(|| vec![DiagnosticTag::UNNECESSARY]),
             ..Diagnostic::default()
         }
     });

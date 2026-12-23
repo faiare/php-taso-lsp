@@ -151,10 +151,10 @@ fn serve(
     incoming: &Receiver<Event>,
     outgoing: Sender<Message>,
 ) -> io::Result<ExitCode> {
-    let Some((id, params, refreshes)) = await_initialize(incoming, &outgoing) else {
+    let Some((id, params, declared)) = await_initialize(incoming, &outgoing) else {
         return Ok(ExitCode::FAILURE);
     };
-    let mut server = Server::new(&params, refreshes, events, outgoing)?;
+    let mut server = Server::new(&params, &declared, events, outgoing)?;
     let result = serde_json::to_value(server.initialize_result())?;
     server.respond(id, Ok(result));
     server.start_indexing();
@@ -166,19 +166,19 @@ fn serve(
     Ok(ExitCode::FAILURE)
 }
 
-/// `initialize` を待つ。その前に終わったら `None`。診断を尋ね直すように頼めるかも返す。
+/// `initialize` を待つ。その前に終わったら `None`。
+///
+/// 相手の宣言した機能を、届いたままの形でも返す。`lsp-types` は 3.17 までなので、読めない項目がある。
 fn await_initialize(
     incoming: &Receiver<Event>,
     outgoing: &Sender<Message>,
-) -> Option<(RequestId, InitializeParams, bool)> {
+) -> Option<(RequestId, InitializeParams, Value)> {
     for event in incoming {
         let (id, code, message) = match event {
             Event::Message(Message::Request(request)) if request.method == Initialize::METHOD => {
-                // `lsp-types` は、仕様の `diagnostics` を `diagnostic` という名前で読む。
-                let workspace = &request.params["capabilities"]["workspace"];
-                let refreshes = workspace["diagnostics"]["refreshSupport"] == true;
+                let declared = request.params["capabilities"].clone();
                 match serde_json::from_value(request.params) {
-                    Ok(params) => return Some((request.id, params, refreshes)),
+                    Ok(params) => return Some((request.id, params, declared)),
                     Err(error) => (request.id, ErrorCode::InvalidParams, error.to_string()),
                 }
             }
@@ -278,15 +278,17 @@ struct Server {
 impl Server {
     fn new(
         params: &InitializeParams,
-        refreshes: bool,
+        declared: &Value,
         events: Sender<Event>,
         outgoing: Sender<Message>,
     ) -> io::Result<Self> {
+        // `lsp-types` は、仕様の `diagnostics` を `diagnostic` という名前で読む。
+        let refreshes = declared["workspace"]["diagnostics"]["refreshSupport"] == true;
         let window = params.capabilities.window.as_ref();
         let workspace = params.capabilities.workspace.as_ref();
         let watched = workspace.and_then(|workspace| workspace.did_change_watched_files.as_ref());
         Ok(Self {
-            client: Client::new(&params.capabilities),
+            client: Client::new(&params.capabilities, declared),
             events,
             outgoing,
             responders: pool("responder", RESPONDERS)?,

@@ -21,7 +21,8 @@ use crate::types::Type;
 
 /// `text` の `offset` の候補。説明は、選ばれたものだけを [`resolve`] で足す。
 ///
-/// メソッドと関数の署名は、`detail` を後から受け取れない相手には、最初から付ける。
+/// メソッドと関数の署名は、`detail` を後から受け取ると宣言していない相手には、最初から付ける。
+/// ほかのものの `detail` も、後から受け取れない相手には、最初から付ける。
 ///
 /// `typed` は、打って補完を始めた文字。
 pub fn items(
@@ -64,16 +65,22 @@ pub fn items(
     let detail = |item: &mut Item| {
         let is_called = matches!(item.kind, ItemKind::Method | ItemKind::Function);
         let symbol = item.symbol.as_ref();
-        let symbol = symbol.filter(|_| is_called && !client.resolves_detail);
-        let written = symbol.and_then(|symbol| {
-            let (line, _) = call(index, &declared(index, symbol)?, item.supplied)?;
-            Some(line)
-        });
-        written.or(item.detail.take())
+        let is_needed = if is_called {
+            !client.resolves_detail
+        } else {
+            !client.accepts_late_detail
+        };
+        let symbol = symbol.filter(|_| is_needed);
+        let symbol = symbol.and_then(|symbol| declared(index, symbol));
+        let before = item.detail.take();
+        match symbol {
+            Some(symbol) => detailed(index, &symbol, item.supplied, before),
+            None => before,
+        }
     };
     let items = found.items.into_iter().enumerate();
     let items = items.map(|(order, mut item)| CompletionItem {
-        kind: Some(kind(item.kind)),
+        kind: Some(kind(item.kind, client.knows_every_kind)),
         detail: detail(&mut item),
         sort_text: Some(format!("{order:05}")),
         text_edit: Some(CompletionTextEdit::Edit(TextEdit {
@@ -127,8 +134,10 @@ fn attributes(snapshot: &Snapshot, path: &Path, component: &str, prefix: &str) -
         .collect()
 }
 
-fn kind(kind: ItemKind) -> CompletionItemKind {
+/// `knows_every_kind` でない相手は、`Reference` までの種類しか知らない。
+fn kind(kind: ItemKind, knows_every_kind: bool) -> CompletionItemKind {
     match kind {
+        ItemKind::Constant | ItemKind::EnumCase if !knows_every_kind => CompletionItemKind::VALUE,
         ItemKind::Keyword | ItemKind::Tag => CompletionItemKind::KEYWORD,
         ItemKind::Variable | ItemKind::Argument => CompletionItemKind::VARIABLE,
         ItemKind::Method => CompletionItemKind::METHOD,
@@ -216,34 +225,45 @@ fn declaration(index: &Index, symbol: &Symbol) -> Option<String> {
 }
 
 /// 候補に、宣言の形と docblock の説明を足す。
-pub fn resolve(snapshot: &Snapshot, mut item: CompletionItem, markdown: bool) -> Value {
+pub fn resolve(snapshot: &Snapshot, mut item: CompletionItem, client: Client) -> Value {
     let data = item.data.as_ref();
     let symbol = data.and_then(from_data);
     let symbol = symbol.and_then(|symbol| declared(&snapshot.index, &symbol));
     if let Some(symbol) = symbol {
         let index = &snapshot.index;
-        let line = match symbol {
-            Symbol::Method { .. } => {
-                let supplied = data.and_then(|data| data.get(3)?.as_u64()).unwrap_or(0);
-                let call = call(index, &symbol, usize::try_from(supplied).unwrap_or(0));
-                call.map(|(line, _)| line)
-            }
-            _ => declaration(index, &symbol),
-        };
-        // クラスの名前は、もう書いてある。
-        if item.detail.is_none() || !matches!(symbol, Symbol::Class(_)) {
-            item.detail = line.or(item.detail);
+        if client.accepts_late_detail {
+            let supplied = data.and_then(|data| data.get(3)?.as_u64()).unwrap_or(0);
+            let supplied = usize::try_from(supplied).unwrap_or(0);
+            item.detail = detailed(index, &symbol, supplied, item.detail);
         }
-        item.documentation = documentation::description(snapshot, &symbol).map(|value| {
-            let kind = if markdown {
-                MarkupKind::Markdown
-            } else {
-                MarkupKind::PlainText
-            };
-            Documentation::MarkupContent(MarkupContent { kind, value })
-        });
+        if client.accepts_late_documentation {
+            item.documentation = documentation::description(snapshot, &symbol).map(|value| {
+                let kind = if client.markdown_documentation {
+                    MarkupKind::Markdown
+                } else {
+                    MarkupKind::PlainText
+                };
+                Documentation::MarkupContent(MarkupContent { kind, value })
+            });
+        }
     }
     json!(item)
+}
+
+/// 宣言の形で詳しくした `detail`。`before` は、候補を並べたときに付けたもの。
+fn detailed(
+    index: &Index,
+    symbol: &Symbol,
+    supplied: usize,
+    before: Option<String>,
+) -> Option<String> {
+    let line = match symbol {
+        // クラスの名前は、もう書いてある。
+        Symbol::Class(_) if before.is_some() => None,
+        Symbol::Method { .. } => call(index, symbol, supplied).map(|(line, _)| line),
+        _ => declaration(index, symbol),
+    };
+    line.or(before)
 }
 
 /// 関数かメソッドを呼ぶ形と、書く引数。先頭の `supplied` 個は、フレームワークが渡すので除く。

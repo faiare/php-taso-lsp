@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use lsp_server::ResponseError;
 use lsp_types::{
-    ClientCapabilities, CompletionItem, Hover, HoverContents, Location, LocationLink,
-    MarkupContent, MarkupKind, Position, ResourceOperationKind, Uri,
+    ClientCapabilities, CompletionItem, DiagnosticTag, Hover, HoverContents, Location,
+    LocationLink, MarkupContent, MarkupKind, Position, ResourceOperationKind, Uri,
 };
 use mago_allocator::LocalArena;
 use mago_syntax::cst::Program;
@@ -88,8 +88,17 @@ pub struct Client {
     pub encoding: Encoding,
     links: bool,
     markdown: bool,
-    /// 候補の `detail` を、`completionItem/resolve` で受け取る。
+    /// 候補の説明を Markdown で受け取る。
+    pub markdown_documentation: bool,
+    /// 候補の `detail` を `completionItem/resolve` で受け取ると、はっきり宣言している。
     pub resolves_detail: bool,
+    /// `completionItem/resolve` で足してよいもの。何も宣言していない相手には、どちらも足せる。
+    pub accepts_late_detail: bool,
+    pub accepts_late_documentation: bool,
+    /// `Reference` より後に加わった候補の種類を知っている。
+    pub knows_every_kind: bool,
+    /// 診断の、要らないコードの印を受け取る。
+    pub unnecessary_tag: bool,
     /// `prepareRename` を使う。
     pub prepares_rename: bool,
     /// 編集を `documentChanges` で受け取る。
@@ -99,7 +108,8 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(capabilities: &ClientCapabilities) -> Self {
+    /// `declared` は、`capabilities` の届いたままの形。
+    pub fn new(capabilities: &ClientCapabilities, declared: &Value) -> Self {
         let accepted = capabilities
             .general
             .as_ref()
@@ -110,11 +120,24 @@ impl Client {
             .unwrap_or_default();
         let markdown = document
             .and_then(|document| document.hover.as_ref()?.content_format.as_ref())
-            .is_some_and(|formats| formats.contains(&MarkupKind::Markdown));
-        let resolves_detail = document
-            .and_then(|document| document.completion.as_ref()?.completion_item.as_ref())
-            .and_then(|item| item.resolve_support.as_ref())
-            .is_some_and(|support| support.properties.iter().any(|name| name == "detail"));
+            .is_some_and(|formats| prefers_markdown(formats));
+        let completion = document.and_then(|document| document.completion.as_ref());
+        let item = completion.and_then(|completion| completion.completion_item.as_ref());
+        let markdown_documentation = item
+            .and_then(|item| item.documentation_format.as_ref())
+            .is_some_and(|formats| prefers_markdown(formats));
+        let resolved = item.and_then(|item| item.resolve_support.as_ref());
+        let resolves =
+            |name| resolved.map(|support| support.properties.iter().any(|known| known == name));
+        let knows_every_kind = completion
+            .and_then(|completion| completion.completion_item_kind.as_ref()?.value_set.as_ref())
+            .is_some();
+        // 3.18 は `diagnostic` の下にも書く。3.17 は `publishDiagnostics` の下だけ。
+        let unnecessary_tag = ["diagnostic", "publishDiagnostics"].iter().any(|feature| {
+            let tags = &declared["textDocument"][feature]["tagSupport"]["valueSet"];
+            tags.as_array()
+                .is_some_and(|tags| tags.contains(&json!(DiagnosticTag::UNNECESSARY)))
+        });
         let prepares_rename = document
             .and_then(|document| document.rename.as_ref()?.prepare_support)
             .unwrap_or_default();
@@ -130,13 +153,23 @@ impl Client {
             encoding: Encoding::choose(accepted.unwrap_or_default()),
             links,
             markdown,
-            resolves_detail,
+            markdown_documentation,
+            resolves_detail: resolves("detail") == Some(true),
+            accepts_late_detail: resolves("detail") != Some(false),
+            accepts_late_documentation: resolves("documentation") != Some(false),
+            knows_every_kind,
+            unnecessary_tag,
             prepares_rename,
             document_changes,
             // 名前の変更は `documentChanges` にしか書けない。
             renames_files: document_changes && renames_files,
         }
     }
+}
+
+/// 形式は、相手の望む順に並んでいる。
+fn prefers_markdown(formats: &[MarkupKind]) -> bool {
+    formats.first() == Some(&MarkupKind::Markdown)
 }
 
 #[derive(Clone)]
@@ -209,11 +242,11 @@ impl Query {
         proceed()?;
         if let Kind::Resolve(item) = &self.kind {
             let item = CompletionItem::clone(item);
-            let value = completion::resolve(snapshot, item, client.markdown);
+            let value = completion::resolve(snapshot, item, client);
             return Some(Ok(value.into()));
         }
         if matches!(self.kind, Kind::Diagnostics) {
-            let report = diagnostics::report(snapshot, &self.path, client.encoding);
+            let report = diagnostics::report(snapshot, &self.path, client);
             return Some(Ok(report.into()));
         }
         let read = |path: &Path| snapshot.source(path).map(Cow::into_owned);
@@ -607,7 +640,7 @@ mod tests {
             path: "/none.php".into(),
             position: Position::default(),
         };
-        let client = Client::new(&ClientCapabilities::default());
+        let client = Client::new(&ClientCapabilities::default(), &Value::Null);
         let answer =
             |cancelled| query.answer(&Snapshot::default(), client, &AtomicBool::new(cancelled));
         assert!(answer(true).is_none());
