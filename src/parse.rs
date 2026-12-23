@@ -8,7 +8,7 @@ use mago_syntax::parser::parse_file_content_with_settings;
 use mago_syntax::settings::ParserSettings;
 
 /// ソースの中の範囲（バイト）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TextRange {
     pub start: u32,
     pub end: u32,
