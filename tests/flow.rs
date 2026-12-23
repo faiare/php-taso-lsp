@@ -1,32 +1,31 @@
 //! 変数の型の流れと、Phpactor から変えた規則のテスト。
 
 use mago_allocator::LocalArena;
-use mago_database::file::FileId;
-use mago_syntax::parser::parse_file_content_with_settings;
-use mago_syntax::settings::ParserSettings;
-use php_taso_lsp::infer::analyze;
+use php_taso_lsp::index::{Index, summarize};
+use php_taso_lsp::infer::{Observer, analyze};
+use php_taso_lsp::parse::{TextRange, parse};
+use php_taso_lsp::types::Type;
+
+struct Shown(Vec<String>);
+
+impl Observer for Shown {
+    fn call(&mut self, _: TextRange, name: &str, arguments: &[Type]) {
+        if name == "show" {
+            self.0.extend(arguments.iter().map(ToString::to_string));
+        }
+    }
+}
 
 /// `show(...)` に渡した値の型。
 fn shown(source: &str) -> Vec<String> {
     let arena = LocalArena::new();
-    let settings = ParserSettings {
-        recover_incomplete: true,
-        ..ParserSettings::default()
-    };
     let source = format!("<?php {source}");
-    let program = parse_file_content_with_settings(
-        &arena,
-        FileId::new(b"a.php"),
-        source.as_bytes(),
-        settings,
-    );
-    let mut types = Vec::new();
-    analyze(program, &mut |call| {
-        if call.name == "show" {
-            types.extend(call.arguments.iter().map(ToString::to_string));
-        }
-    });
-    types
+    let program = parse(&arena, source.as_bytes());
+    let mut index = Index::default();
+    index.set("a.php".into(), summarize(program));
+    let mut shown = Shown(Vec::new());
+    analyze(program, &index, &mut shown);
+    shown.0
 }
 
 #[track_caller]
@@ -137,5 +136,27 @@ fn unfinished_code_keeps_what_comes_before_and_after() {
         "class A { function a(int $a) { show($a); if ($a) { $a-> }
          public function b(string $b) { show($b, $this); } }",
         &["int", "string", "A"],
+    );
+}
+
+#[test]
+fn members_are_found_through_inheritance() {
+    check(
+        "trait T { public int $count; function me(): static {} function user(): self {} }
+         abstract class P { public ?P $next; static function make(): static {} function up(): int {} }
+         class C extends P { use T; function up(): string {}
+             function run() { show($this->count, $this->me(), $this->user(), parent::up(), self::make()); } }
+         class D extends C {}
+         show(D::make(), (new D)->user(), (new D)->next, (new D)->next?->up(), (new D)->next->next);
+         show((new D)->nothing(), (new D)->nothing, $unknown->up());",
+        &[
+            "int", "C", "C", "int", "C", "D", "C", "?P", "?int", "?P", "<missing>", "<missing>",
+            "<missing>",
+        ],
+    );
+    check(
+        "enum E: string { case A = 'a'; const B = 1; function next(): self { show($this, self::A); } }
+         show(E::A, E::A->next(), E::Z, E::class);",
+        &["E", "E", "E", "E", "<missing>", "class-string<E>"],
     );
 }

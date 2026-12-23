@@ -1,6 +1,10 @@
 //! Taso Code の PHP 言語サーバー。
 
+pub mod hint;
+pub mod index;
 pub mod infer;
 pub mod names;
+pub mod parse;
 pub mod php_value;
+pub mod project;
 pub mod types;

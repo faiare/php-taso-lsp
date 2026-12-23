@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
-use mago_syntax::cst::{Identifier, Use, UseItem, UseItems, UseType};
+use mago_syntax::cst::{
+    DirectVariable, Identifier, Namespace, NamespaceBody, Statement, Use, UseItem, UseItems,
+    UseType,
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct NameScope {
@@ -18,6 +21,12 @@ impl NameScope {
             namespace,
             ..Self::default()
         }
+    }
+
+    /// 名前空間の中の、`use` の前の状態。
+    #[must_use]
+    pub fn of(namespace: &Namespace) -> Self {
+        Self::new(namespace.name.as_ref().map(written).unwrap_or_default())
     }
 
     pub fn import(&mut self, r#use: &Use) {
@@ -113,6 +122,18 @@ fn strip_relative(name: &str) -> Option<&str> {
     name.get(..PREFIX.len())
         .filter(|start| start.eq_ignore_ascii_case(PREFIX))
         .and_then(|_| name.get(PREFIX.len()..))
+}
+
+pub(crate) fn namespace_body<'a>(namespace: &'a Namespace<'a>) -> &'a [Statement<'a>] {
+    match &namespace.body {
+        NamespaceBody::Implicit(body) => body.statements.as_slice(),
+        NamespaceBody::BraceDelimited(block) => block.statements.as_slice(),
+    }
+}
+
+/// 変数の名前（`$` は付けない）。
+pub(crate) fn variable_name(variable: &DirectVariable) -> String {
+    text(variable.name.strip_prefix(b"$").unwrap_or(variable.name))
 }
 
 pub(crate) fn text(bytes: &[u8]) -> String {

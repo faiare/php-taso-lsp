@@ -8,13 +8,13 @@ use std::path::{Path, PathBuf};
 use std::{env, fs};
 
 use mago_allocator::LocalArena;
-use mago_database::file::FileId;
 use mago_syntax::cst::{Call, Expression, Node};
-use mago_syntax::parser::parse_file_content_with_settings;
-use mago_syntax::settings::ParserSettings;
-use php_taso_lsp::infer::{FunctionCallSite, analyze};
+use php_taso_lsp::index::{Index, summarize};
+use php_taso_lsp::infer::{Observer, analyze};
 use php_taso_lsp::names::written;
+use php_taso_lsp::parse::{TextRange, parse};
 use php_taso_lsp::php_value::Scalar;
+use php_taso_lsp::types::Type;
 
 fn tests_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests")
@@ -34,54 +34,66 @@ fn count_assertions(node: Node) -> usize {
     total
 }
 
+/// `wrAssert...` の呼び出しを確かめる。
+struct Assertions<'a> {
+    source: &'a str,
+    evaluated: std::slice::Iter<'a, String>,
+    ran: usize,
+    failures: Vec<String>,
+}
+
+impl Assertions<'_> {
+    fn check(&mut self, name: &str, arguments: &[Type]) -> Result<(), String> {
+        let (expected, actual) = match (name, arguments) {
+            ("wrAssertType", [expected, actual, ..]) => match expected.scalar() {
+                Some(Scalar::String(expected)) => (expected, actual.to_string()),
+                _ => return Err(format!("期待する型が文字列でない: {expected}")),
+            },
+            ("wrAssertEval", [actual, ..]) => match self.evaluated.next() {
+                Some(expected) => (expected.clone(), actual.to_string()),
+                None => return Err("eval_expected.tsv に期待値がない".into()),
+            },
+            (name, _) => return Err(format!("{name} には対応していない")),
+        };
+        if expected == actual {
+            Ok(())
+        } else {
+            Err(format!("期待 {expected} / 実際 {actual}"))
+        }
+    }
+}
+
+impl Observer for Assertions<'_> {
+    fn call(&mut self, range: TextRange, name: &str, arguments: &[Type]) {
+        if !name.starts_with("wr") {
+            return;
+        }
+        self.ran += 1;
+        if let Err(failure) = self.check(name, arguments) {
+            let line = self.source[..range.start as usize].matches('\n').count() + 1;
+            self.failures.push(format!("{line}: {failure}"));
+        }
+    }
+}
+
 /// 失敗の説明。空なら合格。
 fn run(source: &str, evaluated: &[String]) -> Vec<String> {
     let arena = LocalArena::new();
-    let settings = ParserSettings {
-        recover_incomplete: true,
-        ..ParserSettings::default()
+    let program = parse(&arena, source.as_bytes());
+    let mut index = Index::default();
+    index.set("test.php".into(), summarize(program));
+    let mut assertions = Assertions {
+        source,
+        evaluated: evaluated.iter(),
+        ran: 0,
+        failures: Vec::new(),
     };
-    let file = FileId::new(b"test.php");
-    let program = parse_file_content_with_settings(&arena, file, source.as_bytes(), settings);
-
-    let mut failures = Vec::new();
-    let mut ran = 0;
-    let mut evals = evaluated.iter();
-    analyze(program, &mut |call: &FunctionCallSite| {
-        if !call.name.starts_with("wr") {
-            return;
-        }
-        ran += 1;
-        let line = source[..call.span.start.offset as usize]
-            .matches('\n')
-            .count()
-            + 1;
-        let (expected, actual) = match (call.name, call.arguments) {
-            ("wrAssertType", [expected, actual, ..]) => match expected.scalar() {
-                Some(Scalar::String(expected)) => (expected, actual.to_string()),
-                _ => {
-                    failures.push(format!("{line}: 期待する型が文字列でない: {expected}"));
-                    return;
-                }
-            },
-            ("wrAssertEval", [actual, ..]) => match evals.next() {
-                Some(expected) => (expected.clone(), actual.to_string()),
-                None => {
-                    failures.push(format!("{line}: eval_expected.tsv に期待値がない"));
-                    return;
-                }
-            },
-            (name, _) => {
-                failures.push(format!("{line}: {name} には対応していない"));
-                return;
-            }
-        };
-        if expected != actual {
-            failures.push(format!("{line}: 期待 {expected} / 実際 {actual}"));
-        }
-    });
+    analyze(program, &index, &mut assertions);
 
     // 評価されなかった検証があれば、合格とみなさない。
+    let Assertions {
+        ran, mut failures, ..
+    } = assertions;
     let expected = count_assertions(Node::Program(program));
     if ran != expected || ran == 0 {
         failures.push(format!("検証 {expected} 件のうち {ran} 件だけを評価した"));

@@ -6,36 +6,28 @@
 //! PHP の動作に合わせて直している。
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 
 use mago_syntax::cst::{
-    Access, Argument, ArgumentList, ArrayElement, Assignment, AssignmentOperator, Binary,
-    BinaryOperator, Call, ClassLikeConstantSelector, ClassLikeMemberSelector, CompositeString,
-    Construct, Expression, Literal, MatchArm, PartialArgument, StringPart, UnaryPostfixOperator,
-    UnaryPrefixOperator, Variable,
+    Assignment, AssignmentOperator, Binary, BinaryOperator, CompositeString, Construct,
+    DirectVariable, Expression, Literal, MatchArm, PartialArgument, StringPart,
+    UnaryPostfixOperator, UnaryPrefixOperator, Variable,
 };
 
-use super::{Analyzer, Env, join, variable_name};
-use crate::names::{text, written};
-use crate::php_value::{Arithmetic, Scalar, arithmetic};
+use super::operator::{Operation, compare, identical, logical, operate};
+use super::{Analyzer, Scope, Symbol, join};
+use crate::names::{text, variable_name};
+use crate::parse::TextRange;
+use crate::php_value::Arithmetic;
 use crate::types::{ArrayKey, Type};
-
-/// 代入の演算子を含む、2 つの値の演算。
-#[derive(Clone, Copy)]
-enum Operation {
-    Arithmetic(Arithmetic),
-    Concat,
-    BitAnd,
-    BitOr,
-    BitXor,
-    ShiftLeft,
-    ShiftRight,
-    Coalesce,
-}
 
 impl Analyzer<'_> {
     pub(super) fn expression(&mut self, expression: &Expression) -> Type {
+        let r#type = self.evaluate(expression);
+        self.observer.expression(TextRange::of(expression), &r#type);
+        r#type
+    }
+
+    fn evaluate(&mut self, expression: &Expression) -> Type {
         match expression {
             Expression::Parenthesized(inner) => self.expression(inner.expression),
             Expression::Literal(literal) => literal_type(literal),
@@ -92,26 +84,28 @@ impl Analyzer<'_> {
                 Type::Object
             }
             Expression::Closure(closure) => {
-                let mut env = self.parameters(&closure.parameter_list);
+                let mut scope = Scope::default();
                 for used in closure
                     .use_clause
                     .iter()
                     .flat_map(|clause| clause.variables.iter())
                 {
-                    let name = variable_name(&used.variable);
-                    let outer = self.env.get(&name).cloned().unwrap_or(Type::Missing);
-                    env.insert(name, outer);
+                    // 外側の変数を読む。中で代入しても、外側は変わらない。
+                    let outer = self.read(&used.variable);
+                    self.observer
+                        .expression(TextRange::of(&used.variable), &outer);
+                    scope.keep(&variable_name(&used.variable), &self.scope);
                 }
-                self.keep_this(&mut env);
-                self.isolated(env, |this| {
+                scope.keep("this", &self.scope);
+                self.isolated(scope, |this| {
+                    this.parameters(&closure.parameter_list);
                     this.statements(closure.body.statements.as_slice());
                 });
                 Type::class("Closure")
             }
             Expression::ArrowFunction(function) => {
-                let mut env = self.env.clone();
-                env.extend(self.parameters(&function.parameter_list));
-                self.isolated(env, |this| {
+                self.isolated(self.scope.clone(), |this| {
+                    this.parameters(&function.parameter_list);
                     this.expression(function.expression);
                 });
                 Type::class("Closure")
@@ -129,27 +123,25 @@ impl Analyzer<'_> {
                         }
                         MatchArm::Default(arm) => arm.expression,
                     };
-                    let before = self.env.clone();
+                    let before = self.scope.types.clone();
                     types.push(self.expression(value));
-                    self.env = join(before, std::mem::take(&mut self.env));
+                    self.scope.types = join(before, std::mem::take(&mut self.scope.types));
                 }
                 types.retain(|t| *t != Type::Never);
                 known_union(types)
             }
-            Expression::Call(call) => self.call_expression(call),
+            Expression::Call(call) => self.call(call),
             Expression::Access(access) => self.access(access),
             Expression::ConstantAccess(constant) => {
                 // `Foo instanceof Bar` の左辺のように、クラスの名前だけを書いたもの。
                 let class = self.names.class(&constant.name);
-                match self.classes.get(&class.to_lowercase()) {
-                    Some(name) => Type::class(name),
-                    None => Type::Missing,
-                }
+                self.index
+                    .class(&class)
+                    .map_or(Type::Missing, |class| Type::class(&class.name))
             }
             Expression::Identifier(name) => Type::class(&self.names.class(name)),
-            Expression::Self_(_) | Expression::Static(_) => {
-                self.class.as_deref().map_or(Type::Missing, Type::class)
-            }
+            Expression::Self_(_) | Expression::Static(_) => self.this_class(),
+            Expression::Parent(_) => self.parent_class(),
             Expression::Construct(construct) => self.construct(construct),
             Expression::Throw(throw) => {
                 self.expression(throw.exception);
@@ -166,12 +158,6 @@ impl Analyzer<'_> {
                 Type::Missing
             }
             _ => Type::Missing,
-        }
-    }
-
-    fn keep_this(&self, env: &mut Env) {
-        if let Some(this) = self.env.get("this") {
-            env.insert("this".into(), this.clone());
         }
     }
 
@@ -194,17 +180,27 @@ impl Analyzer<'_> {
         }
     }
 
-    fn variable(&mut self, variable: &Variable) -> Type {
+    pub(super) fn variable(&mut self, variable: &Variable) -> Type {
         match variable {
-            Variable::Direct(variable) => self
-                .env
-                .get(&variable_name(variable))
-                .cloned()
-                .unwrap_or(Type::Missing),
+            Variable::Direct(variable) => self.read(variable),
             // `${$name}` は、Phpactor に合わせて中の式の型とする。
             Variable::Indirect(variable) => self.expression(variable.expression),
             Variable::Nested(_) => Type::Missing,
         }
+    }
+
+    fn read(&mut self, variable: &DirectVariable) -> Type {
+        let name = variable_name(variable);
+        if let Some(declared) = self.scope.declared.get(&name) {
+            let symbol = Symbol::Variable(*declared);
+            self.observer
+                .reference(TextRange::of(variable), Some(&symbol));
+        }
+        self.scope
+            .types
+            .get(&name)
+            .cloned()
+            .unwrap_or(Type::Missing)
     }
 
     fn binary(&mut self, binary: &Binary) -> Type {
@@ -216,10 +212,10 @@ impl Analyzer<'_> {
             binary.operator,
             Op::And(_) | Op::Or(_) | Op::LowAnd(_) | Op::LowOr(_) | Op::NullCoalesce(_)
         );
-        let before = short_circuits.then(|| self.env.clone());
+        let before = short_circuits.then(|| self.scope.types.clone());
         let right = self.expression(binary.rhs);
         if let Some(before) = before {
-            self.env = join(before, std::mem::take(&mut self.env));
+            self.scope.types = join(before, std::mem::take(&mut self.scope.types));
         }
 
         let operation = match binary.operator {
@@ -239,7 +235,7 @@ impl Analyzer<'_> {
             Op::And(_) | Op::LowAnd(_) => return logical(&left, &right, |a, b| a && b),
             Op::Or(_) | Op::LowOr(_) => return logical(&left, &right, |a, b| a || b),
             Op::LowXor(_) => return logical(&left, &right, |a, b| a != b),
-            Op::Instanceof(_) if matches!(left, Type::Class(_)) => return Type::BoolLiteral(true),
+            Op::Instanceof(_) if left.class_name().is_some() => return Type::BoolLiteral(true),
             Op::Instanceof(_) => return Type::Bool,
             Op::Spaceship(_) => {
                 return match compare(&left, &right) {
@@ -309,7 +305,7 @@ impl Analyzer<'_> {
             Op::BoolCast(..) | Op::BooleanCast(..) => r#type.to_bool(),
             Op::DoubleCast(..) | Op::RealCast(..) | Op::FloatCast(..) => Type::Float,
             Op::IntCast(..) | Op::IntegerCast(..) => Type::Int,
-            Op::ObjectCast(..) if matches!(r#type, Type::Class(_)) => r#type,
+            Op::ObjectCast(..) if r#type.class_name().is_some() => r#type,
             Op::ObjectCast(..) => Type::Object,
             Op::UnsetCast(..) => Type::Null,
             Op::StringCast(..) | Op::BinaryCast(..) => Type::String,
@@ -373,7 +369,7 @@ impl Analyzer<'_> {
 
     pub(super) fn assign_variable(&mut self, variable: &Variable, r#type: Type) {
         if let Variable::Direct(variable) = variable {
-            self.env.insert(variable_name(variable), r#type);
+            self.declare(variable, r#type);
         }
     }
 
@@ -398,62 +394,6 @@ impl Analyzer<'_> {
         }
     }
 
-    fn assign_item(&mut self, target: &Expression, change: impl FnOnce(&Type) -> Type) {
-        let array = match self.expression(target) {
-            // 未定義の変数と null は、代入すると配列になる。
-            Type::Null => Type::ArrayLiteral([].into()),
-            array if array.is_array() => array,
-            // `ArrayAccess` を実装したオブジェクトかもしれないので、変えない。
-            _ => return,
-        };
-        let changed = change(&array);
-        self.assign(target, changed);
-    }
-
-    fn destructure<'a>(
-        &mut self,
-        elements: impl Iterator<Item = &'a ArrayElement<'a>>,
-        r#type: &Type,
-    ) {
-        for (index, element) in (0..).zip(elements) {
-            let (key, target) = match element {
-                ArrayElement::Value(element) => (Some(ArrayKey::Int(index)), element.value),
-                ArrayElement::KeyValue(element) => {
-                    let key = self.expression(element.key);
-                    (ArrayKey::from_type(&key), element.value)
-                }
-                ArrayElement::Variadic(_) | ArrayElement::Missing(_) => continue,
-            };
-            let item = key.map_or_else(|| r#type.value_type(), |key| r#type.at(&key));
-            self.assign(target, item);
-        }
-    }
-
-    pub(super) fn unset(&mut self, target: &Expression) {
-        match target {
-            Expression::Variable(Variable::Direct(variable)) => {
-                self.env.remove(&variable_name(variable));
-            }
-            Expression::ArrayAccess(access) => {
-                let index = self.expression(access.index);
-                let array = self.expression(access.array);
-                let changed = match (&array, ArrayKey::from_type(&index)) {
-                    (Type::ArrayLiteral(items), Some(key)) => {
-                        let rest = items.iter().filter(|(candidate, _)| *candidate != key);
-                        Type::ArrayLiteral(rest.cloned().collect())
-                    }
-                    _ => array.generalize(),
-                };
-                if array.is_array() {
-                    self.assign(access.array, changed);
-                }
-            }
-            _ => {
-                self.expression(target);
-            }
-        }
-    }
-
     fn conditional(
         &mut self,
         condition: &Expression,
@@ -461,11 +401,11 @@ impl Analyzer<'_> {
         r#else: &Expression,
     ) -> Type {
         let condition = self.expression(condition);
-        let before = self.env.clone();
+        let before = self.scope.types.clone();
         let left = then.map_or_else(|| condition.clone(), |then| self.expression(then));
-        let after = std::mem::replace(&mut self.env, before);
+        let after = std::mem::replace(&mut self.scope.types, before);
         let right = self.expression(r#else);
-        self.env = join(after, std::mem::take(&mut self.env));
+        self.scope.types = join(after, std::mem::take(&mut self.scope.types));
         match condition.to_bool() {
             Type::BoolLiteral(true) => left,
             Type::BoolLiteral(false) => right,
@@ -473,154 +413,6 @@ impl Analyzer<'_> {
             _ if right == Type::Never => left,
             _ => Type::union([left, right]).reduce(),
         }
-    }
-
-    fn array<'a>(&mut self, elements: impl Iterator<Item = &'a ArrayElement<'a>>) -> Type {
-        let mut items = Items::default();
-        // 分からないキーや展開があれば、要素の型だけを残す。
-        let mut unknown_keys = Vec::new();
-        let mut unknown_values = Vec::new();
-        for element in elements {
-            match element {
-                ArrayElement::KeyValue(element) => {
-                    let key = self.expression(element.key);
-                    let value = self.expression(element.value);
-                    match ArrayKey::from_type(&key) {
-                        Some(key) => items.set(key, value),
-                        None => {
-                            unknown_keys.push(key.generalize());
-                            unknown_values.push(value.generalize());
-                        }
-                    }
-                }
-                ArrayElement::Value(element) => {
-                    let value = self.expression(element.value);
-                    items.push(value);
-                }
-                ArrayElement::Variadic(element) => {
-                    let spread = self.expression(element.value);
-                    if let Type::ArrayLiteral(spread) = &spread {
-                        for (key, value) in spread.iter() {
-                            match key {
-                                ArrayKey::Int(_) => items.push(value.clone()),
-                                ArrayKey::String(_) => items.set(key.clone(), value.clone()),
-                            }
-                        }
-                    } else {
-                        unknown_keys.push(spread.key_type());
-                        unknown_values.push(spread.value_type());
-                    }
-                }
-                ArrayElement::Missing(_) => {}
-            }
-        }
-        let literal = Type::ArrayLiteral(items.list.into());
-        if unknown_values.is_empty() {
-            return literal;
-        }
-        if literal != Type::ArrayLiteral([].into()) {
-            unknown_keys.push(literal.key_type());
-            unknown_values.push(literal.value_type());
-        }
-        Type::Array {
-            key: Some(Box::new(known_union(unknown_keys))),
-            value: Box::new(known_union(unknown_values)),
-        }
-    }
-
-    /// `new` で作るものの型。
-    fn instantiated(&mut self, class: &Expression) -> Type {
-        match self.expression(class) {
-            Type::Class(name) | Type::ClassString(Some(name)) => Type::Class(name),
-            Type::StringLiteral(name) => Type::class(name.trim_start_matches('\\')),
-            _ => Type::Object,
-        }
-    }
-
-    fn arguments(&mut self, list: &ArgumentList) -> Vec<Type> {
-        list.arguments
-            .iter()
-            .map(|argument| match argument {
-                Argument::Positional(argument) => self.expression(argument.value),
-                Argument::Named(argument) => self.expression(argument.value),
-            })
-            .collect()
-    }
-
-    fn call_expression(&mut self, call: &Call) -> Type {
-        match call {
-            Call::Function(call) => {
-                let Expression::Identifier(name) = call.function else {
-                    self.expression(call.function);
-                    self.arguments(&call.argument_list);
-                    return Type::Missing;
-                };
-                let arguments = self.arguments(&call.argument_list);
-                self.call(&written(name), call, &arguments);
-                self.names
-                    .function(name)
-                    .iter()
-                    .find_map(|name| self.functions.get(&name.to_lowercase()))
-                    .cloned()
-                    .unwrap_or(Type::Missing)
-            }
-            Call::Method(call) => {
-                self.expression(call.object);
-                self.selector(&call.method);
-                self.arguments(&call.argument_list);
-                Type::Missing
-            }
-            Call::NullSafeMethod(call) => {
-                self.expression(call.object);
-                self.selector(&call.method);
-                self.arguments(&call.argument_list);
-                Type::Missing
-            }
-            Call::StaticMethod(call) => {
-                self.expression(call.class);
-                self.selector(&call.method);
-                self.arguments(&call.argument_list);
-                Type::Missing
-            }
-        }
-    }
-
-    fn selector(&mut self, selector: &ClassLikeMemberSelector) {
-        if let ClassLikeMemberSelector::Expression(selector) = selector {
-            self.expression(selector.expression);
-        }
-    }
-
-    fn access(&mut self, access: &Access) -> Type {
-        match access {
-            Access::Property(access) => {
-                self.expression(access.object);
-                self.selector(&access.property);
-            }
-            Access::NullSafeProperty(access) => {
-                self.expression(access.object);
-                self.selector(&access.property);
-            }
-            Access::StaticProperty(access) => {
-                self.expression(access.class);
-            }
-            Access::ClassConstant(access) => {
-                let class = self.expression(access.class);
-                if let ClassLikeConstantSelector::Identifier(name) = &access.constant
-                    && text(name.value).eq_ignore_ascii_case("class")
-                {
-                    return match class {
-                        // `static::class` は、子クラスの名前のことがある。
-                        Type::Class(name) if !matches!(access.class, Expression::Static(_)) => {
-                            Type::ClassString(Some(name))
-                        }
-                        _ => Type::ClassString(None),
-                    };
-                }
-            }
-        }
-        // クラスのメンバーは、クラスの索引ができるまで分からない。
-        Type::Missing
     }
 
     fn construct(&mut self, construct: &Construct) -> Type {
@@ -675,35 +467,8 @@ impl Analyzer<'_> {
     }
 }
 
-/// 作っている途中の配列。要素の多い配列でも、キーをすぐに探せるようにする。
-#[derive(Default)]
-struct Items {
-    list: Vec<(ArrayKey, Type)>,
-    positions: HashMap<ArrayKey, usize>,
-    next: i64,
-}
-
-impl Items {
-    fn set(&mut self, key: ArrayKey, value: Type) {
-        if let ArrayKey::Int(index) = key {
-            self.next = self.next.max(index.saturating_add(1));
-        }
-        match self.positions.entry(key) {
-            Entry::Occupied(position) => self.list[*position.get()].1 = value,
-            Entry::Vacant(position) => {
-                self.list.push((position.key().clone(), value));
-                position.insert(self.list.len() - 1);
-            }
-        }
-    }
-
-    fn push(&mut self, value: Type) {
-        self.set(ArrayKey::Int(self.next), value);
-    }
-}
-
 /// すべて分かるときだけ合わせる。1 つでも分からなければ、分からないとする。
-fn known_union(types: Vec<Type>) -> Type {
+pub(super) fn known_union(types: Vec<Type>) -> Type {
     if types.iter().all(Type::is_defined) {
         Type::join(types)
     } else {
@@ -737,91 +502,4 @@ fn literal_type(literal: &Literal) -> Type {
         Literal::False(_) => Type::BoolLiteral(false),
         Literal::Null(_) => Type::Null,
     }
-}
-
-/// 値を比べられれば、その結果（大小が決まらなければ中が `None`）。
-#[allow(clippy::option_option)]
-fn compare(left: &Type, right: &Type) -> Option<Option<Ordering>> {
-    Some(left.scalar()?.loose_compare(&right.scalar()?))
-}
-
-fn identical(left: &Type, right: &Type, expected: bool) -> Type {
-    match (left.scalar(), right.scalar()) {
-        (Some(left), Some(right)) => Type::BoolLiteral((left == right) == expected),
-        _ => Type::Bool,
-    }
-}
-
-/// 両辺の値が分かるときだけ計算する。
-fn logical(left: &Type, right: &Type, evaluate: impl Fn(bool, bool) -> bool) -> Type {
-    match (left.to_bool(), right.to_bool()) {
-        (Type::BoolLiteral(left), Type::BoolLiteral(right)) => {
-            Type::BoolLiteral(evaluate(left, right))
-        }
-        _ => Type::Bool,
-    }
-}
-
-fn operate(operation: Operation, left: Type, right: Type) -> Type {
-    match operation {
-        Operation::Arithmetic(Arithmetic::Add) if left.is_array() => {
-            Type::intersection([left, right]).reduce()
-        }
-        Operation::Arithmetic(operator) => calculate(operator, &left, &right),
-        Operation::Concat => match (left.scalar(), right.scalar()) {
-            (Some(left), Some(right)) => {
-                Type::string(&(left.to_php_string() + &right.to_php_string()))
-            }
-            _ => Type::String,
-        },
-        Operation::Coalesce => match left {
-            Type::Missing | Type::Null => right,
-            left if left.is_nullable() => Type::union([left.strip_null(), right]).reduce(),
-            left => left,
-        },
-        Operation::BitAnd
-        | Operation::BitOr
-        | Operation::BitXor
-        | Operation::ShiftLeft
-        | Operation::ShiftRight => match (&left, &right) {
-            (Type::IntLiteral { value: a, .. }, Type::IntLiteral { value: b, .. }) => {
-                bitwise(operation, *a, *b).map_or(Type::Int, Type::int)
-            }
-            (Type::String | Type::StringLiteral(_), Type::String | Type::StringLiteral(_)) => {
-                Type::String
-            }
-            _ => Type::Int,
-        },
-    }
-}
-
-fn bitwise(operation: Operation, a: i64, b: i64) -> Option<i64> {
-    Some(match operation {
-        Operation::BitAnd => a & b,
-        Operation::BitOr => a | b,
-        Operation::BitXor => a ^ b,
-        // 負の数だけずらすと、PHP では例外になる。
-        Operation::ShiftLeft if b >= 64 => 0,
-        Operation::ShiftLeft => a.wrapping_shl(u32::try_from(b).ok()?),
-        Operation::ShiftRight => a >> u32::try_from(b.min(63)).ok()?,
-        _ => return None,
-    })
-}
-
-fn calculate(operator: Arithmetic, left: &Type, right: &Type) -> Type {
-    let numbers = (
-        left.scalar().and_then(|value| value.to_number()),
-        right.scalar().and_then(|value| value.to_number()),
-    );
-    if let (Some(left), Some(right)) = &numbers {
-        return Type::from_scalar(arithmetic(operator, left, right));
-    }
-    let is_float = |r#type: &Type, value: &Option<Scalar>| {
-        *r#type == Type::Float || matches!(value, Some(Scalar::Float(_)))
-    };
-    if operator != Arithmetic::Modulo && (is_float(left, &numbers.0) || is_float(right, &numbers.1))
-    {
-        return Type::Float;
-    }
-    Type::Int
 }

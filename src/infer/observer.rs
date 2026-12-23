@@ -1,0 +1,58 @@
+//! 推論の結果の受け取り方。
+
+use std::fmt;
+use std::sync::Arc;
+
+use crate::parse::TextRange;
+use crate::types::Type;
+
+/// 名前の指すもの。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Symbol {
+    /// 完全な名前（先頭の `\` は付けない）。
+    Class(Arc<str>),
+    Function(Arc<str>),
+    /// `class` は宣言しているクラスかトレイト。
+    Method {
+        class: Arc<str>,
+        name: Arc<str>,
+    },
+    /// `name` に `$` は付けない。
+    Property {
+        class: Arc<str>,
+        name: Arc<str>,
+    },
+    Constant {
+        class: Arc<str>,
+        name: Arc<str>,
+    },
+    /// 同じファイルの中で、最初に値を入れた場所。
+    Variable(TextRange),
+}
+
+impl fmt::Display for Symbol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Class(name) | Self::Function(name) => f.write_str(name),
+            Self::Method { class, name } | Self::Constant { class, name } => {
+                write!(f, "{class}::{name}")
+            }
+            Self::Property { class, name } => write!(f, "{class}::${name}"),
+            Self::Variable(range) => write!(f, "@{}", range.start),
+        }
+    }
+}
+
+/// 評価しながら分かったことを受け取る。知らせる順は、評価した順。
+///
+/// 使うものだけを実装する。
+pub trait Observer {
+    /// 式の型。代入される変数は、代入した後の型。
+    fn expression(&mut self, _range: TextRange, _type: &Type) {}
+
+    /// 名前の指すもの。指すものが分からなければ `None`。
+    fn reference(&mut self, _range: TextRange, _symbol: Option<&Symbol>) {}
+
+    /// 関数の呼び出し。`name` は書かれたとおりの名前（先頭の `\` は除く）。
+    fn call(&mut self, _range: TextRange, _name: &str, _arguments: &[Type]) {}
+}

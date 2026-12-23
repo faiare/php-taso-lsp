@@ -1,0 +1,108 @@
+// Ported from Phpactor (MIT, Copyright (c) 2018 Daniel Leech): lib/WorseReflection/Core/Inference/Resolver @ 8244fb37
+
+//! 値どうしの演算。
+
+use std::cmp::Ordering;
+
+use crate::php_value::{Arithmetic, Scalar, arithmetic};
+use crate::types::Type;
+
+/// 代入の演算子を含む、2 つの値の演算。
+#[derive(Clone, Copy)]
+pub(super) enum Operation {
+    Arithmetic(Arithmetic),
+    Concat,
+    BitAnd,
+    BitOr,
+    BitXor,
+    ShiftLeft,
+    ShiftRight,
+    Coalesce,
+}
+
+/// 値を比べられれば、その結果（大小が決まらなければ中が `None`）。
+#[allow(clippy::option_option)]
+pub(super) fn compare(left: &Type, right: &Type) -> Option<Option<Ordering>> {
+    Some(left.scalar()?.loose_compare(&right.scalar()?))
+}
+
+pub(super) fn identical(left: &Type, right: &Type, expected: bool) -> Type {
+    match (left.scalar(), right.scalar()) {
+        (Some(left), Some(right)) => Type::BoolLiteral((left == right) == expected),
+        _ => Type::Bool,
+    }
+}
+
+/// 両辺の値が分かるときだけ計算する。
+pub(super) fn logical(left: &Type, right: &Type, evaluate: impl Fn(bool, bool) -> bool) -> Type {
+    match (left.to_bool(), right.to_bool()) {
+        (Type::BoolLiteral(left), Type::BoolLiteral(right)) => {
+            Type::BoolLiteral(evaluate(left, right))
+        }
+        _ => Type::Bool,
+    }
+}
+
+pub(super) fn operate(operation: Operation, left: Type, right: Type) -> Type {
+    match operation {
+        Operation::Arithmetic(Arithmetic::Add) if left.is_array() => {
+            Type::intersection([left, right]).reduce()
+        }
+        Operation::Arithmetic(operator) => calculate(operator, &left, &right),
+        Operation::Concat => match (left.scalar(), right.scalar()) {
+            (Some(left), Some(right)) => {
+                Type::string(&(left.to_php_string() + &right.to_php_string()))
+            }
+            _ => Type::String,
+        },
+        Operation::Coalesce => match left {
+            Type::Missing | Type::Null => right,
+            left if left.is_nullable() => Type::union([left.strip_null(), right]).reduce(),
+            left => left,
+        },
+        Operation::BitAnd
+        | Operation::BitOr
+        | Operation::BitXor
+        | Operation::ShiftLeft
+        | Operation::ShiftRight => match (&left, &right) {
+            (Type::IntLiteral { value: a, .. }, Type::IntLiteral { value: b, .. }) => {
+                bitwise(operation, *a, *b).map_or(Type::Int, Type::int)
+            }
+            (Type::String | Type::StringLiteral(_), Type::String | Type::StringLiteral(_)) => {
+                Type::String
+            }
+            _ => Type::Int,
+        },
+    }
+}
+
+fn bitwise(operation: Operation, a: i64, b: i64) -> Option<i64> {
+    Some(match operation {
+        Operation::BitAnd => a & b,
+        Operation::BitOr => a | b,
+        Operation::BitXor => a ^ b,
+        // 負の数だけずらすと、PHP では例外になる。
+        Operation::ShiftLeft if b >= 64 => 0,
+        Operation::ShiftLeft => a.wrapping_shl(u32::try_from(b).ok()?),
+        Operation::ShiftRight => a >> u32::try_from(b.min(63)).ok()?,
+        _ => return None,
+    })
+}
+
+fn calculate(operator: Arithmetic, left: &Type, right: &Type) -> Type {
+    let numbers = (
+        left.scalar().and_then(|value| value.to_number()),
+        right.scalar().and_then(|value| value.to_number()),
+    );
+    if let (Some(left), Some(right)) = &numbers {
+        return Type::from_scalar(arithmetic(operator, left, right));
+    }
+    let is_float = |r#type: &Type, value: &Option<Scalar>| {
+        *r#type == Type::Float || matches!(value, Some(Scalar::Float(_)))
+    };
+    if operator != Arithmetic::Modulo && (is_float(left, &numbers.0) || is_float(right, &numbers.1))
+    {
+        return Type::Float;
+    }
+    Type::Int
+}

@@ -45,7 +45,14 @@ pub enum Type {
         value: Box<Type>,
     },
     ArrayLiteral(Arc<[(ArrayKey, Type)]>),
-    Class(Arc<str>),
+    /// `arguments` は総称型の引数。書かれていなければ空。
+    Class {
+        name: Arc<str>,
+        arguments: Vec<Type>,
+    },
+    /// 宣言に書かれた `self` と `static`。使う場所で [`Type::bind`] する。
+    SelfClass,
+    Static,
     Nullable(Box<Type>),
     Union(Vec<Type>),
     Intersection(Vec<Type>),
@@ -75,7 +82,47 @@ impl Type {
 
     #[must_use]
     pub fn class(name: &str) -> Self {
-        Self::Class(name.into())
+        Self::Class {
+            name: name.into(),
+            arguments: Vec::new(),
+        }
+    }
+
+    /// クラスなら、その名前。
+    #[must_use]
+    pub fn class_name(&self) -> Option<&Arc<str>> {
+        match self {
+            Self::Class { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
+    /// `self` と `static` を、使う場所での型に置き換える。
+    #[must_use]
+    pub fn bind(&self, self_class: &Self, r#static: &Self) -> Self {
+        let bind = |r#type: &Self| r#type.bind(self_class, r#static);
+        match self {
+            Self::SelfClass => self_class.clone(),
+            Self::Static => r#static.clone(),
+            Self::Class { name, arguments } => Self::Class {
+                name: name.clone(),
+                arguments: arguments.iter().map(bind).collect(),
+            },
+            Self::Array { key, value } => Self::Array {
+                key: key.as_deref().map(|key| Box::new(bind(key))),
+                value: Box::new(bind(value)),
+            },
+            Self::ArrayLiteral(items) => Self::ArrayLiteral(
+                items
+                    .iter()
+                    .map(|(key, value)| (key.clone(), bind(value)))
+                    .collect(),
+            ),
+            Self::Nullable(inner) => Self::Nullable(Box::new(bind(inner))),
+            Self::Union(types) => Self::union(types.iter().map(bind)).reduce(),
+            Self::Intersection(types) => Self::intersection(types.iter().map(bind)).reduce(),
+            other => other.clone(),
+        }
     }
 
     /// 要素の型だけが分かる配列。
@@ -323,7 +370,7 @@ impl Type {
         }
         match self {
             Self::ArrayLiteral(items) if items.is_empty() => Trinary::True,
-            Self::ArrayLiteral(_) | Self::Class(_) | Self::Object => Trinary::False,
+            Self::ArrayLiteral(_) | Self::Class { .. } | Self::Object => Trinary::False,
             _ => Trinary::Maybe,
         }
     }
@@ -465,7 +512,19 @@ impl fmt::Display for Type {
                 }
                 f.write_str("}")
             }
-            Self::Class(name) => f.write_str(name),
+            Self::Class { name, arguments } => {
+                f.write_str(name)?;
+                for (index, argument) in arguments.iter().enumerate() {
+                    write!(f, "{}{argument}", if index == 0 { "<" } else { "," })?;
+                }
+                if arguments.is_empty() {
+                    Ok(())
+                } else {
+                    f.write_str(">")
+                }
+            }
+            Self::SelfClass => f.write_str("self"),
+            Self::Static => f.write_str("static"),
             Self::Nullable(inner) => write!(f, "?{inner}"),
             Self::Union(types) => write_joined(f, types, "|"),
             Self::Intersection(types) => write_joined(f, types, "&"),

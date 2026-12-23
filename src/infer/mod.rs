@@ -3,66 +3,78 @@
 //! 文を前から 1 回だけ評価し、変数の型を [`Env`] に持つ。分岐とループの後は、通りうる経路の型を
 //! 合わせる。途中までの結果は使い回さない。
 
+mod array;
+mod class_names;
 mod expression;
+mod member;
+mod observer;
+mod operator;
 
 use std::collections::HashMap;
 
-use mago_span::{HasSpan, Span};
 use mago_syntax::cst::{
-    ClassLikeMember, DeclareBody, DirectVariable, ForBody, ForeachBody, ForeachTarget, Function,
-    FunctionLikeParameterList, FunctionLikeReturnTypeHint, Hint, IfBody, MethodBody, Namespace,
-    NamespaceBody, Program, Statement, StaticItem, SwitchBody, SwitchCase, WhileBody,
+    ClassLikeMember, DeclareBody, DirectVariable, EnumCaseItem, ForBody, ForeachBody,
+    ForeachTarget, Function, FunctionLikeParameterList, IfBody, MethodBody, Program, Property,
+    PropertyHookBody, PropertyHookConcreteBody, PropertyHookList, PropertyItem, Statement,
+    StaticItem, SwitchBody, SwitchCase, WhileBody,
 };
 
-use crate::names::{NameScope, text};
+use crate::hint::hint_type;
+use crate::index::Index;
+use crate::names::{NameScope, namespace_body, text, variable_name};
+use crate::parse::TextRange;
 use crate::types::Type;
+
+pub use observer::{Observer, Symbol};
 
 /// 変数の名前（`$` は付けない）から型。
 type Env = HashMap<String, Type>;
 
-/// 評価した関数の呼び出し。
-#[derive(Debug)]
-pub struct FunctionCallSite<'a> {
-    /// 書かれたとおりの名前（先頭の `\` は除く）。
-    pub name: &'a str,
-    pub span: Span,
-    pub arguments: &'a [Type],
+/// 1 つの関数の中の変数。
+#[derive(Clone, Default)]
+struct Scope {
+    types: Env,
+    /// 最初に値を入れた場所。
+    declared: HashMap<String, TextRange>,
 }
 
-/// ファイルを評価し、関数の呼び出しごとに `on_call` を呼ぶ。
-pub fn analyze(program: &Program, on_call: &mut dyn FnMut(&FunctionCallSite)) {
-    let mut functions = HashMap::new();
-    let mut classes = HashMap::new();
-    collect(
-        program.statements.as_slice(),
-        &mut NameScope::default(),
-        &mut functions,
-        &mut classes,
-    );
+impl Scope {
+    /// 外側の変数を引き継ぐ。
+    fn keep(&mut self, name: &str, outer: &Self) {
+        if let Some(r#type) = outer.types.get(name) {
+            self.types.insert(name.into(), r#type.clone());
+        }
+        if let Some(declared) = outer.declared.get(name) {
+            self.declared.insert(name.into(), *declared);
+        }
+    }
+}
+
+/// ファイルを評価し、分かったことを `observer` に知らせる。
+///
+/// `index` には、このファイルの宣言も入れておく。
+pub fn analyze(program: &Program, index: &Index, observer: &mut dyn Observer) {
+    class_names::visit(program, index, observer);
     let mut analyzer = Analyzer {
+        index,
+        observer,
         names: NameScope::default(),
-        functions,
-        classes,
         class: None,
-        env: Env::new(),
+        scope: Scope::default(),
         loops: 0,
-        on_call,
     };
     analyzer.statements(program.statements.as_slice());
 }
 
-struct Analyzer<'c> {
+struct Analyzer<'a> {
+    index: &'a Index,
+    observer: &'a mut dyn Observer,
     names: NameScope,
-    /// 小文字にした完全な名前から、戻り値の型。
-    functions: HashMap<String, Type>,
-    /// 小文字にした完全な名前から、宣言どおりの名前。
-    classes: HashMap<String, String>,
     /// 評価しているクラス。
     class: Option<String>,
-    env: Env,
+    scope: Scope,
     /// 囲んでいるループの数。
     loops: usize,
-    on_call: &'c mut dyn FnMut(&FunctionCallSite),
 }
 
 /// 文の後に、続きが実行されるか。
@@ -70,112 +82,6 @@ struct Analyzer<'c> {
 enum Flow {
     Next,
     Leaves,
-}
-
-fn collect(
-    statements: &[Statement],
-    names: &mut NameScope,
-    functions: &mut HashMap<String, Type>,
-    classes: &mut HashMap<String, String>,
-) {
-    for statement in statements {
-        let class = match statement {
-            Statement::Namespace(namespace) => {
-                collect(body(namespace), &mut scope(namespace), functions, classes);
-                continue;
-            }
-            Statement::Use(r#use) => {
-                names.import(r#use);
-                continue;
-            }
-            Statement::Block(block) => {
-                collect(block.statements.as_slice(), names, functions, classes);
-                continue;
-            }
-            Statement::If(r#if) => {
-                if let IfBody::Statement(body) = &r#if.body {
-                    collect(
-                        std::slice::from_ref(body.statement),
-                        names,
-                        functions,
-                        classes,
-                    );
-                }
-                continue;
-            }
-            Statement::Function(function) => {
-                let returned = return_type(function.return_type_hint.as_ref(), names, None);
-                let name = names.qualify(&text(function.name.value));
-                functions.insert(name.to_lowercase(), returned);
-                continue;
-            }
-            Statement::Class(class) => &class.name,
-            Statement::Interface(class) => &class.name,
-            Statement::Trait(class) => &class.name,
-            Statement::Enum(class) => &class.name,
-            _ => continue,
-        };
-        let name = names.qualify(&text(class.value));
-        classes.insert(name.to_lowercase(), name);
-    }
-}
-
-fn scope(namespace: &Namespace) -> NameScope {
-    NameScope::new(
-        namespace
-            .name
-            .as_ref()
-            .map(crate::names::written)
-            .unwrap_or_default(),
-    )
-}
-
-fn body<'a>(namespace: &'a Namespace<'a>) -> &'a [Statement<'a>] {
-    match &namespace.body {
-        NamespaceBody::Implicit(body) => body.statements.as_slice(),
-        NamespaceBody::BraceDelimited(block) => block.statements.as_slice(),
-    }
-}
-
-fn return_type(
-    hint: Option<&FunctionLikeReturnTypeHint>,
-    names: &NameScope,
-    class: Option<&str>,
-) -> Type {
-    hint.map_or(Type::Missing, |hint| hint_type(&hint.hint, names, class))
-}
-
-/// 宣言に書かれた型。
-fn hint_type(hint: &Hint, names: &NameScope, class: Option<&str>) -> Type {
-    let of = |hint: &Hint| hint_type(hint, names, class);
-    match hint {
-        Hint::Identifier(name) => Type::class(&names.class(name)),
-        Hint::Parenthesized(inner) => of(inner.hint),
-        Hint::Nullable(inner) => Type::Nullable(Box::new(of(inner.hint))),
-        Hint::Union(hint) => Type::union([of(hint.left), of(hint.right)]).reduce(),
-        Hint::Intersection(hint) => Type::intersection([of(hint.left), of(hint.right)]).reduce(),
-        Hint::Null(_) => Type::Null,
-        Hint::True(_) => Type::BoolLiteral(true),
-        Hint::False(_) => Type::BoolLiteral(false),
-        Hint::Array(_) => Type::array_of(Type::Missing),
-        Hint::Callable(_) => Type::Callable,
-        Hint::Static(_) | Hint::Self_(_) => class.map_or(Type::Missing, Type::class),
-        // 親クラスは、クラスの索引ができるまで分からない。
-        Hint::Parent(_) => Type::Missing,
-        Hint::Void(_) => Type::Void,
-        Hint::Never(_) => Type::Never,
-        Hint::Float(_) => Type::Float,
-        Hint::Bool(_) => Type::Bool,
-        Hint::Integer(_) => Type::Int,
-        Hint::String(_) => Type::String,
-        Hint::Object(_) => Type::Object,
-        Hint::Mixed(_) => Type::Mixed,
-        Hint::Iterable(_) => Type::Iterable,
-    }
-}
-
-fn variable_name(variable: &DirectVariable) -> String {
-    text(variable.name.strip_prefix(b"$").unwrap_or(variable.name))
 }
 
 /// 2 つの経路のどちらかを通った後の変数。
@@ -208,8 +114,8 @@ impl Analyzer<'_> {
     fn statement(&mut self, statement: &Statement) -> Flow {
         match statement {
             Statement::Namespace(namespace) => {
-                let outer = std::mem::replace(&mut self.names, scope(namespace));
-                self.statements(body(namespace));
+                let outer = std::mem::replace(&mut self.names, NameScope::of(namespace));
+                self.statements(namespace_body(namespace));
                 self.names = outer;
             }
             Statement::Use(r#use) => self.names.import(r#use),
@@ -315,15 +221,15 @@ impl Analyzer<'_> {
                 self.switch(cases);
             }
             Statement::Try(r#try) => {
-                let before = self.env.clone();
+                let before = self.scope.types.clone();
                 let mut flow = self.statements(r#try.block.statements.as_slice());
                 // 例外は、ブロックのどこからでも投げられうる。
-                let thrown = join(before, self.env.clone());
+                let thrown = join(before, self.scope.types.clone());
                 for clause in &r#try.catch_clauses {
-                    let after = std::mem::replace(&mut self.env, thrown.clone());
+                    let after = std::mem::replace(&mut self.scope.types, thrown.clone());
                     if let Some(variable) = &clause.variable {
-                        let caught = hint_type(&clause.hint, &self.names, self.class.as_deref());
-                        self.env.insert(variable_name(variable), caught);
+                        let caught = hint_type(&clause.hint, &self.names);
+                        self.declare(variable, caught);
                     }
                     let caught = self.statements(clause.block.statements.as_slice());
                     flow = self.merge(after, flow, caught);
@@ -347,7 +253,8 @@ impl Analyzer<'_> {
                         StaticItem::Concrete(item) => (&item.variable, self.expression(item.value)),
                     };
                     // 前の呼び出しで変わっていることがあるので、初期値そのものとはみなさない。
-                    self.env
+                    self.scope
+                        .types
                         .insert(variable_name(variable), initial.generalize());
                 }
             }
@@ -372,22 +279,22 @@ impl Analyzer<'_> {
 
     /// 0 回以上くり返す。
     fn repeat(&mut self, body: impl FnOnce(&mut Self)) {
-        let before = self.env.clone();
+        let before = self.scope.types.clone();
         self.loops += 1;
         body(self);
         self.loops -= 1;
-        self.env = join(before, std::mem::take(&mut self.env));
+        self.scope.types = join(before, std::mem::take(&mut self.scope.types));
     }
 
     /// いまの経路に、もう 1 つの経路（`other`）を合わせる。続きのない経路は含めない。
     fn merge(&mut self, other: Env, other_flow: Flow, flow: Flow) -> Flow {
         match (other_flow, flow) {
             (Flow::Next, Flow::Next) => {
-                self.env = join(other, std::mem::take(&mut self.env));
+                self.scope.types = join(other, std::mem::take(&mut self.scope.types));
                 Flow::Next
             }
             (Flow::Next, Flow::Leaves) => {
-                self.env = other;
+                self.scope.types = other;
                 Flow::Next
             }
             (Flow::Leaves, flow) => flow,
@@ -426,16 +333,16 @@ impl Analyzer<'_> {
         };
 
         // 条件を順に調べ、どれにも入らなかったときの変数。
-        let mut skipped = std::mem::take(&mut self.env);
+        let mut skipped = std::mem::take(&mut self.scope.types);
         let mut joined: Option<Env> = None;
         for (condition, statements) in branches {
-            self.env = skipped;
+            self.scope.types = skipped;
             if let Some(condition) = condition {
                 self.expression(condition);
             }
-            skipped = self.env.clone();
+            skipped = self.scope.types.clone();
             if self.statements(statements) == Flow::Next {
-                let after = std::mem::take(&mut self.env);
+                let after = std::mem::take(&mut self.scope.types);
                 joined = Some(match joined {
                     Some(joined) => join(joined, after),
                     None => after,
@@ -443,11 +350,11 @@ impl Analyzer<'_> {
             }
         }
         match (joined, has_else) {
-            (Some(joined), true) => self.env = joined,
-            (Some(joined), false) => self.env = join(skipped, joined),
-            (None, false) => self.env = skipped,
+            (Some(joined), true) => self.scope.types = joined,
+            (Some(joined), false) => self.scope.types = join(skipped, joined),
+            (None, false) => self.scope.types = skipped,
             (None, true) => {
-                self.env = skipped;
+                self.scope.types = skipped;
                 return Flow::Leaves;
             }
         }
@@ -455,7 +362,7 @@ impl Analyzer<'_> {
     }
 
     fn switch(&mut self, cases: &[SwitchCase]) {
-        let before = self.env.clone();
+        let before = self.scope.types.clone();
         let mut after = before.clone();
         for case in cases {
             let statements = match case {
@@ -467,79 +374,146 @@ impl Analyzer<'_> {
             };
             let flow = self.statements(statements);
             if flow == Flow::Next {
-                after = join(after, self.env.clone());
+                after = join(after, self.scope.types.clone());
                 // `break` がなければ、次の `case` に続く。
-                self.env = join(before.clone(), std::mem::take(&mut self.env));
+                self.scope.types = join(before.clone(), std::mem::take(&mut self.scope.types));
             } else {
-                self.env = before.clone();
+                self.scope.types = before.clone();
             }
         }
-        self.env = after;
+        self.scope.types = after;
     }
 
     fn function(&mut self, function: &Function) {
-        let env = self.parameters(&function.parameter_list);
-        self.isolated(env, |this| {
+        self.isolated(Scope::default(), |this| {
+            this.parameters(&function.parameter_list);
             this.statements(function.body.statements.as_slice());
         });
     }
 
     fn class_like(&mut self, name: &str, members: &[ClassLikeMember]) {
         let name = self.names.qualify(name);
-        let outer = self.class.replace(name.clone());
+        let outer = self.class.replace(name);
         for member in members {
-            let ClassLikeMember::Method(method) = member else {
-                continue;
-            };
-            let MethodBody::Concrete(body) = &method.body else {
-                continue;
-            };
-            let mut env = self.parameters(&method.parameter_list);
-            if !method
-                .modifiers
-                .iter()
-                .any(mago_syntax::cst::Modifier::is_static)
-            {
-                env.insert("this".into(), Type::class(&name));
+            match member {
+                ClassLikeMember::Method(method) => {
+                    let is_static = method
+                        .modifiers
+                        .iter()
+                        .any(mago_syntax::cst::Modifier::is_static);
+                    let scope = if is_static {
+                        Scope::default()
+                    } else {
+                        self.instance_scope()
+                    };
+                    self.isolated(scope, |this| {
+                        this.parameters(&method.parameter_list);
+                        if let MethodBody::Concrete(body) = &method.body {
+                            this.statements(body.statements.as_slice());
+                        }
+                    });
+                }
+                ClassLikeMember::Property(Property::Plain(property)) => {
+                    for item in &property.items {
+                        self.property_default(item);
+                    }
+                }
+                ClassLikeMember::Property(Property::Hooked(property)) => {
+                    self.property_default(&property.item);
+                    self.hooks(&property.hook_list);
+                }
+                ClassLikeMember::Constant(constant) => {
+                    for item in &constant.items {
+                        self.expression(item.value);
+                    }
+                }
+                ClassLikeMember::EnumCase(case) => {
+                    if let EnumCaseItem::Backed(item) = &case.item {
+                        self.expression(item.value);
+                    }
+                }
+                ClassLikeMember::TraitUse(_) => {}
             }
-            self.isolated(env, |this| {
-                this.statements(body.statements.as_slice());
-            });
         }
         self.class = outer;
     }
 
+    fn property_default(&mut self, item: &PropertyItem) {
+        if let PropertyItem::Concrete(item) = item {
+            self.expression(item.value);
+        }
+    }
+
+    fn hooks(&mut self, list: &PropertyHookList) {
+        for hook in &list.hooks {
+            let PropertyHookBody::Concrete(body) = &hook.body else {
+                continue;
+            };
+            self.isolated(self.instance_scope(), |this| {
+                if let Some(parameters) = &hook.parameter_list {
+                    this.parameters(parameters);
+                }
+                match body {
+                    PropertyHookConcreteBody::Block(block) => {
+                        this.statements(block.statements.as_slice());
+                    }
+                    PropertyHookConcreteBody::Expression(body) => {
+                        this.expression(body.expression);
+                    }
+                }
+            });
+        }
+    }
+
+    /// `$this` だけがある範囲。
+    fn instance_scope(&self) -> Scope {
+        let mut scope = Scope::default();
+        scope.types.insert("this".into(), self.this_class());
+        scope
+    }
+
     /// 別の変数の範囲で評価する。
-    fn isolated(&mut self, env: Env, evaluate: impl FnOnce(&mut Self)) {
-        let outer = std::mem::replace(&mut self.env, env);
+    fn isolated(&mut self, scope: Scope, evaluate: impl FnOnce(&mut Self)) {
+        let outer = std::mem::replace(&mut self.scope, scope);
         let loops = std::mem::take(&mut self.loops);
         evaluate(self);
         self.loops = loops;
-        self.env = outer;
+        self.scope = outer;
     }
 
-    fn parameters(&self, list: &FunctionLikeParameterList) -> Env {
-        let class = self.class.as_deref();
-        list.parameters
-            .iter()
-            .map(|parameter| {
-                let hint = parameter.hint.as_ref();
-                let r#type = hint.map_or(Type::Missing, |hint| hint_type(hint, &self.names, class));
-                let r#type = if parameter.ellipsis.is_some() {
-                    Type::array_of(r#type)
-                } else {
-                    r#type
-                };
-                (variable_name(&parameter.variable), r#type)
-            })
-            .collect()
+    fn parameters(&mut self, list: &FunctionLikeParameterList) {
+        for parameter in &list.parameters {
+            if let Some(default) = &parameter.default_value {
+                self.expression(default.value);
+            }
+            let class = self.this_class();
+            let r#type = parameter.hint.as_ref().map_or(Type::Missing, |hint| {
+                hint_type(hint, &self.names).bind(&class, &class)
+            });
+            let r#type = if parameter.ellipsis.is_some() {
+                Type::array_of(r#type)
+            } else {
+                r#type
+            };
+            // 引数は、外側の同じ名前の変数（アロー関数）とは別のもの。
+            self.scope
+                .declared
+                .remove(&variable_name(&parameter.variable));
+            self.declare(&parameter.variable, r#type);
+            if let Some(hooks) = &parameter.hooks {
+                self.hooks(hooks);
+            }
+        }
     }
 
-    fn call(&mut self, name: &str, span: &impl HasSpan, arguments: &[Type]) {
-        (self.on_call)(&FunctionCallSite {
-            name,
-            span: span.span(),
-            arguments,
-        });
+    /// 変数に値を入れる。
+    fn declare(&mut self, variable: &DirectVariable, r#type: Type) {
+        let name = variable_name(variable);
+        let range = TextRange::of(variable);
+        let declared = *self.scope.declared.entry(name.clone()).or_insert(range);
+        self.observer.expression(range, &r#type);
+        self.observer
+            .reference(range, Some(&Symbol::Variable(declared)));
+        self.scope.types.insert(name, r#type);
     }
 }
