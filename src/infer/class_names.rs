@@ -10,6 +10,7 @@ use mago_syntax::cst::{
 };
 
 use super::{Observer, Symbol};
+use crate::framework::Framework;
 use crate::index::Index;
 use crate::names::{NameScope, text, written};
 use crate::parse::TextRange;
@@ -17,12 +18,18 @@ use crate::parse::TextRange;
 /// 書かれたクラスの名前を、すべて `observer` に知らせる。
 ///
 /// `self`・`static` は囲んでいるクラスを、`parent` はその親を指すとする。使った関数・定数の名前は含まない。
-pub(super) fn visit(program: &Program, index: &Index, observer: &mut dyn Observer) {
+pub(super) fn visit(
+    program: &Program,
+    index: &Index,
+    framework: &Framework,
+    observer: &mut dyn Observer,
+) {
     let mut visitor = Visitor {
         names: NameScope::default(),
         class: None,
         parent: None,
         index,
+        framework,
         observer,
     };
     Node::Program(program).visit_children(|child| visitor.visit(child));
@@ -34,6 +41,7 @@ struct Visitor<'a> {
     class: Option<String>,
     parent: Option<String>,
     index: &'a Index,
+    framework: &'a Framework<'a>,
     observer: &'a mut dyn Observer,
 }
 
@@ -209,7 +217,7 @@ impl Visitor<'_> {
     }
 
     fn class(&self, full: &str) -> Option<Symbol> {
-        let class = self.index.class(full)?;
+        let class = self.framework.class(full)?;
         Some(Symbol::Class(class.name.clone()))
     }
 }

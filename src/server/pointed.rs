@@ -24,7 +24,8 @@ impl Pointed {
     pub fn at(program: &Program, index: &Index, offset: u32) -> Option<Self> {
         let Some(name) = name_at(program, offset) else {
             return Self::in_docblock(program, index, offset)
-                .or_else(|| Self::in_define(program, offset));
+                .or_else(|| Self::in_define(program, offset))
+                .or_else(|| Self::in_string(program, index, offset));
         };
         let mut pointed = Self::new(name, None);
         analyze(program, index, &mut pointed);
@@ -67,6 +68,17 @@ impl Pointed {
         ))
     }
 
+    /// `with('author.posts')` のように、推論が指すものを決めた文字列の中の名前。
+    fn in_string(program: &Program, index: &Index, offset: u32) -> Option<Self> {
+        let mut here = Here {
+            offset,
+            found: None,
+        };
+        analyze(program, index, &mut here);
+        let (name, symbol) = here.found?;
+        Some(Self::new(name, Some(symbol)))
+    }
+
     /// 参照を探す記号。[`Self::symbol`] に、推論が評価しない場所の変数を加えたもの。
     pub fn searched(&self, program: &Program) -> Option<Symbol> {
         self.symbol.clone().or_else(|| {
@@ -93,6 +105,23 @@ impl Observer for Pointed {
         // `App\Models\Post` の指すものは、最後の `Post` の範囲で知らせてくる。
         if range.end == self.name.end && range.start >= self.name.start {
             self.symbol = symbol.cloned();
+        }
+    }
+}
+
+/// 推論が知らせてくる、`offset` を含む名前。
+struct Here {
+    offset: u32,
+    found: Option<(TextRange, Symbol)>,
+}
+
+impl Observer for Here {
+    fn reference(&mut self, range: TextRange, symbol: Option<&Symbol>) {
+        if range.start <= self.offset
+            && self.offset <= range.end
+            && let Some(symbol) = symbol
+        {
+            self.found = Some((range, symbol.clone()));
         }
     }
 }

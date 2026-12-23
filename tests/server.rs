@@ -326,6 +326,7 @@ fn laravel_definitions() {
     let publisher = root.join("app/Services/PostPublisher.php");
     let newsletter = root.join("app/Mail/Newsletter.php");
     let controller = root.join("app/Http/Controllers/PostController.php");
+    let routes = root.join("routes/api.php");
     for (path, before, name, expected, declaration) in [
         (
             &publisher,
@@ -391,6 +392,21 @@ fn laravel_definitions() {
             "Model.php",
             "function load(",
         ),
+        // 文字列の中の、関係とコントローラーのメソッドの名前。
+        (
+            &controller,
+            "$post->load('",
+            "author",
+            "Post.php",
+            "function author",
+        ),
+        (
+            &routes,
+            "Route::get('/', '",
+            "latest",
+            "DraftController.php",
+            "function latest",
+        ),
     ] {
         let text = fs::read_to_string(path).unwrap();
         client.did_open(path, &text);
@@ -413,6 +429,10 @@ fn laravel_definitions() {
     let text = fs::read_to_string(&publisher).unwrap();
     let (line, column) = place(&text, "$item->publish();\n            //     ^^^^^^^ maybe");
     assert_eq!(client.definition(&publisher, (line, column + 7)), json!([]));
+    // 名前として使わない文字列。
+    let text = fs::read_to_string(&routes).unwrap();
+    let (line, column) = place(&text, "'drafts'");
+    assert_eq!(client.definition(&routes, (line, column + 1)), json!([]));
 }
 
 #[test]

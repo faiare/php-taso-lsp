@@ -26,6 +26,8 @@ const MAX_ITERATORS: usize = 4;
 /// 呼び出す関数かメソッド。
 pub(super) struct Signature<'a> {
     function: &'a Function,
+    /// 呼び出しに書く引数。フレームワークの渡すものは含まない。
+    parameters: &'a [Parameter],
     /// メソッドを使うオブジェクト。関数と、合併のどれのメソッドか決まらないときは `None`。
     receiver: Option<Receiver<'a>>,
     /// 引数を見ないと決まらない戻り値と、型宣言の型。
@@ -42,7 +44,12 @@ pub(super) struct Receiver<'a> {
 
 impl<'a> Signature<'a> {
     pub(super) fn parameters(&self) -> &'a [Parameter] {
-        &self.function.parameters
+        self.parameters
+    }
+
+    /// 先頭の `count` 個は、フレームワークが渡すとする。
+    pub(super) fn supply(&mut self, count: usize) {
+        self.parameters = self.parameters.get(count..).unwrap_or_default();
     }
 
     /// 合併のうちの、どのオブジェクトのものか分からないとする。
@@ -221,6 +228,7 @@ impl<'a> Analyzer<'a> {
         if !returned.has_placeholders() {
             let signature = Signature {
                 function,
+                parameters: &function.parameters,
                 receiver,
                 returned: None,
             };
@@ -234,6 +242,7 @@ impl<'a> Analyzer<'a> {
         let returned = written.has_placeholders().then_some((written, declared));
         let signature = Signature {
             function,
+            parameters: &function.parameters,
             receiver,
             returned,
         };
@@ -256,7 +265,9 @@ impl<'a> Analyzer<'a> {
                 parameters.map(|p| p.r#type.clone()).collect::<Vec<_>>()
             }
         };
-        types.iter().map(|t| context.resolve(t)).collect()
+        let supplied = signature.function.parameters.len() - signature.parameters.len();
+        let written = types.iter().skip(supplied);
+        written.map(|t| context.resolve(t)).collect()
     }
 
     /// 引数を見ずに分かる、引数の型。
@@ -282,6 +293,7 @@ impl<'a> Analyzer<'a> {
         };
         let mut context = self.context(Some(signature.function), signature.receiver.as_ref());
         context.inferred = Some(evaluated.inferred);
+        context.parameters = signature.parameters;
         context.passed = evaluated.passed.into();
         let returned = self
             .index
