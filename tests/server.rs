@@ -424,7 +424,7 @@ fn laravel_hovers() {
             &publisher,
             "newsletter->summary",
             12,
-            "App\\Mail\\Newsletter::summary(…): string",
+            "App\\Mail\\Newsletter::summary(): string",
         ),
         (
             &publisher,
@@ -637,9 +637,9 @@ fn declarations_of_php_itself_have_hovers_but_no_place() {
     let mut client = Client::open(&root, &json!({}));
     client.did_open(&path, text);
     for (needle, hover) in [
-        ("strlen", "function strlen(…): int"),
+        ("strlen", "function strlen(string $string): int"),
         ("ArrayObject", "class ArrayObject"),
-        ("getMessage", "Exception::getMessage(…): string"),
+        ("getMessage", "Exception::getMessage(): string"),
         ("$n", "$n: int"),
     ] {
         let place = place(text, needle);
@@ -654,6 +654,57 @@ fn declarations_of_php_itself_have_hovers_but_no_place() {
         client.defined(&path, place(text, "ArrayObject")),
         [("b.php".into(), 2)]
     );
+}
+
+#[test]
+fn constants_have_places_and_types() {
+    let text = "<?php
+namespace N;
+use const PHP_EOL;
+const LIMIT = 3;
+define('N\\\\NAME', 'x');
+class A { const SIZE = 1.5; const int TOTAL = 2; }
+echo \\n\\LIMIT . NAME . A::SIZE . A::TOTAL . -A::SIZE . PHP_EOL . PHP_VERSION;
+";
+    let root = project("constants", &[("a.php", text)]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open(&path, text);
+    let line = text.lines().nth(6).unwrap();
+    for (needle, skip, hover, target) in [
+        ("LIMIT", 0, "N\\LIMIT: int", Some(3)),
+        ("NAME", 0, "N\\NAME: string", Some(4)),
+        ("A::SIZE", 3, "N\\A::SIZE: float", Some(5)),
+        ("A::TOTAL", 3, "N\\A::TOTAL: int", Some(5)),
+        ("-A::SIZE", 4, "N\\A::SIZE: float", Some(5)),
+        ("PHP_VERSION", 0, "PHP_VERSION: string", None),
+    ] {
+        let place = (6, line.find(needle).unwrap() + skip);
+        assert_eq!(client.hover(&path, place), hover, "{needle}");
+        let target: Vec<_> = target
+            .map(|line| ("a.php".to_owned(), line))
+            .into_iter()
+            .collect();
+        assert_eq!(client.defined(&path, place), target, "{needle}");
+    }
+}
+
+#[test]
+fn hovers_show_parameters_as_declared() {
+    let text = "<?php
+class A { function m(self $a, ?int &$b, string ...$c): static {} }
+function f($x) {}
+(new A)->m(); f(1);
+";
+    let root = project("parameters", &[("a.php", text)]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open(&path, text);
+    assert_eq!(
+        client.hover(&path, (3, 9)),
+        "A::m(A $a, ?int &$b, string ...$c): static"
+    );
+    assert_eq!(client.hover(&path, (3, 14)), "function f($x)");
 }
 
 #[test]

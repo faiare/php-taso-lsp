@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::position::Encoding;
 use super::uri;
-use crate::index::{Class, ClassKind, FileSummary, Index, summarize};
+use crate::index::{Class, ClassKind, FileSummary, Function, Index, summarize};
 use crate::infer::{Observer, Symbol, analyze};
 use crate::parse::{TextRange, parse};
 use crate::types::Type;
@@ -132,6 +132,7 @@ impl Query {
         let mut at_name = AtName {
             name,
             symbol: None,
+            expression: None,
             r#type: Type::Missing,
         };
         analyze(program, &snapshot.index, &mut at_name);
@@ -177,8 +178,14 @@ impl Query {
             }
             Kind::Hover => {
                 let written = &text[name.start as usize..name.end as usize];
-                let Some(line) =
-                    describe(&snapshot.index, written, symbol.as_ref(), &at_name.r#type)
+                let is_member = matches!(symbol, Some(Symbol::Constant { .. }));
+                // `-$a` のような、名前より長い式の型は、名前の型ではない。
+                let evaluated = if is_member || at_name.expression == Some(name) {
+                    at_name.r#type.generalize()
+                } else {
+                    Type::Missing
+                };
+                let Some(line) = describe(&snapshot.index, written, symbol.as_ref(), &evaluated)
                 else {
                     return Some(empty);
                 };
@@ -228,12 +235,20 @@ fn find_name(node: Node, offset: u32, before: &mut Option<TextRange>) -> Option<
 struct AtName {
     name: TextRange,
     symbol: Option<Symbol>,
+    /// この名前で終わる、いちばん短い式（`$a` や `A::B`）。
+    expression: Option<TextRange>,
     r#type: Type,
 }
 
 impl Observer for AtName {
     fn expression(&mut self, range: TextRange, r#type: &Type) {
-        if range == self.name {
+        let ends_here = range.end == self.name.end && range.start <= self.name.start;
+        if ends_here
+            && self
+                .expression
+                .is_none_or(|known| range.start >= known.start)
+        {
+            self.expression = Some(range);
             self.r#type = r#type.clone();
         }
     }
@@ -251,6 +266,10 @@ fn declarations(summary: &FileSummary) -> Vec<(TextRange, Symbol)> {
     let mut found = Vec::new();
     for function in &summary.functions {
         found.push((function.range, Symbol::Function(function.name.clone())));
+    }
+    for constant in &summary.constants {
+        let symbol = Symbol::GlobalConstant(constant.name.clone());
+        found.push((constant.range, symbol));
     }
     for class in &summary.classes {
         let owner = || class.name.clone();
@@ -274,7 +293,7 @@ fn declarations(summary: &FileSummary) -> Vec<(TextRange, Symbol)> {
     found
 }
 
-/// 同じものを指すか。PHP は、クラスと関数とメソッドの名前の大文字と小文字を区別しない。
+/// 同じものを指すか。PHP は、クラスと関数とメソッドと名前空間の大文字と小文字を区別しない。
 fn same(left: &Symbol, right: &Symbol) -> bool {
     match (left, right) {
         (Symbol::Class(a), Symbol::Class(b)) | (Symbol::Function(a), Symbol::Function(b)) => {
@@ -285,6 +304,11 @@ fn same(left: &Symbol, right: &Symbol) -> bool {
         }
         (Symbol::Property { class: a, name: m }, Symbol::Property { class: b, name: n })
         | (Symbol::Constant { class: a, name: m }, Symbol::Constant { class: b, name: n }) => {
+            a.eq_ignore_ascii_case(b) && m == n
+        }
+        (Symbol::GlobalConstant(a), Symbol::GlobalConstant(b)) => {
+            let split = |name| str::rsplit_once(name, '\\').unwrap_or(("", name));
+            let ((a, m), (b, n)) = (split(a), split(b));
             a.eq_ignore_ascii_case(b) && m == n
         }
         _ => false,
@@ -300,6 +324,9 @@ fn declaring_files<'a>(index: &'a Index, symbol: &Symbol) -> Vec<&'a Path> {
         | Symbol::Property { class, .. }
         | Symbol::Constant { class, .. } => {
             index.classes(class).filter_map(|(path, _)| path).collect()
+        }
+        Symbol::GlobalConstant(name) => {
+            index.constants(name).filter_map(|(path, _)| path).collect()
         }
         Symbol::Variable(_) => Vec::new(),
     };
@@ -333,7 +360,7 @@ fn declared_in(
 
 /// ホバーに出す 1 行。伝えることがなければ `None`。
 ///
-/// 索引は引数を持たないので、関数の引数は `…` と書く。
+/// `evaluated` は、その名前を式として評価した型。
 fn describe(
     index: &Index,
     written: &str,
@@ -353,7 +380,7 @@ fn describe(
             if !written.starts_with('$') || !evaluated.is_defined() {
                 return None;
             }
-            typed(written.to_owned(), &evaluated.generalize())
+            typed(written.to_owned(), evaluated)
         }
         Some(Symbol::Class(name)) => {
             let kind = match index.class(name)?.kind {
@@ -364,14 +391,17 @@ fn describe(
             };
             format!("{kind} {name}")
         }
-        Some(Symbol::Function(name)) => typed(
-            format!("function {name}(…)"),
-            &index.function(name)?.returned,
-        ),
+        Some(Symbol::Function(name)) => {
+            let function = index.function(name)?;
+            let parameters = parameters(function, Type::clone);
+            typed(format!("function {name}({parameters})"), &function.returned)
+        }
+        Some(Symbol::GlobalConstant(name)) => typed(name.to_string(), evaluated),
         Some(symbol @ Symbol::Method { class, name }) => {
             let found = index.method(class, name)?;
+            let parameters = parameters(found.member, |r#type| declared_type(found.owner, r#type));
             typed(
-                format!("{symbol}(…)"),
+                format!("{symbol}({parameters})"),
                 &declared_type(found.owner, &found.member.returned),
             )
         }
@@ -384,12 +414,34 @@ fn describe(
         }
         Some(symbol @ Symbol::Constant { class, name }) => {
             let found = index.constant(class, name)?;
-            typed(
-                symbol.to_string(),
-                &declared_type(found.owner, &found.member.r#type),
-            )
+            let declared = declared_type(found.owner, &found.member.r#type).generalize();
+            let r#type = if declared.is_defined() {
+                &declared
+            } else {
+                evaluated
+            };
+            typed(symbol.to_string(), r#type)
         }
     })
+}
+
+/// 引数を、宣言の形で並べる。既定値は索引にないので書かない。
+fn parameters(function: &Function, resolve: impl Fn(&Type) -> Type) -> String {
+    let parameters = function.parameters.iter().map(|parameter| {
+        let r#type = resolve(&parameter.r#type);
+        let mut written = String::new();
+        if r#type.is_defined() {
+            written = format!("{type} ");
+        }
+        if parameter.by_reference {
+            written.push('&');
+        }
+        if parameter.variadic {
+            written.push_str("...");
+        }
+        written + "$" + &parameter.name
+    });
+    parameters.collect::<Vec<_>>().join(", ")
 }
 
 /// 宣言に書かれた型。`self` は、使うクラスで変わるトレイトのほかは、宣言したクラスにする。
