@@ -21,6 +21,7 @@ use super::{
 };
 use crate::docblock::{Name, Tag, TagKind, TypeSyntax, tags};
 use crate::documented::{DocScope, LocalNames};
+use crate::framework::facts;
 use crate::hint::{hint_type, parameter_type, with_default};
 use crate::names::{NameScope, text, variable_name, written};
 use crate::parse::TextRange;
@@ -128,6 +129,12 @@ impl<'a> Collector<'a> {
                 }
                 return;
             }
+            // 設定のファイル。
+            Statement::Return(r#return) => {
+                let facts = r#return.value.map(|value| facts::of_returned(value, names));
+                self.summary.framework = facts.flatten();
+                return;
+            }
             Statement::Function(function) => {
                 let mut declared = self.function(
                     function,
@@ -176,6 +183,12 @@ impl<'a> Collector<'a> {
             }
             _ => {}
         }
+        let attributes = match statement {
+            Statement::Class(syntax) => syntax.attribute_lists.as_slice(),
+            _ => &[],
+        };
+        let members = members.as_slice();
+        class.framework = facts::of_class(&class.name, &class.parents, attributes, members, names);
         self.summary.classes.push(class);
     }
 
@@ -353,6 +366,7 @@ impl<'a> Collector<'a> {
             r#abstract: false,
             r#final: false,
             attribute: None,
+            framework: None,
         };
         let mut docs = docblock.map_or_else(ClassDocs::default, |d| class_docs(d, names));
         let local = docs.local_names();

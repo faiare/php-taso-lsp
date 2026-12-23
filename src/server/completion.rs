@@ -225,14 +225,17 @@ pub fn signature_help(index: &Index, text: &str, offset: usize) -> Option<Value>
         Symbol::Method { class, name } => method_parameters(index, &index.method(class, name)?),
         _ => return None,
     };
-    let parameters = parameters.into_iter().map(|label| ParameterInformation {
+    let declared = describe(index, "", Some(&found.symbol), &Type::Missing)?;
+    let written = parameters.get(found.supplied..)?;
+    let label = declared.replacen(&parameters.join(", "), &written.join(", "), 1);
+    let parameters = written.iter().cloned().map(|label| ParameterInformation {
         label: ParameterLabel::Simple(label),
         documentation: None,
     });
     let active = u32::try_from(found.active).ok();
     Some(json!(SignatureHelp {
         signatures: vec![SignatureInformation {
-            label: describe(index, "", Some(&found.symbol), &Type::Missing)?,
+            label,
             documentation: None,
             parameters: Some(parameters.collect()),
             active_parameter: None,

@@ -7,14 +7,17 @@ declare(strict_types=1);
 
 use App\Contracts\Publishable;
 use App\Mail\Newsletter;
+use App\Models\Draft;
 use App\Models\Post;
 use App\Models\User;
+use App\Services\DraftDesk;
 use App\Services\PostPublisher;
 use App\Services\PostReport;
 use Illuminate\Contracts\Console\Kernel as ConsoleKernel;
 use Illuminate\Contracts\Http\Kernel;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
+use Illuminate\Support\Str;
 
 require __DIR__.'/check/Sample.php';
 
@@ -57,9 +60,42 @@ $sample = new class('laravel', ['app', 'bootstrap', 'database', 'routes']) exten
         {
             public function publish(): void {}
         };
+        $this->drafts($id);
+
         $publisher = app(PostPublisher::class);
+        // 外部キーの制約がないので、書いた人のいない記事もある。
+        $orphan = Post::factory()->create();
+        $orphan->author->delete();
+        expect('News: Weekly by ', $publisher->run($orphan->fresh()));
         expect(null, $publisher->run($other));
         expect(3, $publisher->runAll([$other, Newsletter::make('x'), Post::factory()->published()->create()]));
+    }
+
+    private function drafts(int $id): void
+    {
+        $desk = app(DraftDesk::class);
+        expect(1, $desk->waiting());
+        expect(['waiting' => 1, 'same' => 1], $this->send('GET', '/drafts'));
+        expect(['user' => null, 'found' => 1, 'room' => 'main'], $desk->describe('First post'));
+        auth()->setUser(User::first());
+        expect(['user' => 'Aiko', 'found' => 1, 'room' => 'main'], $this->send('GET', '/drafts/First%20post'));
+
+        // 列がまだないので、値を入れていない下書きでは null になる。
+        $draft = Draft::findOrFail($id);
+        expect('Aiko First 10 Published  3', $desk->review($draft));
+        $draft->checked_at = '2026-01-02 03:04:05';
+        $draft->status = null;
+        expect('Aiko First 10  2026-01-02 3', $desk->review($draft));
+    }
+
+    /** スコープとアクセサー。綴りは Laravel の関数で作る。 */
+    public function spellings(string $method): array
+    {
+        return match (1) {
+            preg_match('/^scope([A-Z]\w*)$/', $method, $match) => [lcfirst($match[1])],
+            preg_match('/^get([A-Z]\w*)Attribute$/', $method, $match) => [Str::snake($match[1])],
+            default => [Str::snake($method)],
+        };
     }
 
     public function argument(object $value): ?object

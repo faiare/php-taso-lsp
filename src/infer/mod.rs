@@ -30,6 +30,7 @@ use mago_syntax::cst::{
 
 use crate::docblock::{TagKind, tags};
 use crate::documented::{DocScope, LocalNames};
+use crate::framework::Framework;
 use crate::hint::{hint_type, parameter_type};
 use crate::index::{self, Accepted, Class, Index, Template};
 use crate::names::{NameScope, namespace_body, text, variable_name};
@@ -109,10 +110,12 @@ impl Scope {
 ///
 /// `index` には、このファイルの宣言も入れておく。
 pub fn analyze(program: &Program, index: &Index, observer: &mut dyn Observer) {
-    class_names::visit(program, index, observer);
+    let framework = Framework::of(index);
+    class_names::visit(program, index, &framework, observer);
     let deferred = Deferred::new(program);
     let mut analyzer = Analyzer {
         index,
+        framework: &framework,
         observer,
         trivia: program.trivia.as_slice(),
         deferred: &deferred,
@@ -131,6 +134,7 @@ pub fn analyze(program: &Program, index: &Index, observer: &mut dyn Observer) {
 
 struct Analyzer<'a> {
     index: &'a Index,
+    framework: &'a Framework<'a>,
     observer: &'a mut dyn Observer,
     trivia: &'a [Trivia<'a>],
     deferred: &'a Deferred<'a>,

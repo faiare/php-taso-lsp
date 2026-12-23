@@ -6,6 +6,7 @@ mod annotations;
 mod broken;
 mod docblock;
 mod keywords;
+mod laravel;
 mod members;
 mod names;
 mod samples;

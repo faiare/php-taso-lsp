@@ -3,6 +3,7 @@
 pub mod completion;
 pub mod docblock;
 pub mod documented;
+mod framework;
 pub mod hint;
 pub mod index;
 pub mod infer;

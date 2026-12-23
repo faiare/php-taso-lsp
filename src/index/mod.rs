@@ -17,6 +17,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::documented::LocalNames;
+use crate::framework::facts::{ClassFacts, FileFacts};
 use crate::names::NameScope;
 use crate::parse::TextRange;
 use crate::types::Type;
@@ -39,6 +40,9 @@ pub struct FileSummary {
     pub words: Words,
     /// `const` と `define` の定数。
     pub constants: Vec<Constant>,
+    /// フレームワークの設定のファイルに書かれたこと。
+    #[serde(skip)]
+    pub(crate) framework: Option<Box<FileFacts>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +80,9 @@ pub struct Class {
     pub r#final: bool,
     /// `#[Attribute]` の付いたクラスの、付けられる相手（[`attribute_target`] の和）。
     pub attribute: Option<u8>,
+    /// フレームワークの規則が使うこと。
+    #[serde(skip)]
+    pub(crate) framework: Option<Box<ClassFacts>>,
 }
 
 /// 属性を付けられる相手。値は PHP の `Attribute::TARGET_*` と同じ。

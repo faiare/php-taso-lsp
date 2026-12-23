@@ -13,6 +13,7 @@ mod place;
 mod signature;
 mod view;
 
+use crate::framework::Framework;
 use crate::index::Index;
 use crate::infer::{SUPERGLOBALS, Symbol};
 use crate::parse::TextRange;
@@ -244,7 +245,10 @@ impl Request<'_> {
 
     /// 書かれた名前の指すクラス。
     fn named(&self, written: &str) -> Type {
-        Type::class(&self.marked.header().names.documented_class(written))
+        let name = self.marked.header().names.documented_class(written);
+        let framework = Framework::of(self.index);
+        let class = framework.class(&name);
+        Type::class(class.map_or(&*name, |class| &*class.name))
     }
 
     fn variables(&self, prefix: &str) -> Vec<Item> {

@@ -9,6 +9,7 @@ use mago_syntax::cst::{ArgumentList, Expression, Node, Program};
 use super::frame::Frames;
 use super::header::Header;
 use super::place::{Place, place};
+use crate::framework::Framework;
 use crate::index::Index;
 use crate::infer::{Observer, Symbol, analyze};
 use crate::names::NameScope;
@@ -84,35 +85,69 @@ impl Marked {
     }
 
     /// 引数の並びが `start` で始まる呼び出しの、呼ぶもの。
-    pub fn callee(&self, index: &Index, frames: &Frames, start: usize) -> Option<Symbol> {
+    pub fn callee(&self, index: &Index, frames: &Frames, start: usize) -> Option<Callee> {
         self.find(frames, |program| {
-            let callee = callee(Node::Program(program), start, &mut NameScope::default())?;
-            let class = match callee {
-                Callee::Named(range) => {
+            let written = written_callee(Node::Program(program), start, &mut NameScope::default())?;
+            let class = match written {
+                Written::Named { object, name } => {
                     let mut seen = Named {
-                        range,
+                        name,
                         symbol: None,
+                        object: object.map(|range| Typed {
+                            range,
+                            r#type: None,
+                        }),
                     };
                     analyze(program, index, &mut seen);
-                    return seen.symbol;
+                    let object = seen.object.and_then(|object| object.r#type);
+                    let object = object.unwrap_or_default();
+                    // 位置より前にある名前なので、後ろを捨てたソースでも同じ場所にある。
+                    let name = self.source.get(name.start as usize..name.end as usize)?;
+                    let from = frames.class();
+                    return Some(Callee {
+                        symbol: seen.symbol?,
+                        supplied: supplied(index, object, name, from.as_deref()),
+                    });
                 }
-                Callee::New(range) => {
+                Written::New(class) => {
                     let mut seen = Typed {
-                        range,
+                        range: class,
                         r#type: None,
                     };
                     analyze(program, index, &mut seen);
                     seen.r#type?.named_class().class_name()?.clone()
                 }
-                Callee::Attribute(name) => name.into(),
+                Written::Attribute(name) => name.into(),
             };
             let found = index.method(&class, "__construct")?;
-            Some(Symbol::Method {
-                class: found.owner.name.clone(),
-                name: found.member.name.clone(),
+            Some(Callee {
+                symbol: Symbol::Method {
+                    class: found.owner.name.clone(),
+                    name: found.member.name.clone(),
+                },
+                supplied: 0,
             })
         })
     }
+}
+
+/// 呼び出しの行き先。
+pub struct Callee {
+    pub symbol: Symbol,
+    /// フレームワークが渡すので書かない、先頭の引数の数。
+    pub supplied: usize,
+}
+
+/// クラス `from` の中で `object` の `name` を呼ぶときの、[`Callee::supplied`]。
+fn supplied(index: &Index, object: Type, name: &str, from: Option<&str>) -> usize {
+    let object = object.named_class().strip_null();
+    let Some(class) = object.class_name() else {
+        return 0;
+    };
+    let found = index.method(class, name);
+    let framework = Framework::of(index);
+    let method = framework.method((class, name), &object, from, found);
+    method.map_or(0, |method| method.supplied)
 }
 
 struct Typed {
@@ -129,14 +164,22 @@ impl Observer for Typed {
 }
 
 struct Named {
-    range: TextRange,
+    name: TextRange,
     symbol: Option<Symbol>,
+    /// メソッドを呼ぶ相手。
+    object: Option<Typed>,
 }
 
 impl Observer for Named {
+    fn expression(&mut self, range: TextRange, r#type: &Type) {
+        if let Some(object) = &mut self.object {
+            object.expression(range, r#type);
+        }
+    }
+
     fn reference(&mut self, range: TextRange, symbol: Option<&Symbol>) {
         // `A\foo` の指すものは、最後の `foo` の範囲で知らせてくる。
-        if range.end == self.range.end && range.start >= self.range.start {
+        if range.end == self.name.end && range.start >= self.name.start {
             self.symbol = symbol.cloned();
         }
     }
@@ -187,17 +230,25 @@ fn object<'a>(node: Node<'a, 'a>, offset: usize) -> Option<&'a Expression<'a>> {
     })
 }
 
-enum Callee {
-    /// 関数かメソッドの名前。
-    Named(TextRange),
+/// 書かれた呼び出し。
+enum Written {
+    /// 関数かメソッドの名前。`object` は、メソッドの `->` か `::` の左。
+    Named {
+        object: Option<TextRange>,
+        name: TextRange,
+    },
     /// `new` の後の式。
     New(TextRange),
     /// 属性のクラスの完全な名前。
     Attribute(String),
 }
 
-fn callee(node: Node, start: usize, names: &mut NameScope) -> Option<Callee> {
+fn written_callee(node: Node, start: usize, names: &mut NameScope) -> Option<Written> {
     let starts = |list: &ArgumentList| list.left_parenthesis.start.offset as usize == start;
+    let named = |object: Option<&Expression>, name| {
+        let object = object.map(TextRange::of);
+        Some(Written::Named { object, name })
+    };
     let found = match node {
         Node::Namespace(namespace) => {
             *names = NameScope::of(namespace);
@@ -208,25 +259,25 @@ fn callee(node: Node, start: usize, names: &mut NameScope) -> Option<Callee> {
             None
         }
         Node::FunctionCall(call) if starts(&call.argument_list) => {
-            Some(Callee::Named(TextRange::of(call.function)))
+            named(None, TextRange::of(call.function))
         }
         Node::MethodCall(call) if starts(&call.argument_list) => {
-            Some(Callee::Named(TextRange::of(&call.method)))
+            named(Some(call.object), TextRange::of(&call.method))
         }
         Node::NullSafeMethodCall(call) if starts(&call.argument_list) => {
-            Some(Callee::Named(TextRange::of(&call.method)))
+            named(Some(call.object), TextRange::of(&call.method))
         }
         Node::StaticMethodCall(call) if starts(&call.argument_list) => {
-            Some(Callee::Named(TextRange::of(&call.method)))
+            named(Some(call.class), TextRange::of(&call.method))
         }
         Node::Instantiation(new) if new.argument_list.as_ref().is_some_and(starts) => {
-            Some(Callee::New(TextRange::of(new.class)))
+            Some(Written::New(TextRange::of(new.class)))
         }
         Node::Attribute(attribute) => attribute
             .argument_list
             .as_ref()
             .filter(|list| list.span().start.offset as usize == start)
-            .map(|_| Callee::Attribute(names.class(&attribute.name))),
+            .map(|_| Written::Attribute(names.class(&attribute.name))),
         _ => None,
     };
     found.or_else(|| {
@@ -235,7 +286,7 @@ fn callee(node: Node, start: usize, names: &mut NameScope) -> Option<Callee> {
             // `use` は、前にあるものをすべて読む。
             let is_before = TextRange::of(&child).start as usize <= start;
             if found.is_none() && is_before {
-                found = callee(child, start, names);
+                found = written_callee(child, start, names);
             }
         });
         found
