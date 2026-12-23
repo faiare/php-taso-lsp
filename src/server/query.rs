@@ -454,8 +454,9 @@ fn documented_parameters(snapshot: &Snapshot, symbol: &Symbol) -> Option<String>
             return None;
         }
         let lines = written
-            .lines()
+            .split(['\n', '\r'])
             .map(|line| line.trim().trim_start_matches('*').trim_start());
+        let lines = lines.filter(|line| !line.is_empty());
         Some(lines.collect::<Vec<_>>().join(" "))
     })
 }

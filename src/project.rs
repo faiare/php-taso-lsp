@@ -1,5 +1,7 @@
 //! プロジェクトのファイルを読んで、索引を作る。
 
+use std::fs::File;
+use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
@@ -14,6 +16,11 @@ use crate::stubs;
 /// Laravel Idea が `vendor` に作るディレクトリ。`Request` や `Builder`、アプリのモデルと同じ名前の、中身のない
 /// クラスが入っていて、本物を隠す。
 const GENERATED: &str = "_laravel_idea";
+
+/// 索引に入れるファイルの大きさの上限。構文木は、要素の多い配列でソースの約 100 倍のメモリを使う。
+///
+/// 実際のコードで最も大きいのは、Composer の `autoload_static.php` などの約 1.6 MB。
+const MAX_SIZE: u64 = 4 * 1024 * 1024;
 
 /// `directory` の下の PHP のファイル。シンボリックリンクと [`GENERATED`] はたどらない。
 ///
@@ -74,17 +81,28 @@ pub fn summarize_source(arena: &LocalArena, source: &[u8]) -> Option<FileSummary
     catch_unwind(AssertUnwindSafe(|| summarize(parse(arena, source)))).ok()
 }
 
-/// ファイルを並列に読んで、宣言を集める。読めないファイルは飛ばす。
+/// ファイルの内容。読めないか、[`MAX_SIZE`] を超えるなら `None`。
+fn read(path: &Path) -> Option<Vec<u8>> {
+    let mut source = Vec::new();
+    // 読む間に増えても、上限までしか読まない。
+    let file = File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size > MAX_SIZE {
+        return None;
+    }
+    source.reserve_exact(usize::try_from(size).ok()? + 1);
+    file.take(MAX_SIZE + 1).read_to_end(&mut source).ok()?;
+    (source.len() as u64 <= MAX_SIZE).then_some(source)
+}
+
+/// ファイルを並列に読んで、宣言を集める。読めないファイルと、大きすぎるファイルは飛ばす。
 ///
 /// `done` は、1 つ終わるごとに呼ぶ。
 pub fn summarize_files(files: Vec<PathBuf>, done: impl Fn() + Sync) -> Vec<(PathBuf, FileSummary)> {
     files
         .into_par_iter()
         .map_init(LocalArena::new, |arena, path| {
-            let source = fs::read(&path);
-            let summary = source
-                .ok()
-                .and_then(|source| summarize_source(arena, &source));
+            let summary = read(&path).and_then(|source| summarize_source(arena, &source));
             arena.reset();
             done();
             Some((path, summary?))
@@ -109,4 +127,31 @@ pub fn index_files(files: Vec<PathBuf>, done: impl Fn() + Sync) -> Index {
 /// `directory` を読めないとき。読めないファイルは飛ばす。
 pub fn index_directory(directory: &Path) -> io::Result<Index> {
     Ok(index_files(php_files(directory)?, || {}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_over_the_limit_are_skipped() {
+        let directory =
+            std::env::temp_dir().join(format!("php-taso-lsp-size-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let limit = usize::try_from(MAX_SIZE).unwrap();
+        let mut files = Vec::new();
+        for (name, size) in [("kept.php", limit), ("skipped.php", limit + 1)] {
+            let mut source = b"<?php class A {} //".to_vec();
+            source.resize(size, b'x');
+            files.push(directory.join(name));
+            fs::write(directory.join(name), source).unwrap();
+        }
+        let found = summarize_files(files, || {});
+        fs::remove_dir_all(&directory).unwrap();
+        let names: Vec<_> = found
+            .iter()
+            .map(|(path, _)| path.file_name().unwrap())
+            .collect();
+        assert_eq!(names, ["kept.php"]);
+    }
 }

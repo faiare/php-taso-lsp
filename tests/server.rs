@@ -2659,3 +2659,32 @@ fn diagnostics_asked_before_an_edit_are_those_of_the_edited_text() {
     let error = client.response(cancelled);
     assert_eq!(error["error"]["code"], REQUEST_CANCELLED);
 }
+
+/// 開いたコードの中の文字で、ホバーのコードの囲みを抜けられない。
+#[test]
+fn hovers_stay_inside_the_code_block() {
+    let source = "<?php
+/** @method int a(string $x = '
+ * ```
+ * [link](https://example.com)') */
+class A { const C = '
+```
+[link](https://example.com)'; function m($p = '
+```
+[link](https://example.com)') {} }
+(new A)->a(); A::C; (new A)->m();
+";
+    let root = project("fences", &[("a.php", source)]);
+    let path = root.join("a.php");
+    let capabilities = json!({"textDocument": {"hover": {"contentFormat": ["markdown"]}}});
+    let mut client = Client::open(&root, &capabilities);
+    client.did_open(&path, source);
+    for column in [9, 17, 30] {
+        let hover = client.hover(&path, (9, column));
+        let lines: Vec<_> = hover.lines().collect();
+        assert!(
+            matches!(lines[..], ["```php", line, "```"] if !line.starts_with("```")),
+            "{column}: {hover}"
+        );
+    }
+}
