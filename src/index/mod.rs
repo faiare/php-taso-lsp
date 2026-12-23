@@ -13,6 +13,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::documented::LocalNames;
+use crate::names::NameScope;
 use crate::parse::TextRange;
 use crate::types::Type;
 
@@ -26,6 +27,8 @@ pub use members::Found;
 pub struct FileSummary {
     pub classes: Vec<Class>,
     pub functions: Vec<Function>,
+    /// `const` と `define` の定数。
+    pub constants: Vec<Constant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +52,11 @@ pub struct Class {
     pub parents: Vec<Arc<str>>,
     pub interfaces: Vec<Arc<str>>,
     pub traits: Vec<Arc<str>>,
+    /// `insteadof` で使わないとした、トレイトとメソッドの名前。
+    pub excluded: Vec<(Arc<str>, Arc<str>)>,
+    pub aliases: Vec<TraitAlias>,
+    /// 列挙型の値の型。
+    pub backing: Option<Type>,
     pub methods: Vec<Function>,
     pub properties: Vec<Property>,
     pub constants: Vec<Constant>,
@@ -83,8 +91,6 @@ pub struct Template {
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FunctionDocs {
     pub templates: Vec<Template>,
-    /// `@param` の、変数の名前（`$` は付けない）と型。型引数による型は [`Type::Missing`]。
-    pub parameters: Vec<(Arc<str>, Type)>,
     /// [`Function::returned`] が `@return` の型か。
     pub returns: bool,
     /// 型宣言の戻り値の型。`@return` と違う名前のクラスがあるときだけ持ち、どちらが詳しいかを、
@@ -111,6 +117,15 @@ pub fn local_names(templates: &[Template]) -> LocalNames {
         .collect()
 }
 
+/// トレイトのメソッドに付けた別の名前（`as`）。
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TraitAlias {
+    /// 書かれていなければ、使うトレイトのどれか。
+    pub r#trait: Option<Arc<str>>,
+    pub method: Arc<str>,
+    pub alias: Arc<str>,
+}
+
 /// 関数かメソッド。
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Function {
@@ -118,9 +133,22 @@ pub struct Function {
     pub name: Arc<str>,
     #[serde(skip)]
     pub range: TextRange,
+    pub parameters: Vec<Parameter>,
     pub returned: Type,
     /// ないことが多いので、別に置く。
     pub documented: Option<Box<FunctionDocs>>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct Parameter {
+    /// `$` は付けない。
+    pub name: Arc<str>,
+    /// 可変長の引数では、1 つずつの型。`@param` があれば、それで詳しくしたもの。
+    pub r#type: Type,
+    /// [`Self::type`] が `@param` の型か。
+    pub documented: bool,
+    pub by_reference: bool,
+    pub variadic: bool,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -130,15 +158,30 @@ pub struct Property {
     #[serde(skip)]
     pub range: TextRange,
     pub r#type: Type,
+    /// 読み書きのときに動く処理（フック）がある。
+    pub hooked: bool,
 }
 
-/// クラスの定数か、列挙型の `case`。
+/// 定数か、列挙型の `case`。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Constant {
+    /// クラスの外の定数は完全な名前。
     pub name: Arc<str>,
     #[serde(skip)]
     pub range: TextRange,
+    /// 書かれた型か、`case` の型。
     pub r#type: Type,
+    /// `case` にはない。
+    pub value: Option<ConstantValue>,
+    /// `if` の中の宣言。別の値で宣言されていることがある。
+    pub conditional: bool,
+}
+
+/// 定数の値の式。ほかの定数を使うことがあるので、書かれたまま残し、使うときに評価する。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConstantValue {
+    pub source: Arc<[u8]>,
+    pub names: Arc<NameScope>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +198,7 @@ pub struct Index {
     /// 小文字にした完全な名前から、宣言の場所（先に入れたものから）。
     classes: HashMap<Box<str>, Vec<Location>>,
     functions: HashMap<Box<str>, Vec<Location>>,
+    constants: HashMap<Box<str>, Vec<Location>>,
     php: Arc<Php>,
 }
 
@@ -164,6 +208,7 @@ struct Php {
     summary: FileSummary,
     classes: HashMap<Box<str>, usize>,
     functions: HashMap<Box<str>, usize>,
+    constants: HashMap<Box<str>, usize>,
 }
 
 impl Index {
@@ -172,9 +217,11 @@ impl Index {
     pub fn with_php(php: FileSummary) -> Self {
         let classes = php.classes.iter().map(|class| &class.name);
         let functions = php.functions.iter().map(|function| &function.name);
+        let constants = php.constants.iter().map(|constant| &constant.name);
         let php = Php {
-            classes: positions(classes),
-            functions: positions(functions),
+            classes: positions(classes, str::to_ascii_lowercase),
+            functions: positions(functions, str::to_ascii_lowercase),
+            constants: positions(constants, constant_key),
             summary: php,
         };
         Self {
@@ -199,14 +246,16 @@ impl Index {
             }
         };
         for (position, class) in summary.classes.iter().enumerate() {
-            add(&mut self.classes, &class.name, Location { file, position });
+            let name = class.name.to_ascii_lowercase();
+            add(&mut self.classes, name, Location { file, position });
         }
         for (position, function) in summary.functions.iter().enumerate() {
-            add(
-                &mut self.functions,
-                &function.name,
-                Location { file, position },
-            );
+            let name = function.name.to_ascii_lowercase();
+            add(&mut self.functions, name, Location { file, position });
+        }
+        for (position, constant) in summary.constants.iter().enumerate() {
+            let name = constant_key(&constant.name);
+            add(&mut self.constants, name, Location { file, position });
         }
         self.files[file] = Some((path, Arc::new(summary)));
     }
@@ -223,10 +272,17 @@ impl Index {
             return;
         };
         for class in &summary.classes {
-            drop_file(&mut self.classes, &class.name, file);
+            drop_file(&mut self.classes, &class.name.to_ascii_lowercase(), file);
         }
         for function in &summary.functions {
-            drop_file(&mut self.functions, &function.name, file);
+            drop_file(
+                &mut self.functions,
+                &function.name.to_ascii_lowercase(),
+                file,
+            );
+        }
+        for constant in &summary.constants {
+            drop_file(&mut self.constants, &constant_key(&constant.name), file);
         }
     }
 
@@ -250,26 +306,38 @@ impl Index {
     ///
     /// PHP の標準の宣言はソースがないので、ファイルを `None` として最後に返す。
     pub fn classes(&self, name: &str) -> impl Iterator<Item = (Option<&Path>, &Class)> {
-        let php = self.php.classes.get(name.to_ascii_lowercase().as_str());
-        self.locate(&self.classes, name)
+        let key = name.to_ascii_lowercase();
+        let php = self.php.classes.get(key.as_str());
+        self.locate(&self.classes, &key)
             .map(|(path, summary, at)| (Some(path), &summary.classes[at]))
             .chain(php.map(|at| (None, &self.php.summary.classes[*at])))
     }
 
     /// 同じ名前の関数の宣言すべてと、そのファイル。標準の関数は [`Self::classes`] と同じ。
     pub fn functions(&self, name: &str) -> impl Iterator<Item = (Option<&Path>, &Function)> {
-        let php = self.php.functions.get(name.to_ascii_lowercase().as_str());
-        self.locate(&self.functions, name)
+        let key = name.to_ascii_lowercase();
+        let php = self.php.functions.get(key.as_str());
+        self.locate(&self.functions, &key)
             .map(|(path, summary, at)| (Some(path), &summary.functions[at]))
             .chain(php.map(|at| (None, &self.php.summary.functions[*at])))
+    }
+
+    /// 同じ名前の、クラスの外の定数の宣言すべてと、そのファイル。
+    /// 標準の定数は [`Self::classes`] と同じ。
+    pub fn constants(&self, name: &str) -> impl Iterator<Item = (Option<&Path>, &Constant)> {
+        let key = constant_key(name);
+        let php = self.php.constants.get(key.as_str());
+        self.locate(&self.constants, &key)
+            .map(|(path, summary, at)| (Some(path), &summary.constants[at]))
+            .chain(php.map(|at| (None, &self.php.summary.constants[*at])))
     }
 
     fn locate<'a>(
         &'a self,
         table: &'a HashMap<Box<str>, Vec<Location>>,
-        name: &str,
-    ) -> impl Iterator<Item = (&'a Path, &'a FileSummary, usize)> {
-        let locations = table.get(name.to_ascii_lowercase().as_str());
+        key: &str,
+    ) -> impl Iterator<Item = (&'a Path, &'a FileSummary, usize)> + use<'a> {
+        let locations = table.get(key);
         locations.into_iter().flatten().filter_map(|location| {
             let (path, summary) = self.files[location.file].as_ref()?;
             Some((&**path, &**summary, location.position))
@@ -277,26 +345,34 @@ impl Index {
     }
 }
 
-fn positions<'a>(names: impl Iterator<Item = &'a Arc<str>>) -> HashMap<Box<str>, usize> {
+/// 名前空間だけ、大文字と小文字を区別しない。
+fn constant_key(name: &str) -> String {
+    match name.rsplit_once('\\') {
+        Some((namespace, name)) => format!("{}\\{name}", namespace.to_ascii_lowercase()),
+        None => name.to_owned(),
+    }
+}
+
+/// `key` は、名前から表の見出しを作る。
+fn positions<'a>(
+    names: impl Iterator<Item = &'a Arc<str>>,
+    key: impl Fn(&str) -> String,
+) -> HashMap<Box<str>, usize> {
     names
         .enumerate()
-        .map(|(at, name)| (name.to_ascii_lowercase().into(), at))
+        .map(|(at, name)| (key(name).into(), at))
         .collect()
 }
 
-fn add(table: &mut HashMap<Box<str>, Vec<Location>>, name: &str, location: Location) {
-    table
-        .entry(name.to_ascii_lowercase().into())
-        .or_default()
-        .push(location);
+fn add(table: &mut HashMap<Box<str>, Vec<Location>>, key: String, location: Location) {
+    table.entry(key.into()).or_default().push(location);
 }
 
-fn drop_file(table: &mut HashMap<Box<str>, Vec<Location>>, name: &str, file: usize) {
-    let name = name.to_ascii_lowercase();
-    if let Some(locations) = table.get_mut(name.as_str()) {
+fn drop_file(table: &mut HashMap<Box<str>, Vec<Location>>, key: &str, file: usize) {
+    if let Some(locations) = table.get_mut(key) {
         locations.retain(|location| location.file != file);
         if locations.is_empty() {
-            table.remove(name.as_str());
+            table.remove(key);
         }
     }
 }
@@ -397,5 +473,57 @@ mod tests {
         assert_eq!(&*index.property("C", "p").unwrap().owner.name, "T");
         assert_eq!(&*index.constant("C", "X").unwrap().owner.name, "J");
         assert!(index.constant("C", "x").is_none());
+    }
+
+    #[test]
+    fn trait_methods_follow_insteadof_and_as() {
+        let mut index = Index::default();
+        index.set(
+            "a.php".into(),
+            summary(
+                "<?php
+                trait A { function hi() {} function own() {} }
+                trait B { function hi() {} function own() {} public $second; }
+                class C {
+                    use A, B { B::hi insteadof A; A::hi as protected first; own as second; hi as private; }
+                    function own() {}
+                }
+                class D extends C {}
+                trait Loop { use Loop { a as b; b as a; } }",
+            ),
+        );
+        let method = |class: &str, name: &str| {
+            let found = index.method(class, name)?;
+            Some(format!("{}::{}", found.owner.name, found.member.name))
+        };
+        assert_eq!(method("C", "hi").as_deref(), Some("B::hi"));
+        assert_eq!(method("C", "First").as_deref(), Some("A::hi"));
+        assert_eq!(method("D", "first").as_deref(), Some("A::hi"));
+        assert_eq!(method("C", "second").as_deref(), Some("A::own"));
+        assert_eq!(method("C", "own").as_deref(), Some("C::own"));
+        assert_eq!(&*index.property("C", "second").unwrap().owner.name, "B");
+        assert!(index.property("C", "first").is_none());
+        assert!(index.method("Loop", "a").is_none());
+    }
+
+    #[test]
+    fn constants_are_found_by_their_exact_name() {
+        let mut index = Index::default();
+        let source = "<?php
+            namespace App { const A = 1; if (!defined('App\\\\B')) { define('\\App\\B', 2); } }
+            namespace { if (X): define('C', 3); else: define('C', 4); endif; define($name, 5); }";
+        index.set("a.php".into(), summary(source));
+        let conditional = |name: &str| {
+            let found = index.constants(name);
+            found.map(|(_, c)| c.conditional).collect::<Vec<_>>()
+        };
+        assert_eq!(conditional("app\\A"), [false]);
+        assert_eq!(conditional("App\\B"), [true]);
+        assert!(conditional("App\\b").is_empty());
+        assert_eq!(conditional("C"), [true, true]);
+
+        index.set("a.php".into(), summary("<?php const C = 1;"));
+        assert_eq!(index.constants("App\\A").count(), 0);
+        assert_eq!(index.constants("C").count(), 1);
     }
 }

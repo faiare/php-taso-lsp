@@ -137,6 +137,7 @@ src/Controller/BookController.php:29 $found type: array<int, App\Entity\Book>
 src/Controller/BookController.php:30 onShelf def: App\Repository\BookRepository::onShelf
 src/Controller/BookController.php:31 fromCode def: App\Enum\Genre::fromCode
 src/Controller/BookController.php:34 json def: Symfony\Bundle\FrameworkBundle\Controller\AbstractController::json
+src/Controller/BookController.php:35 present def: App\Controller\BookController::present
 src/Controller/BookController.php:40 MapRequestPayload def: Symfony\Component\HttpKernel\Attribute\MapRequestPayload
 src/Controller/BookController.php:44 $book type: App\Entity\Book|null
 src/Controller/BookController.php:45 titled def: App\Repository\BookRepository::titled
@@ -183,6 +184,8 @@ src/Entity/Book.php:24 Shelved def: App\Entity\Concerns\Shelved
 src/Entity/Book.php:26 Shelved def: App\Entity\Concerns\Shelved
 src/Entity/Book.php:35 $title decl: App\Entity\Book::$title
 src/Entity/Book.php:40 $caption decl: App\Entity\Book::$caption
+src/Entity/Book.php:43 $shelf type: string
+src/Entity/Book.php:44 describeShelf def: App\Entity\Concerns\Shelved::describe
 src/Entity/Book.php:47 title def: App\Entity\Book::$title
 src/Entity/Book.php:53 loans def: App\Entity\Book::$loans
 src/Entity/Book.php:54 forAll def: Doctrine\Common\Collections\ReadableCollection::forAll
@@ -307,6 +310,8 @@ src/Security/BookVoter.php:29 getUser def: Symfony\Component\Security\Core\Authe
 src/Security/BookVoter.php:32 $user type: App\Entity\Member
 src/Security/BookVoter.php:33 currentLoan def: App\Entity\Member::currentLoan
 src/Security/BookVoter.php:6 Book def: App\Entity\Book
+src/Service/Catalog.php:100 $total type: int
+src/Service/Catalog.php:102 $total def: @sum
 src/Service/Catalog.php:109 $item type: App\Contract\Describable&Countable
 src/Service/Catalog.php:110 count def: Countable::count
 src/Service/Catalog.php:113 $item def: @item
@@ -317,10 +322,13 @@ src/Service/Catalog.php:123 email def: App\Entity\Member::$email
 src/Service/Catalog.php:125 $item type: App\Contract\Describable
 src/Service/Catalog.php:126 Book def: App\Entity\Book
 src/Service/Catalog.php:128 describe def: App\Contract\Describable::describe
+src/Service/Catalog.php:137 $describe type: Closure
+src/Service/Catalog.php:138 owner def: App\Service\Catalog::owner
 src/Service/Catalog.php:144 $captions def: @captions
 src/Service/Catalog.php:145 $item type: App\Contract\Describable
 src/Service/Catalog.php:146 caption def: App\Contract\Describable::$caption
 src/Service/Catalog.php:147 $describe def: @describe
+src/Service/Catalog.php:151 $captions type: array<string, string>
 src/Service/Catalog.php:157 Describable def: App\Contract\Describable
 src/Service/Catalog.php:32 exporters def: App\Service\Catalog::$exporters
 src/Service/Catalog.php:36 $format type: string
@@ -335,9 +343,9 @@ src/Service/Catalog.php:59 export def: App\Export\Exporter::export
 src/Service/Catalog.php:60 onShelf def: App\Repository\BookRepository::onShelf
 src/Service/Catalog.php:61 pageSize def: App\Service\Catalog::$pageSize
 src/Service/Catalog.php:7 Book def: App\Entity\Book
+src/Service/Catalog.php:75 summary def: App\Service\Catalog::summary
 src/Service/Catalog.php:78 $total def: @total
 src/Service/Catalog.php:83 $total def: @total
-src/Service/Catalog.php:84 $total type: int
 src/Service/Catalog.php:92 getRepository def: Doctrine\ORM\EntityManagerInterface::getRepository
 src/Service/Catalog.php:93 Book def: App\Entity\Book
 src/Service/Catalog.php:96 $lines type: Generator<int, string, mixed, int>

@@ -76,9 +76,14 @@ impl DocScope<'_> {
                 }
             }
             TypeSyntax::Callable { name, .. } if !is_callable(name) => Type::Missing,
-            TypeSyntax::Callable { name, .. } if name.ends_with("Closure") => {
-                Type::class("Closure")
-            }
+            TypeSyntax::Callable {
+                name,
+                parameters,
+                returned,
+            } if name.ends_with("Closure") => Type::Closure {
+                parameters: all(parameters),
+                returned: Box::new(returned.as_ref().map_or(Type::Missing, |r| self.written(r))),
+            },
             TypeSyntax::Callable { .. } => Type::Callable,
             // 引数の型が分からなくても、どちらかではある。
             TypeSyntax::Conditional(conditional) => match &conditional.branches {
@@ -218,6 +223,13 @@ fn known(r#type: Type) -> Type {
                 .filter(Type::is_defined)
                 .map(Box::new),
             value: Box::new(inner(*value)),
+        },
+        Type::Closure {
+            parameters,
+            returned,
+        } => Type::Closure {
+            parameters: parameters.into_iter().map(inner).collect(),
+            returned: Box::new(inner(*returned)),
         },
         Type::ArrayLiteral(items) => {
             let items = items.iter().cloned();

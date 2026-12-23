@@ -16,10 +16,7 @@ use php_taso_lsp::project::{index_directory, php_files};
 use php_taso_lsp::types::Type;
 
 /// まだ直していない誤りと、その理由。直したら除く。
-const KNOWN_WRONG: [(&str, &str); 1] = [(
-    "src/Service/Catalog.php:151 $captions type: array<string, string>",
-    "分からない型と ?? でつないだ値を、右側の型だけと答える",
-)];
+const KNOWN_WRONG: [(&str, &str); 0] = [];
 
 /// サンプルの名前と、正解を読むディレクトリ。名前は、フレームワークの知識が要る印にも使う。
 const SAMPLES: [(&str, &[&str]); 2] = [
@@ -105,12 +102,42 @@ enum Verdict {
     Wrong(String),
 }
 
+/// 総称型の引数のうち、分からないと答えたもののほかは、すべて合っているか。
+fn partly_known(expected: &str, actual: &str) -> bool {
+    let split = |text: &str| {
+        let (name, arguments) = text.strip_suffix('>')?.split_once('<')?;
+        let mut depth = 0;
+        let arguments = arguments.split(|c| {
+            depth +=
+                i32::from(matches!(c, '<' | '{' | '(')) - i32::from(matches!(c, '>' | '}' | ')'));
+            depth == 0 && c == ','
+        });
+        let arguments: Vec<String> = arguments.map(str::to_owned).collect();
+        Some((name.to_owned(), arguments))
+    };
+    let (Some(expected), Some(actual)) = (split(expected), split(actual)) else {
+        return false;
+    };
+    let mut pairs = expected.1.iter().zip(&actual.1);
+    expected.0 == actual.0
+        && actual.1.len() <= expected.1.len()
+        && actual.1.iter().any(|argument| argument == "<missing>")
+        && pairs.all(|(expected, actual)| actual == "<missing>" || actual == expected)
+}
+
 fn judge(annotation: &Annotation, answers: &Answers, marks: &HashMap<&str, usize>) -> Verdict {
     let wrong = |answer: &dyn ToString| Verdict::Wrong(answer.to_string());
     let symbol = answers.symbols.get(&annotation.start);
     match annotation.kind {
         "type" => {
             let answer = answers.types.get(&annotation.start).map(Type::generalize);
+            // 引数と戻り値まで答えたものは、`Closure` とだけ書いた正解より詳しいだけ。
+            let answer = match answer {
+                Some(Type::Closure { .. }) if annotation.value == "Closure" => {
+                    Some(Type::class("Closure"))
+                }
+                answer => answer,
+            };
             match answer {
                 None | Some(Type::Missing) => Verdict::Unanswered,
                 Some(answer) => {
@@ -130,7 +157,9 @@ fn judge(annotation: &Annotation, answers: &Answers, marks: &HashMap<&str, usize
                         .collect();
                     if expected == actual {
                         Verdict::Right
-                    } else if actual == without_arguments {
+                    } else if actual == without_arguments
+                        || partly_known(&annotation.value.replace(' ', ""), &answer.to_string())
+                    {
                         Verdict::Unanswered
                     } else {
                         wrong(&answer)

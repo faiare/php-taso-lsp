@@ -6,20 +6,21 @@ use std::sync::Arc;
 use mago_span::HasSpan;
 use mago_syntax::comments::docblock::get_docblock_before_position;
 use mago_syntax::cst::{
-    ClassLikeMember, EnumCaseItem, FunctionLikeParameterList, FunctionLikeReturnTypeHint, Hint,
-    Identifier, IfBody, LocalIdentifier, Method, Program, Property as PropertySyntax, PropertyItem,
-    Statement, Trivia,
+    Argument, Call, ClassLikeMember, EnumCaseItem, Expression, FunctionCall,
+    FunctionLikeParameterList, FunctionLikeReturnTypeHint, Hint, Identifier, IfBody, Literal,
+    LocalIdentifier, Method, Program, Property as PropertySyntax, PropertyItem, Statement,
+    TraitUse, TraitUseAdaptation, TraitUseMethodReference, TraitUseSpecification, Trivia,
 };
 
 use super::narrow::narrow;
 use super::{
-    Class, ClassDocs, ClassKind, Constant, FileSummary, Function, FunctionDocs, Property, Template,
-    local_names,
+    Class, ClassDocs, ClassKind, Constant, ConstantValue, FileSummary, Function, FunctionDocs,
+    Parameter, Property, Template, TraitAlias, local_names,
 };
 use crate::docblock::{Name, Tag, TagKind, TypeSyntax, tags};
 use crate::documented::{DocScope, LocalNames};
-use crate::hint::hint_type;
-use crate::names::{NameScope, text, variable_name};
+use crate::hint::{hint_type, parameter_type, with_default};
+use crate::names::{NameScope, text, variable_name, written};
 use crate::parse::TextRange;
 use crate::types::Type;
 
@@ -27,14 +28,17 @@ use crate::types::Type;
 #[must_use]
 pub fn summarize(program: &Program) -> FileSummary {
     let mut collector = Collector {
+        source: program.source_text,
         trivia: program.trivia.as_slice(),
         summary: FileSummary::default(),
     };
-    collector.statements(program.statements.as_slice(), &mut NameScope::default());
+    collector.statements(program.statements.as_slice(), &mut Arc::default());
     collector.summary
 }
 
 struct Collector<'a> {
+    /// 定数の値を写すためのソース。
+    source: &'a [u8],
     trivia: &'a [Trivia<'a>],
     summary: FileSummary,
 }
@@ -79,24 +83,43 @@ impl<'a> Collector<'a> {
         })
     }
 
-    fn statements(&mut self, statements: &[Statement], names: &mut NameScope) {
+    // `names` は、定数の値と共有する。
+    fn statements(&mut self, statements: &[Statement], names: &mut Arc<NameScope>) {
         for statement in statements {
             self.declaration(statement, names);
         }
     }
 
-    fn declaration(&mut self, statement: &Statement, names: &mut NameScope) {
+    fn declaration(&mut self, statement: &Statement, names: &mut Arc<NameScope>) {
         let (kind, name, members) = match statement {
             Statement::Namespace(namespace) => {
                 let body = crate::names::namespace_body(namespace);
-                return self.statements(body, &mut NameScope::of(namespace));
+                return self.statements(body, &mut NameScope::of(namespace).into());
             }
-            Statement::Use(r#use) => return names.import(r#use),
+            Statement::Use(r#use) => return Arc::make_mut(names).import(r#use),
             // `if (! function_exists(...)) { ... }` の中の宣言も集める。
             Statement::Block(block) => return self.statements(block.statements.as_slice(), names),
             Statement::If(r#if) => {
-                if let IfBody::Statement(body) = &r#if.body {
-                    self.declaration(body.statement, names);
+                let before = self.summary.constants.len();
+                self.conditional(&r#if.body, names);
+                for constant in &mut self.summary.constants[before..] {
+                    constant.conditional = true;
+                }
+                return;
+            }
+            Statement::Constant(constant) => {
+                for item in &constant.items {
+                    let name = names.qualify(&text(item.name.value));
+                    let constant =
+                        self.constant(name, TextRange::of(&item.name), item.value, names);
+                    self.summary.constants.push(constant);
+                }
+                return;
+            }
+            Statement::Expression(statement) => {
+                if let Expression::Call(Call::Function(call)) = statement.expression {
+                    let constant = self.define(call, names);
+                    self.summary.constants.extend(constant);
                 }
                 return;
             }
@@ -140,10 +163,74 @@ impl<'a> Collector<'a> {
                     "UnitEnum"
                 };
                 class.interfaces.push(implicit.into());
+                let backing = syntax.backing_type_hint.as_ref();
+                class.backing = backing.map(|backing| hint_type(&backing.hint, names));
             }
             _ => {}
         }
         self.summary.classes.push(class);
+    }
+
+    fn conditional(&mut self, body: &IfBody, names: &mut Arc<NameScope>) {
+        match body {
+            IfBody::Statement(body) => {
+                self.declaration(body.statement, names);
+                for clause in &body.else_if_clauses {
+                    self.declaration(clause.statement, names);
+                }
+                if let Some(clause) = &body.else_clause {
+                    self.declaration(clause.statement, names);
+                }
+            }
+            IfBody::ColonDelimited(body) => {
+                self.statements(body.statements.as_slice(), names);
+                for clause in &body.else_if_clauses {
+                    self.statements(clause.statements.as_slice(), names);
+                }
+                if let Some(clause) = &body.else_clause {
+                    self.statements(clause.statements.as_slice(), names);
+                }
+            }
+        }
+    }
+
+    fn constant(
+        &self,
+        name: String,
+        range: TextRange,
+        value: &Expression,
+        names: &Arc<NameScope>,
+    ) -> Constant {
+        let written = TextRange::of(value);
+        let source = &self.source[written.start as usize..written.end as usize];
+        Constant {
+            name: name.into(),
+            range,
+            r#type: Type::Missing,
+            value: Some(ConstantValue {
+                source: source.into(),
+                names: names.clone(),
+            }),
+            conditional: false,
+        }
+    }
+
+    /// `define('NAME', 値)` の定数。
+    fn define(&self, call: &FunctionCall, names: &Arc<NameScope>) -> Option<Constant> {
+        let Expression::Identifier(function) = call.function else {
+            return None;
+        };
+        if !written(function).eq_ignore_ascii_case("define") {
+            return None;
+        }
+        let mut arguments = call.argument_list.arguments.iter().map(Argument::value);
+        let (name, value) = (arguments.next()?, arguments.next()?);
+        let Expression::Literal(Literal::String(literal)) = name else {
+            return None;
+        };
+        let defined = text(literal.value?);
+        let defined = defined.strip_prefix('\\').unwrap_or(&defined).to_owned();
+        Some(self.constant(defined, TextRange::of(name), value, names))
     }
 
     /// 関数かメソッド。`local` は、外側のクラスの docblock で通じる名前。
@@ -159,6 +246,7 @@ impl<'a> Collector<'a> {
         let mut function = Function {
             name: text(name.value).into(),
             range: TextRange::of(name),
+            parameters: declared_parameters(parameters, names),
             returned: declared_type(hint.map(|hint| &hint.hint), names),
             documented: None,
         };
@@ -195,17 +283,16 @@ impl<'a> Collector<'a> {
                 }
                 TagKind::Param(param) => {
                     let Some(name) = param.name else { continue };
-                    let syntax = parameters
-                        .parameters
-                        .iter()
-                        .find(|p| p.variable.name.strip_prefix(b"$") == Some(name.as_bytes()));
-                    let declared =
-                        declared_type(syntax.and_then(|syntax| syntax.hint.as_ref()), names);
+                    let mut declared = function.parameters.iter_mut().zip(&parameters.parameters);
+                    let Some((parameter, syntax)) =
+                        declared.find(|(p, _)| *p.name == *name && !p.documented)
+                    else {
+                        continue;
+                    };
                     let documented = known(param.r#type.as_ref(), scope);
-                    if let Some(r#type) = declared_narrow(&declared, &documented)
-                        && !docs.parameters.iter().any(|(known, _)| **known == *name)
-                    {
-                        docs.parameters.push((name.into(), r#type));
+                    if let Some(r#type) = declared_narrow(&parameter.r#type, &documented) {
+                        parameter.r#type = with_default(r#type, syntax);
+                        parameter.documented = true;
                     }
                 }
                 _ => {}
@@ -213,7 +300,6 @@ impl<'a> Collector<'a> {
         }
         if docs != FunctionDocs::default() {
             docs.templates.shrink_to_fit();
-            docs.parameters.shrink_to_fit();
             function.documented = Some(Box::new(docs));
         }
         function
@@ -225,7 +311,7 @@ impl<'a> Collector<'a> {
         name: &LocalIdentifier,
         members: &[ClassLikeMember],
         docblock: Option<&Docblock>,
-        names: &NameScope,
+        names: &Arc<NameScope>,
     ) -> Class {
         let mut class = Class {
             name: names.qualify(&text(name.value)).into(),
@@ -234,6 +320,9 @@ impl<'a> Collector<'a> {
             parents: Vec::new(),
             interfaces: Vec::new(),
             traits: Vec::new(),
+            excluded: Vec::new(),
+            aliases: Vec::new(),
+            backing: None,
             methods: Vec::new(),
             properties: Vec::new(),
             constants: Vec::new(),
@@ -251,6 +340,7 @@ impl<'a> Collector<'a> {
                     class
                         .traits
                         .extend(resolve(r#use.trait_names.iter(), names));
+                    adaptations(r#use, &mut class, names);
                     if let Some(docblock) = self.docblock(r#use) {
                         ancestors(&docblock, scope, &mut docs);
                     }
@@ -261,9 +351,13 @@ impl<'a> Collector<'a> {
                     class
                         .constants
                         .extend(constant.items.iter().map(|item| Constant {
-                            name: text(item.name.value).into(),
-                            range: TextRange::of(&item.name),
                             r#type: variable_type(&declared, docblock.as_ref(), "", scope),
+                            ..self.constant(
+                                text(item.name.value),
+                                TextRange::of(&item.name),
+                                item.value,
+                                names,
+                            )
                         }));
                 }
                 ClassLikeMember::EnumCase(case) => {
@@ -271,19 +365,25 @@ impl<'a> Collector<'a> {
                         EnumCaseItem::Unit(item) => &item.name,
                         EnumCaseItem::Backed(item) => &item.name,
                     };
+                    let case: Arc<str> = text(name.value).into();
                     class.constants.push(Constant {
-                        name: text(name.value).into(),
+                        name: case.clone(),
                         range: TextRange::of(name),
-                        r#type: Type::SelfClass,
+                        r#type: Type::EnumCase {
+                            class: class.name.clone(),
+                            case,
+                        },
+                        value: None,
+                        conditional: false,
                     });
                 }
                 ClassLikeMember::Property(property) => {
-                    let (hint, items) = match property {
+                    let (hint, items, hooked) = match property {
                         PropertySyntax::Plain(property) => {
-                            (&property.hint, property.items.as_slice())
+                            (&property.hint, property.items.as_slice(), false)
                         }
                         PropertySyntax::Hooked(property) => {
-                            (&property.hint, std::slice::from_ref(&property.item))
+                            (&property.hint, std::slice::from_ref(&property.item), true)
                         }
                     };
                     let declared = declared_type(hint.as_ref(), names);
@@ -298,6 +398,7 @@ impl<'a> Collector<'a> {
                             r#type: variable_type(&declared, docblock.as_ref(), &name, scope),
                             name: name.into(),
                             range: TextRange::of(variable),
+                            hooked,
                         }
                     }));
                 }
@@ -331,21 +432,16 @@ impl<'a> Collector<'a> {
         properties: &mut Vec<Property>,
     ) {
         let parameters = method.parameter_list.parameters.iter();
-        for parameter in parameters.filter(|p| !p.modifiers.is_empty() || p.hooks.is_some()) {
-            let name = variable_name(&parameter.variable);
-            let documented = declared.documented.iter().flat_map(|d| &d.parameters);
-            let r#type = documented
-                .clone()
-                .find(|(documented, _)| **documented == *name)
-                .map_or_else(
-                    || declared_type(parameter.hint.as_ref(), scope.names),
-                    |(_, r#type)| r#type.clone(),
-                );
+        let parameters = parameters.zip(&declared.parameters);
+        for (parameter, declared) in
+            parameters.filter(|(p, _)| !p.modifiers.is_empty() || p.hooks.is_some())
+        {
             let docblock = self.docblock(parameter);
             properties.push(Property {
-                r#type: variable_type(&r#type, docblock.as_ref(), &name, scope),
-                name: name.into(),
+                r#type: variable_type(&declared.r#type, docblock.as_ref(), &declared.name, scope),
+                name: declared.name.clone(),
                 range: TextRange::of(&parameter.variable),
+                hooked: parameter.hooks.is_some(),
             });
         }
     }
@@ -356,6 +452,56 @@ fn resolve<'a>(
     names: &NameScope,
 ) -> Vec<Arc<str>> {
     identifiers.map(|name| names.class(name).into()).collect()
+}
+
+fn declared_parameters(list: &FunctionLikeParameterList, names: &NameScope) -> Vec<Parameter> {
+    let parameters = list.parameters.iter();
+    parameters
+        .map(|parameter| Parameter {
+            name: variable_name(&parameter.variable).into(),
+            r#type: parameter_type(parameter, names),
+            documented: false,
+            by_reference: parameter.is_reference(),
+            variadic: parameter.is_variadic(),
+        })
+        .collect()
+}
+
+/// トレイトの `insteadof` と `as`。
+fn adaptations(r#use: &TraitUse, class: &mut Class, names: &NameScope) {
+    let TraitUseSpecification::Concrete(specification) = &r#use.specification else {
+        return;
+    };
+    for adaptation in &specification.adaptations {
+        match adaptation {
+            TraitUseAdaptation::Precedence(rule) => {
+                let method: Arc<str> = text(rule.method_reference.method_name.value).into();
+                class.excluded.extend(
+                    rule.trait_names
+                        .iter()
+                        .map(|name| (names.class(name).into(), method.clone())),
+                );
+            }
+            TraitUseAdaptation::Alias(rule) => {
+                // 名前のないものは、見える範囲だけを変える。
+                let Some(alias) = &rule.alias else {
+                    continue;
+                };
+                let (r#trait, method) = match &rule.method_reference {
+                    TraitUseMethodReference::Identifier(method) => (None, method),
+                    TraitUseMethodReference::Absolute(method) => (
+                        Some(names.class(&method.trait_name).into()),
+                        &method.method_name,
+                    ),
+                };
+                class.aliases.push(TraitAlias {
+                    r#trait,
+                    method: text(method.value).into(),
+                    alias: text(alias.value).into(),
+                });
+            }
+        }
+    }
 }
 
 fn declared_type(hint: Option<&Hint>, names: &NameScope) -> Type {
@@ -462,6 +608,7 @@ fn class_docs(docblock: &Docblock, names: &NameScope) -> ClassDocs {
             } => docs.methods.push(Function {
                 name: name.text.into(),
                 range: docblock.range(name),
+                parameters: Vec::new(),
                 returned: known(returned.as_ref(), scope),
                 documented: None,
             }),
@@ -472,6 +619,8 @@ fn class_docs(docblock: &Docblock, names: &NameScope) -> ClassDocs {
                 name: name.text.into(),
                 range: docblock.range(name),
                 r#type: known(r#type.as_ref(), scope),
+                // 読み書きは `__get` と `__set` を通る。
+                hooked: true,
             }),
             _ => {}
         }

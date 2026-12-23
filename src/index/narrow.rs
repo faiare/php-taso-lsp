@@ -97,7 +97,7 @@ fn accepts(declared: &Type, documented: &Type, fits: &impl Fn(&str, &str) -> boo
         | (Type::String, Type::StringLiteral(_) | Type::ClassString(_))
         | (Type::Array { .. }, Type::Array { .. } | Type::ArrayLiteral(_))
         | (Type::Iterable, Type::Array { .. } | Type::ArrayLiteral(_) | Type::Class { .. })
-        | (Type::Object, Type::Class { .. } | Type::SelfClass | Type::Static)
+        | (Type::Object, Type::Class { .. } | Type::Closure { .. } | Type::SelfClass | Type::Static)
         | (Type::SelfClass, Type::Class { .. } | Type::Static)
         // 継承していることは、宣言だけでは確かめられない。
         | (Type::Class { .. }, Type::SelfClass | Type::Static) => true,
@@ -105,6 +105,8 @@ fn accepts(declared: &Type, documented: &Type, fits: &impl Fn(&str, &str) -> boo
             declared.eq_ignore_ascii_case(name) || fits(name, declared)
         }
         (Type::Callable, Type::Class { name, .. }) => **name == *"Closure",
+        (Type::Callable, Type::Closure { .. }) => true,
+        (Type::Class { name, .. }, Type::Closure { .. }) => **name == *"Closure",
         _ => false,
     }
 }

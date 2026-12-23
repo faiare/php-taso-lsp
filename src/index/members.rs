@@ -2,6 +2,9 @@
 
 //! 継承をたどるメンバーの検索。
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use super::narrow::{can_be_narrowed, is_vague, narrow};
 use super::{Class, ClassDocs, ClassKind, Constant, Function, Index, Property};
 use crate::parse::TextRange;
@@ -12,6 +15,8 @@ use crate::types::Type;
 pub struct Found<'a, T> {
     /// 宣言しているクラス（トレイトのメンバーではトレイト）。
     pub owner: &'a Class,
+    /// メンバーの中の `self` が指すクラス。トレイトのメンバーでは、トレイトを使うクラス。
+    pub user: &'a Arc<str>,
     pub member: &'a T,
     /// `@method` か `@property` にしかなければ `false`。どこで実際に宣言しているかは分からない。
     pub is_declared: bool,
@@ -20,10 +25,10 @@ pub struct Found<'a, T> {
 }
 
 impl<'a, T> Found<'a, T> {
-    /// `user` は `self` の指すクラス。トレイトのメンバーでは、トレイトを使うクラス。
-    fn new(owner: &'a Class, user: &str, member: &'a T, declared: &Type) -> Self {
+    fn new(owner: &'a Class, user: &'a Arc<str>, member: &'a T, declared: &Type) -> Self {
         Self {
             owner,
+            user,
             member,
             is_declared: true,
             r#type: declared.bind(&Type::class(user), &Type::Static),
@@ -33,15 +38,16 @@ impl<'a, T> Found<'a, T> {
 
 /// 型を持ち、`@method` か `@property` でも宣言できるメンバー。
 trait Member: Sized {
-    fn declared(class: &Class) -> &[Self];
+    /// 実際の宣言を探す。
+    fn find<'a>(index: &'a Index, class: &'a Class, name: &str) -> Option<Found<'a, Self>>;
     fn documented(docs: &ClassDocs) -> &[Self];
     fn is_named(&self, name: &str) -> bool;
     fn declared_type(&self) -> &Type;
 }
 
 impl Member for Function {
-    fn declared(class: &Class) -> &[Self] {
-        &class.methods
+    fn find<'a>(index: &'a Index, class: &'a Class, name: &str) -> Option<Found<'a, Self>> {
+        index.method_from(class, &class.name, name, &mut HashSet::new())
     }
 
     fn documented(docs: &ClassDocs) -> &[Self] {
@@ -58,8 +64,11 @@ impl Member for Function {
 }
 
 impl Member for Property {
-    fn declared(class: &Class) -> &[Self] {
-        &class.properties
+    fn find<'a>(index: &'a Index, class: &'a Class, name: &str) -> Option<Found<'a, Self>> {
+        index.ancestors(class).find_map(|(owner, user)| {
+            let property = owner.properties.iter().find(|p| p.is_named(name))?;
+            Some(Found::new(owner, user, property, &property.r#type))
+        })
     }
 
     fn documented(docs: &ClassDocs) -> &[Self] {
@@ -88,7 +97,7 @@ impl Index {
             found.r#type = narrow(&declared, &found.r#type, &fits).unwrap_or(declared);
         } else if !docs.is_some_and(|docs| docs.returns)
             && can_be_narrowed(&found.r#type)
-            && let Some(inherited) = self.inherited_return(found.owner, name)
+            && let Some(inherited) = self.inherited_return(found.owner, &found.member.name)
             && let Some(narrowed) = self.narrow_inherited(&found.r#type, &inherited)
         {
             found.r#type = narrowed;
@@ -121,11 +130,26 @@ impl Index {
         })
     }
 
-    /// 親かインターフェースの同じメソッドの `@param` による、引数の型。
+    /// `class` で宣言した `method` の引数の型。`self` は `class` のもの。
     ///
-    /// `declared` は、`class` での型宣言の型。
+    /// `@param` がなければ、親かインターフェースの同じメソッドのものを使う。
     #[must_use]
-    pub fn inherited_parameter(
+    pub fn parameter_types(&self, class: &Class, method: &Function) -> Vec<Type> {
+        let parameters = method.parameters.iter();
+        parameters
+            .map(|parameter| {
+                let of_class = Type::class(&class.name);
+                let declared = parameter.r#type.bind(&of_class, &Type::Static);
+                if parameter.documented {
+                    return declared;
+                }
+                self.inherited_parameter(class, &method.name, &parameter.name, &declared)
+                    .unwrap_or(declared)
+            })
+            .collect()
+    }
+
+    fn inherited_parameter(
         &self,
         class: &Class,
         method: &str,
@@ -138,16 +162,53 @@ impl Index {
         }
         let inherited = self.ancestors(class).skip(1).find_map(|(owner, user)| {
             let method = owner.methods.iter().find(|m| m.is_named(method))?;
-            let mut parameters = method.documented.as_ref()?.parameters.iter();
-            let (_, r#type) = parameters.find(|(name, _)| **name == *parameter)?;
-            Some(r#type.bind(&Type::class(user), &Type::Static))
+            let mut parameters = method.parameters.iter();
+            let parameter = parameters.find(|p| p.documented && *p.name == *parameter)?;
+            Some(parameter.r#type.bind(&Type::class(user), &Type::Static))
         })?;
         self.narrow_inherited(declared, &inherited)
     }
 
-    /// 自身・トレイト・親・インターフェースの順に探し、なければ `@mixin` のクラスから探す。
+    /// ほかのメンバーと同じ順に探し、トレイトの `insteadof` と `as` に従う。
+    fn method_from<'a>(
+        &'a self,
+        class: &'a Class,
+        user: &'a Arc<str>,
+        name: &str,
+        seen: &mut HashSet<(&'a str, String)>,
+    ) -> Option<Found<'a, Function>> {
+        if !seen.insert((&class.name, name.to_ascii_lowercase())) {
+            return None;
+        }
+        let same = |other: &str| other.eq_ignore_ascii_case(name);
+        if let Some(member) = class.methods.iter().find(|m| same(&m.name)) {
+            return Some(Found::new(class, user, member, &member.returned));
+        }
+        for alias in class.aliases.iter().filter(|alias| same(&alias.alias)) {
+            let traits = match &alias.r#trait {
+                Some(name) => std::slice::from_ref(name),
+                None => &class.traits,
+            };
+            for used in traits.iter().filter_map(|name| self.class(name)) {
+                if let Some(found) = self.method_from(used, user, &alias.method, seen) {
+                    return Some(found);
+                }
+            }
+        }
+        let excluded = |used: &str| {
+            let mut excluded = class.excluded.iter();
+            excluded.any(|(r#trait, method)| r#trait.eq_ignore_ascii_case(used) && same(method))
+        };
+        let traits = class.traits.iter().filter(|used| !excluded(used));
+        let ancestors = traits.chain(&class.parents).chain(&class.interfaces);
+        ancestors
+            .filter_map(|name| self.class(name))
+            .find_map(|ancestor| self.method_from(ancestor, user_of(ancestor, user), name, seen))
+    }
+
+    /// 実際の宣言を探し、なければ `@method` か `@property`、それもなければ `@mixin` のクラスから探す。
     ///
-    /// `@method` などの後ろに実際の宣言があれば、型だけを `@method` のものにする。
+    /// 実際の宣言より近くに `@method` などがあれば、型だけを `@method` のものにする。
     fn member<'a, T: Member>(
         &'a self,
         class: &'a Class,
@@ -156,44 +217,47 @@ impl Index {
         searched: &mut Vec<&'a str>,
     ) -> Option<Found<'a, T>> {
         searched.push(&class.name);
-        let mut documented: Option<Found<T>> = None;
-        for (owner, user) in self.ancestors(class) {
-            if let Some(member) = T::declared(owner).iter().find(|m| m.is_named(name)) {
-                let mut found = Found::new(owner, user, member, member.declared_type());
-                if let Some(documented) = documented
-                    && documented.member.declared_type().is_defined()
-                {
-                    found.r#type = documented.r#type;
-                }
-                return Some(found);
-            }
-            if documented.is_none()
-                && let Some(docs) = &owner.documented
-                && let Some(member) = T::documented(docs).iter().find(|m| m.is_named(name))
-            {
-                let declared = match member.declared_type() {
+        let declared = T::find(self, class, name);
+        let documented = self
+            .ancestors(class)
+            .take_while(|(owner, _)| {
+                let declared = declared.as_ref();
+                declared.is_none_or(|found| !std::ptr::eq(found.owner, *owner))
+            })
+            .find_map(|(owner, user)| {
+                let docs = T::documented(owner.documented.as_ref()?);
+                let member = docs.iter().find(|m| m.is_named(name))?;
+                let r#type = match member.declared_type() {
                     Type::Template(_) => &Type::Missing,
-                    declared => declared,
+                    r#type => r#type,
                 };
-                documented = Some(Found {
+                Some(Found {
                     is_declared: false,
-                    ..Found::new(owner, user, member, declared)
-                });
+                    ..Found::new(owner, user, member, r#type)
+                })
+            });
+        match (declared, documented) {
+            (Some(mut found), Some(documented))
+                if documented.member.declared_type().is_defined() =>
+            {
+                found.r#type = documented.r#type;
+                Some(found)
+            }
+            (Some(found), _) | (None, Some(found)) => Some(found),
+            (None, None) => {
+                let ancestors = self.ancestors(class);
+                let docs = ancestors.filter_map(|(owner, _)| owner.documented.as_ref());
+                let mixins = docs.flat_map(|docs| &docs.mixins);
+                mixins
+                    .filter_map(|mixin| self.class(mixin.class_name()?))
+                    .find_map(|mixin| {
+                        if searched.contains(&&*mixin.name) {
+                            return None;
+                        }
+                        self.member(mixin, name, searched)
+                    })
             }
         }
-        documented.or_else(|| {
-            let ancestors = self.ancestors(class);
-            let docs = ancestors.filter_map(|(owner, _)| owner.documented.as_ref());
-            let mixins = docs.flat_map(|docs| &docs.mixins);
-            mixins
-                .filter_map(|mixin| self.class(mixin.class_name()?))
-                .find_map(|mixin| {
-                    if searched.contains(&&*mixin.name) {
-                        return None;
-                    }
-                    self.member(mixin, name, searched)
-                })
-        })
     }
 
     /// `class` の親とインターフェースのうち、最も近い docblock の戻り値の型。
@@ -229,8 +293,11 @@ impl Index {
     }
 
     /// 自身・トレイト・親・インターフェースの順の、クラスと、その中の `self` の指すクラス。
-    fn ancestors<'a>(&'a self, class: &'a Class) -> impl Iterator<Item = (&'a Class, &'a str)> {
-        let mut pending: Vec<(&Class, &str)> = vec![(class, &class.name)];
+    fn ancestors<'a>(
+        &'a self,
+        class: &'a Class,
+    ) -> impl Iterator<Item = (&'a Class, &'a Arc<str>)> {
+        let mut pending: Vec<(&Class, &Arc<str>)> = vec![(class, &class.name)];
         // 自分自身を継承する書きかけのコードで止まらないように、見たクラスを覚える。
         let mut seen: Vec<&str> = Vec::new();
         std::iter::from_fn(move || {
@@ -246,14 +313,22 @@ impl Index {
                     .rev()
                     .chain(class.parents.iter().rev())
                     .chain(class.traits.iter().rev());
-                pending.extend(parents.filter_map(|name| self.class(name)).map(|ancestor| {
-                    match ancestor.kind {
-                        ClassKind::Trait => (ancestor, user),
-                        _ => (ancestor, &*ancestor.name),
-                    }
-                }));
+                pending.extend(
+                    parents
+                        .filter_map(|name| self.class(name))
+                        .map(|ancestor| (ancestor, user_of(ancestor, user))),
+                );
                 return Some((class, user));
             }
         })
+    }
+}
+
+/// `ancestor` のメンバーの中の `self` が指すクラス。
+fn user_of<'a>(ancestor: &'a Class, user: &'a Arc<str>) -> &'a Arc<str> {
+    if ancestor.kind == ClassKind::Trait {
+        user
+    } else {
+        &ancestor.name
     }
 }

@@ -122,6 +122,7 @@ fn declarations_are_those_of_the_latest_php() {
         returned(&index, "ftp_connect").as_deref(),
         Some("FTP\\Connection|false")
     );
+    assert_eq!(index.constants("MCRYPT_ENCRYPT").count(), 0);
     let line = index.property("Exception", "line").unwrap();
     assert_eq!(line.member.r#type, Type::Int);
 }
@@ -142,7 +143,9 @@ fn code_that_uses_php_is_inferred() {
         enum Suit: string { case Hearts = 'h'; }
         class Failed extends \\RuntimeException {}
         show(strlen('a'), (new Failed)->getMessage(), (new Failed)->getPrevious(),
-            Suit::from('h'), Suit::tryFrom('x'));";
+            Suit::from('h'), Suit::tryFrom('x'));
+        preg_match('/a/', 'a', $matches);
+        show(PHP_VERSION, PHP_INT_MAX, \\M_PI, strlen(...), 'a' |> trim(...), $matches);";
     let arena = LocalArena::new();
     let program = parse(&arena, source.as_bytes());
     let mut index = php();
@@ -151,7 +154,19 @@ fn code_that_uses_php_is_inferred() {
     analyze(program, &index, &mut shown);
     assert_eq!(
         shown.0,
-        ["int", "string", "?Throwable", "App\\Suit", "?App\\Suit"]
+        [
+            "int",
+            "string",
+            "?Throwable",
+            "App\\Suit",
+            "?App\\Suit",
+            "string",
+            "int",
+            "float",
+            "Closure(string): int",
+            "string",
+            "?string[]",
+        ]
     );
 }
 

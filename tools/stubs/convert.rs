@@ -14,10 +14,12 @@ use mago_syntax::cst::{
     FunctionLikeReturnTypeHint, Literal, NamespaceBody, PartialArgument, Program, Property,
     Statement, TriviaKind,
 };
-use php_taso_lsp::index::{FileSummary, summarize};
+use php_taso_lsp::index::{Constant, FileSummary, Index, summarize};
+use php_taso_lsp::infer::{Observer, analyze};
 use php_taso_lsp::names::NameScope;
 use php_taso_lsp::parse::{TextRange, parse};
 use php_taso_lsp::project::php_files;
+use php_taso_lsp::types::Type;
 
 /// 最新の PHP の版。
 const LATEST: Version = (8, 6);
@@ -118,6 +120,7 @@ pub fn convert(root: &Path) -> Vec<u8> {
             let summary = summarize(program);
             merged.classes.extend(summary.classes);
             merged.functions.extend(summary.functions);
+            merged.constants.extend(summary.constants);
         }
     }
     // 同じ名前のものは、先のものだけを残す。
@@ -129,7 +132,49 @@ pub fn convert(root: &Path) -> Vec<u8> {
     merged
         .functions
         .retain(|function| seen.insert(function.name.to_ascii_lowercase()));
+    seen.clear();
+    merged
+        .constants
+        .retain(|constant| seen.insert(constant.name.to_string()));
+    evaluate_constants(&mut merged);
     postcard::to_allocvec(&merged).unwrap()
+}
+
+/// 定数の値の式を、その型に置き換える。
+///
+/// 書かれた値は、元のデータを作った環境のもの（`PHP_VERSION` など）なので使わない。
+fn evaluate_constants(summary: &mut FileSummary) {
+    let copy = postcard::to_allocvec(summary).unwrap();
+    let index = Index::with_php(postcard::from_bytes(&copy).unwrap());
+    let evaluate = |constant: &mut Constant, expression: String| {
+        // `case` には値がない。
+        if constant.value.take().is_some() {
+            let source = format!("<?php {expression};");
+            let mut last = Last(Type::Missing);
+            let arena = LocalArena::new();
+            analyze(parse(&arena, source.as_bytes()), &index, &mut last);
+            constant.r#type = last.0.generalize();
+        }
+    };
+    for constant in &mut summary.constants {
+        let expression = format!("\\{}", constant.name);
+        evaluate(constant, expression);
+    }
+    for class in &mut summary.classes {
+        for constant in &mut class.constants {
+            let expression = format!("\\{}::{}", class.name, constant.name);
+            evaluate(constant, expression);
+        }
+    }
+}
+
+/// 最後に評価した式の型。
+struct Last(Type);
+
+impl Observer for Last {
+    fn expression(&mut self, _: TextRange, r#type: &Type) {
+        self.0 = r#type.clone();
+    }
 }
 
 /// 最新の版にない宣言を消し、型を最新の版のものに書き換えたソース。
@@ -186,6 +231,10 @@ impl Rewriter<'_> {
             Statement::Interface(class) => (&class.attribute_lists, &class.members),
             Statement::Trait(class) => (&class.attribute_lists, &class.members),
             Statement::Enum(class) => (&class.attribute_lists, &class.members),
+            Statement::Constant(_) | Statement::Expression(_) => {
+                self.removed(statement, &[], names);
+                return;
+            }
             _ => return,
         };
         if !self.removed(statement, attributes.as_slice(), names) {
