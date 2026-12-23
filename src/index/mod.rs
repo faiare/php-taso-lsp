@@ -4,6 +4,7 @@
 
 mod declare;
 mod hierarchy;
+mod listing;
 mod members;
 mod narrow;
 mod words;
@@ -21,6 +22,7 @@ use crate::types::Type;
 
 pub use declare::summarize;
 pub use hierarchy::Ancestors;
+pub use listing::{Listed, MemberKind};
 pub use members::Found;
 pub use words::{Words, is_word_byte};
 
@@ -68,6 +70,30 @@ pub struct Class {
     pub constants: Vec<Constant>,
     /// ないことが多いので、別に置く。
     pub documented: Option<Box<ClassDocs>>,
+    pub r#abstract: bool,
+    pub r#final: bool,
+    /// `#[Attribute]` の付いたクラスの、付けられる相手（[`attribute_target`] の和）。
+    pub attribute: Option<u8>,
+}
+
+/// 属性を付けられる相手。値は PHP の `Attribute::TARGET_*` と同じ。
+pub mod attribute_target {
+    pub const CLASS: u8 = 1;
+    pub const FUNCTION: u8 = 2;
+    pub const METHOD: u8 = 4;
+    pub const PROPERTY: u8 = 8;
+    pub const CLASS_CONSTANT: u8 = 16;
+    pub const PARAMETER: u8 = 32;
+    pub const CONSTANT: u8 = 64;
+    pub const ALL: u8 = 127;
+}
+
+/// メンバーの見える範囲。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Visibility {
+    Public,
+    Protected,
+    Private,
 }
 
 /// クラスの docblock だけに書かれたこと。型は、型引数を残した書かれたとおりのもの。
@@ -130,6 +156,8 @@ pub struct TraitAlias {
     pub r#trait: Option<Arc<str>>,
     pub method: Arc<str>,
     pub alias: Arc<str>,
+    /// 書かれていれば、もとのメソッドの代わりに使う見える範囲。
+    pub visibility: Option<Visibility>,
 }
 
 /// 関数かメソッド。
@@ -145,6 +173,9 @@ pub struct Function {
     pub documented: Option<Box<FunctionDocs>>,
     /// `private` のメソッドか。
     pub private: bool,
+    pub protected: bool,
+    /// `@method` では、`static` と書いてあるか。
+    pub r#static: bool,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -167,6 +198,8 @@ pub struct Property {
     pub range: TextRange,
     pub r#type: Type,
     pub private: bool,
+    pub protected: bool,
+    pub r#static: bool,
     /// 読み書きのときに動く処理（フック）がある。
     pub hooked: bool,
 }
@@ -181,6 +214,7 @@ pub struct Constant {
     /// 書かれた型か、`case` の型。
     pub r#type: Type,
     pub private: bool,
+    pub protected: bool,
     /// `case` にはない。
     pub value: Option<ConstantValue>,
     /// `if` の中の宣言。別の値で宣言されていることがある。
