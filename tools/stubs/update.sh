@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PHP の標準の宣言（src/stubs/php.postcard）を作り直す。要るもの: cargo・git
+# PHP の標準の宣言（src/stubs/php.postcard）と、そのソース（src/stubs/sources.postcard）を作り直す。要るもの: cargo・git
 #
 # `summarize` か、保存する型（`FileSummary`・`Type`）を変えたら動かす。元の版を上げるときは、fetch.sh の
 # 版と、convert.rs の `LATEST` と、THIRD_PARTY_LICENSES の版を変えてから動かす。

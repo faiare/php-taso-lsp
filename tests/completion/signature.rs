@@ -42,6 +42,15 @@ fn the_innermost_call_and_its_argument() {
         ("$foo?->bar(1, <>);", Some(("Foo::bar", 1))),
         ("$foo->gone(<>", None),
         ("#[Mark(1, <>)] class X {}", Some(("Mark::__construct", 1))),
+        ("#[Mark(n: <>)] class X {}", Some(("Mark::__construct", 1))),
+        (
+            "class X { #[Mark(new Foo(1, <>))] public $p; }",
+            Some(("Foo::__construct", 1)),
+        ),
+        (
+            "function g(#[Mark(new Foo(<>",
+            Some(("Foo::__construct", 0)),
+        ),
         (
             "class Y extends Foo { function f() { parent::bar(1, <>",
             Some(("Foo::bar", 1)),

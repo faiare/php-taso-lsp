@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 use super::header::Header;
 use super::place::ClassUse;
-use super::{Item, ItemKind, starts_with};
+use super::{Item, ItemKind, closeness, starts_with};
 use crate::index::{Class, ClassKind, Index};
 use crate::infer::Symbol;
 use crate::names::ImportKind;
@@ -63,14 +63,12 @@ struct Candidate<'a> {
     name: &'a str,
     found: Found<'a>,
     nearness: Nearness,
-    /// 打った文字と、大文字と小文字も合うか。
-    exact: bool,
 }
 
 impl Candidate<'_> {
     fn order(&self, prefix: &str) -> impl Ord {
-        let is_whole = self.label.len() == prefix.len();
-        (!self.exact, !is_whole, self.nearness, self.label.len())
+        let closeness = closeness(self.label, prefix);
+        (closeness, self.nearness, self.label.len())
     }
 
     fn compare(&self, other: &Self, prefix: &str) -> Ordering {
@@ -103,7 +101,6 @@ pub fn names(
                 name,
                 found: found_,
                 nearness,
-                exact: label.starts_with(prefix),
             });
         }
     };

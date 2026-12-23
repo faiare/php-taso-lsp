@@ -24,10 +24,10 @@ use std::sync::Arc;
 use mago_span::HasSpan;
 use mago_syntax::comments::docblock::PrecedingDocblocks;
 use mago_syntax::cst::{
-    Block, ClassLikeMember, DeclareBody, DirectVariable, EnumCaseItem, Expression, ForBody,
-    ForeachBody, ForeachTarget, Function, FunctionLikeParameterList, IfBody, Method, MethodBody,
-    Program, Property, PropertyHookBody, PropertyHookConcreteBody, PropertyHookList, PropertyItem,
-    Statement, StaticItem, SwitchBody, SwitchCase, Trivia, Variable, WhileBody,
+    AttributeList, Block, ClassLikeMember, DeclareBody, DirectVariable, EnumCaseItem, Expression,
+    ForBody, ForeachBody, ForeachTarget, Function, FunctionLikeParameterList, IfBody, Method,
+    MethodBody, Program, Property, PropertyHookBody, PropertyHookConcreteBody, PropertyHookList,
+    PropertyItem, Statement, StaticItem, SwitchBody, SwitchCase, Trivia, Variable, WhileBody,
 };
 
 use crate::docblock::{TagKind, tags};
@@ -244,16 +244,32 @@ impl Analyzer<'_> {
             }
             Statement::Use(r#use) => Arc::make_mut(&mut self.names).import(r#use),
             Statement::Class(class) => {
-                self.class_like(&text(class.name.value), class.members.as_slice());
+                self.class_like(
+                    &text(class.name.value),
+                    class.attribute_lists.as_slice(),
+                    class.members.as_slice(),
+                );
             }
             Statement::Interface(class) => {
-                self.class_like(&text(class.name.value), class.members.as_slice());
+                self.class_like(
+                    &text(class.name.value),
+                    class.attribute_lists.as_slice(),
+                    class.members.as_slice(),
+                );
             }
             Statement::Trait(class) => {
-                self.class_like(&text(class.name.value), class.members.as_slice());
+                self.class_like(
+                    &text(class.name.value),
+                    class.attribute_lists.as_slice(),
+                    class.members.as_slice(),
+                );
             }
             Statement::Enum(class) => {
-                self.class_like(&text(class.name.value), class.members.as_slice());
+                self.class_like(
+                    &text(class.name.value),
+                    class.attribute_lists.as_slice(),
+                    class.members.as_slice(),
+                );
             }
             Statement::Function(function) => self.function(function),
             Statement::Block(block) => return self.statements(block.statements.as_slice()),
@@ -273,6 +289,7 @@ impl Analyzer<'_> {
                 }
             }
             Statement::Constant(constant) => {
+                self.attributes(constant.attribute_lists.as_slice());
                 for item in &constant.items {
                     self.expression(item.value);
                 }
@@ -603,6 +620,7 @@ impl Analyzer<'_> {
             .map(|(_, function)| (None, function));
         // クラスの中に書いても、クラスの型引数は通じない。
         let outer = std::mem::take(&mut self.local);
+        self.attributes(function.attribute_lists.as_slice());
         self.isolated(Scope::default(), |this| {
             this.declared_body(declared, &function.parameter_list, Some(&function.body))
         });
@@ -610,6 +628,7 @@ impl Analyzer<'_> {
     }
 
     fn method_body(&mut self, method: &Method) {
+        self.attributes(method.attribute_lists.as_slice());
         let is_static = method
             .modifiers
             .iter()
@@ -721,28 +740,47 @@ impl Analyzer<'_> {
         outer
     }
 
-    fn class_like(&mut self, name: &str, members: &[ClassLikeMember]) {
+    /// 属性の引数。関数の中の属性や、引数に付けた属性からも、変数は見えない。
+    fn attributes(&mut self, lists: &[AttributeList]) {
+        let attributes = lists.iter().flat_map(|list| list.attributes.iter());
+        for arguments in attributes.filter_map(|attribute| attribute.argument_list.as_ref()) {
+            self.isolated(Scope::default(), |this| this.partial_arguments(arguments));
+        }
+    }
+
+    fn class_like(
+        &mut self,
+        name: &str,
+        attributes: &[AttributeList],
+        members: &[ClassLikeMember],
+    ) {
         let name = self.names.qualify(name);
         let outer_local = self.enter_class(&name);
         let outer = self.class.replace(name);
+        // クラスに付けた属性の `self` も、そのクラスを指す。
+        self.attributes(attributes);
         for member in members {
             match member {
                 ClassLikeMember::Method(method) => self.method_body(method),
                 ClassLikeMember::Property(Property::Plain(property)) => {
+                    self.attributes(property.attribute_lists.as_slice());
                     for item in &property.items {
                         self.property_default(item);
                     }
                 }
                 ClassLikeMember::Property(Property::Hooked(property)) => {
+                    self.attributes(property.attribute_lists.as_slice());
                     self.property_default(&property.item);
                     self.hooks(&property.hook_list);
                 }
                 ClassLikeMember::Constant(constant) => {
+                    self.attributes(constant.attribute_lists.as_slice());
                     for item in &constant.items {
                         self.expression(item.value);
                     }
                 }
                 ClassLikeMember::EnumCase(case) => {
+                    self.attributes(case.attribute_lists.as_slice());
                     if let EnumCaseItem::Backed(item) = &case.item {
                         self.expression(item.value);
                     }
@@ -762,6 +800,7 @@ impl Analyzer<'_> {
 
     fn hooks(&mut self, list: &PropertyHookList) {
         for hook in &list.hooks {
+            self.attributes(hook.attribute_lists.as_slice());
             let PropertyHookBody::Concrete(body) = &hook.body else {
                 continue;
             };
@@ -817,6 +856,7 @@ impl Analyzer<'_> {
     fn parameters(&mut self, list: &FunctionLikeParameterList, expected: &[Type]) -> Vec<Type> {
         let mut types = Vec::new();
         for (position, parameter) in list.parameters.iter().enumerate() {
+            self.attributes(parameter.attribute_lists.as_slice());
             if let Some(default) = &parameter.default_value {
                 self.expression(default.value);
             }

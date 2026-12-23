@@ -1738,3 +1738,89 @@ fn many_values_are_widened() {
     // 組をすべて比べていると、終わらない。
     assert_eq!(after(20_000), "string");
 }
+
+/// 知らせてきた名前と、その指すもの。
+struct Referred<'a> {
+    source: &'a str,
+    found: Vec<String>,
+}
+
+impl Observer for Referred<'_> {
+    fn reference(&mut self, range: TextRange, symbol: Option<&Symbol>) {
+        let name = &self.source[range.start as usize..range.end as usize];
+        let symbol = symbol.map_or_else(|| "?".to_owned(), ToString::to_string);
+        self.found.push(format!("{name}={symbol}"));
+    }
+}
+
+/// `source` の名前のうち、`name` が指すもの。
+fn referred(source: &str, name: &str) -> Vec<String> {
+    let arena = LocalArena::new();
+    let source = format!("<?php {source}");
+    let program = parse(&arena, source.as_bytes());
+    let mut index = Index::default();
+    index.set("a.php".into(), summarize(program));
+    let mut referred = Referred {
+        source: &source,
+        found: Vec::new(),
+    };
+    analyze(program, &index, &mut referred);
+    let found = referred.found.into_iter();
+    found
+        .filter_map(|found| Some(found.strip_prefix(name)?.strip_prefix('=')?.to_owned()))
+        .collect()
+}
+
+#[test]
+fn attributes_are_evaluated_wherever_they_are_written() {
+    for place in [
+        "#[A(K::X)] class T {}",
+        "#[A(K::X)] interface T {}",
+        "#[A(K::X)] trait T {}",
+        "#[A(K::X)] enum T {}",
+        "#[A(K::X)] function f() {}",
+        "#[A(K::X)] const T = 1;",
+        "class T { #[A(K::X)] function f() {} }",
+        "abstract class T { #[A(K::X)] abstract function f(); }",
+        "class T { #[A(K::X)] public $p; }",
+        "class T { #[A(K::X)] public $p { get => 1; } }",
+        "class T { public $p { #[A(K::X)] get => 1; } }",
+        "interface T { public $p { #[A(K::X)] get; } }",
+        "class T { public $p { set(#[A(K::X)] $v) {} } }",
+        "class T { #[A(K::X)] const C = 1; }",
+        "enum T { #[A(K::X)] case C; }",
+        "function f(#[A(K::X)] $p) {}",
+        "class T { function __construct(#[A(K::X)] public $p) {} }",
+        "$f = #[A(K::X)] function () {};",
+        "$f = #[A(K::X)] fn () => 1;",
+        "$f = fn (#[A(K::X)] $p) => 1;",
+        "new #[A(K::X)] class {};",
+        "#[A, A(1, n: ['k' => K::X . 'a'])] #[A] class T {}",
+        "#[A(new A(n: K::X))] class T {}",
+    ] {
+        let source = format!("class K {{ const X = 1; }} class A {{}} {place}");
+        assert_eq!(referred(&source, "X"), ["K::X"], "{place}");
+    }
+}
+
+#[test]
+fn names_in_attributes_follow_the_scope_of_php() {
+    let declared = "class A {} class K { const X = 1; }";
+    let source = format!("{declared} #[A(self::X)] class T {{ const X = 1; }}");
+    assert_eq!(referred(&source, "X"), ["T::X"]);
+    let source = format!(
+        "{declared} class T extends K {{ const X = 1; #[A(self::X, parent::X)] function f() {{}} }}"
+    );
+    assert_eq!(referred(&source, "X"), ["T::X", "K::X"]);
+    // 無名クラスに付けた属性の `self` は、外側のクラスではない。
+    let source = format!(
+        "{declared} class T {{ const X = 1; function f() {{ new #[A(self::X)] class {{}}; }} }}"
+    );
+    assert_eq!(referred(&source, "X"), ["?"]);
+    let source = format!("{declared} #[A(K::class, new K())] class T {{}}");
+    assert_eq!(referred(&source, "K"), ["K", "K"]);
+    // 変数は見えないので、知らせるのは宣言だけ。
+    let source = "class A {} class T { function f($a, #[A($a, $this)] $b) { $c = 1; #[A($c)] fn () => 1; } }";
+    assert_eq!(referred(source, "$a").len(), 1);
+    assert_eq!(referred(source, "$c").len(), 1);
+}

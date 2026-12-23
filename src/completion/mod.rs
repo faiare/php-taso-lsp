@@ -110,6 +110,11 @@ fn starts_with(name: &str, prefix: &str) -> bool {
     start.is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
+/// `prefix` で始まる `name` の、並べる順。打った文字と同じもの、大文字と小文字も合うもの、合わないものの順。
+fn closeness(name: &str, prefix: &str) -> impl Ord + use<> {
+    (!name.starts_with(prefix), name.len() != prefix.len())
+}
+
 /// 型の書き方。分からなければ `None`。
 fn written(r#type: &Type) -> Option<String> {
     r#type.is_defined().then(|| r#type.to_string())
@@ -232,7 +237,7 @@ impl Request<'_> {
 
     fn static_members(&self, left: &Left, prefix: &str) -> Vec<Item> {
         let from = self.frames.class();
-        // 名前だけで決まるものは、評価しない。属性の中の式は、評価しても分からない。
+        // 名前だけで決まるものは、評価しない。
         let owner = match (left, &from) {
             (Left::Named(name), _) => self.named(name),
             (Left::Own, Some(class)) => Type::class(class),
@@ -242,6 +247,11 @@ impl Request<'_> {
             Access::Parent
         } else {
             Access::Class
+        };
+        // クラスに付けた属性の中は、クラスの本体の外だが、`self` の非公開のメンバーも使える。
+        let from = match left {
+            Left::Own => owner.class_name().map(|class| class.to_string()),
+            _ => from,
         };
         members(self.index, &owner, access, from.as_deref(), prefix)
     }
@@ -262,10 +272,12 @@ impl Request<'_> {
         });
         let globals = SUPERGLOBALS.iter();
         let globals = globals.map(|name| Item::new(&format!("${name}"), ItemKind::Variable));
-        visible
+        let mut found: Vec<Item> = visible
             .chain(globals)
             .filter(|item| starts_with(&item.label, prefix))
-            .collect()
+            .collect();
+        found.sort_by_key(|item| closeness(&item.label, prefix));
+        found
     }
 
     fn named_arguments(&self, prefix: &str) -> Vec<Item> {
