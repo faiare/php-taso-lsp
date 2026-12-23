@@ -26,7 +26,7 @@ use crate::index::Index;
 use crate::infer::Symbol;
 use crate::parse::{TextRange, parse};
 
-pub(crate) use documented::documented;
+pub(crate) use documented::{Named, documented};
 pub(crate) use scan::Hits;
 pub(crate) use target::{Member, MemberKind, Target, constant_name, short};
 pub(crate) use variables::{Occurrences, Scopes};

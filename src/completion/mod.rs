@@ -5,7 +5,6 @@
 
 mod docblock;
 mod frame;
-mod header;
 mod keywords;
 mod members;
 mod names;
@@ -14,34 +13,19 @@ mod signature;
 mod view;
 
 use crate::framework::Framework;
+pub use crate::header::Edit;
+use crate::header::Header;
 use crate::index::Index;
 use crate::infer::{SUPERGLOBALS, Symbol};
 use crate::parse::TextRange;
 use crate::types::Type;
 use docblock::DocPlace;
 use frame::Frames;
-use header::Header;
 use members::{Access, members};
 use names::{Names, Wanted, children, names};
 use place::{ClassUse, Left, What};
 pub use signature::{Signature, signature};
 use view::Marked;
-
-/// ソースの書き換え。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Edit {
-    pub range: TextRange,
-    pub text: String,
-}
-
-impl Edit {
-    fn insert(at: usize, text: String) -> Self {
-        Self {
-            range: TextRange::at(at, 0),
-            text,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ItemKind {

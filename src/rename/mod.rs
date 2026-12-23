@@ -4,7 +4,9 @@
 //! [`Rename::maybe`] で知らせる。
 
 mod family;
+mod moved;
 mod name;
+mod rewrite;
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -20,6 +22,7 @@ use crate::references::{
     constant_name, short,
 };
 use family::Family;
+pub use moved::{Kept, Moved, moved};
 
 /// 改名の結果。
 #[derive(Debug, Default, PartialEq, Eq)]

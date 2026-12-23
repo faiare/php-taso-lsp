@@ -5,12 +5,27 @@
 use mago_span::HasSpan;
 use mago_syntax::cst::{Namespace, NamespaceBody, Program, Statement};
 
-use super::Edit;
 use crate::names::{Import, ImportKind, NameScope, imports, namespace_body, text};
 use crate::parse::TextRange;
 
+/// ソースの一部の置き換え。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
+    pub range: TextRange,
+    pub text: String,
+}
+
+impl Edit {
+    pub(crate) fn insert(at: usize, text: String) -> Self {
+        Self {
+            range: TextRange::at(at, 0),
+            text,
+        }
+    }
+}
+
 /// ある位置で通じる名前。
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Header {
     pub names: NameScope,
     /// なければ空。
@@ -124,25 +139,19 @@ impl Header {
         }
     }
 
-    /// `use` 文を足す編集。
-    fn import(&self, source: &str, kind: ImportKind, name: &str, alias: &str) -> Option<Edit> {
-        let newline = if source.contains("\r\n") {
-            "\r\n"
-        } else {
-            "\n"
-        };
-        let keyword = match kind {
-            ImportKind::Class => "",
-            ImportKind::Function => "function ",
-            ImportKind::Constant => "const ",
-        };
-        let short = name.rsplit('\\').next().unwrap_or(name);
-        let mut written = format!("use {keyword}{name}");
-        if alias != short {
-            written += &format!(" as {alias}");
-        }
-        written.push(';');
+    /// 範囲が `gone` にある `use` 文を、ないものとする。
+    pub fn forget_uses(&mut self, gone: &[TextRange]) {
+        self.uses.retain(|(range, _)| !gone.contains(range));
+    }
 
+    pub fn has_uses(&self) -> bool {
+        !self.uses.is_empty()
+    }
+
+    /// `use` 文を足す編集。
+    pub fn import(&self, source: &str, kind: ImportKind, name: &str, alias: &str) -> Option<Edit> {
+        let newline = newline(source);
+        let written = import_statement(kind, name, alias);
         let key = sort_key(kind, name);
         let next = self.uses.iter().find(|(_, other)| *other > key);
         if let Some((next, _)) = next {
@@ -155,6 +164,12 @@ impl Header {
             let at = last.end as usize;
             return Some(Edit::insert(at, format!("{newline}{indent}{written}")));
         }
+        self.open(source, &written)
+    }
+
+    /// `use` 文がないときに、ファイルか名前空間の始まりに `written` を書く編集。
+    pub fn open(&self, source: &str, written: &str) -> Option<Edit> {
+        let newline = newline(source);
         let at = self.anchor?;
         // 後ろとの間に、空行を 1 つ置く。
         let rest = source.get(at..)?;
@@ -163,6 +178,28 @@ impl Header {
         let after = newline.repeat(if rest.trim().is_empty() { 0 } else { missing });
         let text = format!("{newline}{newline}{written}{after}");
         Some(Edit::insert(at, text))
+    }
+}
+
+pub(crate) fn import_statement(kind: ImportKind, name: &str, alias: &str) -> String {
+    let keyword = match kind {
+        ImportKind::Class => "",
+        ImportKind::Function => "function ",
+        ImportKind::Constant => "const ",
+    };
+    let short = name.rsplit('\\').next().unwrap_or(name);
+    if alias == short {
+        format!("use {keyword}{name};")
+    } else {
+        format!("use {keyword}{name} as {alias};")
+    }
+}
+
+pub(crate) fn newline(source: &str) -> &'static str {
+    if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
     }
 }
 
