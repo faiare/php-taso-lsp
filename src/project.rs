@@ -8,6 +8,7 @@ use rayon::prelude::*;
 
 use crate::index::{FileSummary, Index, summarize};
 use crate::parse::parse;
+use crate::stubs;
 
 /// `directory` の下の PHP のファイル。シンボリックリンクはたどらない。
 ///
@@ -43,7 +44,7 @@ pub fn php_files(directory: &Path) -> io::Result<Vec<PathBuf>> {
     }
 }
 
-/// `directory` の下の PHP のファイルすべての索引。
+/// `directory` の下の PHP のファイルすべてと、PHP の標準の宣言の索引。
 ///
 /// # Errors
 ///
@@ -59,7 +60,7 @@ pub fn index_directory(directory: &Path) -> io::Result<Index> {
         })
         .flatten()
         .collect();
-    let mut index = Index::default();
+    let mut index = Index::with_php(stubs::summary());
     for (path, summary) in summaries {
         index.set(path, summary);
     }
