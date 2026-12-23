@@ -9,6 +9,7 @@ use mago_syntax::cst::Program;
 use serde_json::{Value, json};
 
 use super::error;
+use super::php_files;
 use super::pointed::Pointed;
 use super::query::{Answer, Client, Snapshot};
 use super::writer::Writer;
@@ -180,6 +181,9 @@ impl Search<'_> {
         let Some(pointed) = &self.pointed else {
             return Err(failed("ここには、名前を変えられるものがない"));
         };
+        if php_files::contains(self.path) {
+            return Err(failed("PHP の標準の宣言は変えられない"));
+        }
         let whole = self.written(pointed.name);
         let written = short(whole).trim_start_matches('$');
         let name = pointed.name.last(written.len());

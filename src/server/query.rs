@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::pointed::{Pointed, declarations};
 use super::position::Encoding;
 use super::search::Search;
-use super::{completion, moved, uri};
+use super::{completion, moved, php_files, uri};
 use crate::index::{ClassKind, Found, Function, Index, summarize};
 use crate::infer::Symbol;
 use crate::parse::parse;
@@ -284,9 +284,16 @@ impl Query {
                 range: client.encoding.range(text.as_bytes(), range),
             }));
         } else if let Some(symbol) = &symbol {
-            for path in declaring_files(&snapshot.index, symbol) {
+            let files = declaring_files(&snapshot.index, symbol);
+            for path in &files {
                 proceed()?;
                 found.extend(declared_in(snapshot, path, symbol, client.encoding));
+            }
+            // プロジェクトにも宣言（polyfill など）があれば、そちらだけを答える。
+            if files.is_empty()
+                && let Some(path) = php_files::declaring(symbol)
+            {
+                found.extend(declared_in(snapshot, &path, symbol, client.encoding));
             }
         }
         if !client.links {
@@ -360,7 +367,7 @@ pub fn same(left: &Symbol, right: &Symbol) -> bool {
     }
 }
 
-/// `symbol` を宣言しているかもしれないファイル。PHP の標準の宣言には、示せる場所がない。
+/// `symbol` を宣言しているかもしれないファイル。PHP の標準の宣言は含まない（[`php_files`]）。
 pub fn declaring_files<'a>(index: &'a Index, symbol: &Symbol) -> Vec<&'a Path> {
     let mut files: Vec<&Path> = match symbol {
         Symbol::Function(name) => index.functions(name).filter_map(|(path, _)| path).collect(),

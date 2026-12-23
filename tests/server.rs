@@ -43,6 +43,8 @@ struct Client {
 impl Client {
     fn start() -> Self {
         let mut process = Command::new(env!("CARGO_BIN_EXE_php-taso-lsp"))
+            // 標準の宣言のファイルを、利用者の一時ディレクトリに置かない。
+            .env("TMPDIR", env!("CARGO_TARGET_TMPDIR"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -684,7 +686,7 @@ fn every_declaration_of_a_name_is_returned() {
 }
 
 #[test]
-fn declarations_of_php_itself_have_hovers_but_no_place() {
+fn declarations_of_php_itself_have_hovers() {
     let text = "<?php\n$n = strlen('a');\nnew ArrayObject;\n(new Exception)->getMessage();\n";
     let root = project("standard", &[("a.php", text)]);
     let path = root.join("a.php");
@@ -698,9 +700,6 @@ fn declarations_of_php_itself_have_hovers_but_no_place() {
     ] {
         let place = place(text, needle);
         assert_eq!(client.hover(&path, place), hover);
-        if needle != "$n" {
-            assert_eq!(client.definition(&path, place), json!([]), "{needle}");
-        }
     }
     // 同じ名前の宣言がプロジェクトにあれば、そちらだけを答える。
     client.did_open(&root.join("b.php"), "<?php\n\nclass ArrayObject {}\n");
@@ -726,21 +725,23 @@ echo \\n\\LIMIT . NAME . A::SIZE . A::TOTAL . -A::SIZE . PHP_EOL . PHP_VERSION;
     client.did_open(&path, text);
     let line = text.lines().nth(6).unwrap();
     for (needle, skip, hover, target) in [
-        ("LIMIT", 0, "N\\LIMIT: int", Some(3)),
-        ("NAME", 0, "N\\NAME: string", Some(4)),
-        ("A::SIZE", 3, "N\\A::SIZE: float", Some(5)),
-        ("A::TOTAL", 3, "N\\A::TOTAL: int", Some(5)),
-        ("-A::SIZE", 4, "N\\A::SIZE: float", Some(5)),
-        ("PHP_VERSION", 0, "PHP_VERSION: string", None),
+        ("LIMIT", 0, "N\\LIMIT: int", ("a.php", 3)),
+        ("NAME", 0, "N\\NAME: string", ("a.php", 4)),
+        ("A::SIZE", 3, "N\\A::SIZE: float", ("a.php", 5)),
+        ("A::TOTAL", 3, "N\\A::TOTAL: int", ("a.php", 5)),
+        ("-A::SIZE", 4, "N\\A::SIZE: float", ("a.php", 5)),
     ] {
         let place = (6, line.find(needle).unwrap() + skip);
         assert_eq!(client.hover(&path, place), hover, "{needle}");
-        let target: Vec<_> = target
-            .map(|line| ("a.php".to_owned(), line))
-            .into_iter()
-            .collect();
-        assert_eq!(client.defined(&path, place), target, "{needle}");
+        let (file, line) = target;
+        assert_eq!(
+            client.defined(&path, place),
+            [(file.to_owned(), line)],
+            "{needle}"
+        );
     }
+    let place = (6, line.find("PHP_VERSION").unwrap());
+    assert_eq!(client.hover(&path, place), "PHP_VERSION: string");
 }
 
 #[test]
@@ -1767,6 +1768,140 @@ new Base;
     assert_eq!(client.hover(&path, place(text, "Mark $x")), "class N\\Mark");
 }
 
+#[test]
+fn names_in_attributes_are_answered() {
+    let text = "<?php
+namespace N;
+class Requirement { const ID = '[0-9]+'; }
+#[\\Attribute]
+class Route { function __construct(string $path, array $requirements = []) {} }
+class Page {
+    const HOME = '/';
+    #[Route(self::HOME . '{id}', requirements: ['id' => Requirement::ID])]
+    function show() { return Requirement::ID; }
+}
+";
+    let root = project("attributes", &[("a.php", text)]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    for (needle, line) in [
+        ("HOME .", 6),
+        ("self::HOME", 5),
+        ("ID])", 2),
+        ("Requirement::ID]", 2),
+    ] {
+        let found = client.defined(&path, place(text, needle));
+        assert_eq!(found, [("a.php".to_owned(), line)], "{needle}");
+    }
+    let constant = place(text, "ID])");
+    assert_eq!(client.hover(&path, constant), "N\\Requirement::ID: string");
+    let used = client.references(&path, constant, false);
+    assert_eq!(used.len(), 2, "{used:?}");
+    let (line, column) = constant;
+    let highlights = client.request("textDocument/documentHighlight", &at(&path, line, column));
+    assert_eq!(highlights.as_array().unwrap().len(), 3);
+    let renamed = client.rename(&path, constant, "NUMBER");
+    assert_eq!(renamed.to_string().matches("NUMBER").count(), 3);
+}
+
+/// 定義の場所の、パスと、そこから行の終わりまで。
+fn pointed_texts(found: &Value) -> Vec<(PathBuf, String)> {
+    let locations = found.as_array().unwrap().iter();
+    let texts = locations.map(|location| {
+        let path = location["uri"].as_str().unwrap().strip_prefix("file://");
+        let path = PathBuf::from(path.unwrap());
+        let start = &location["range"]["start"];
+        let at = |key: &str| usize::try_from(start[key].as_u64().unwrap()).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let line = text.lines().nth(at("line")).unwrap();
+        (path, line[at("character")..].to_owned())
+    });
+    texts.collect()
+}
+
+#[test]
+fn declarations_of_php_are_opened_as_files() {
+    let text = "<?php
+strlen('');
+new ArrayObject;
+(new RuntimeException)->getMessage();
+JSON_THROW_ON_ERROR;
+PDO::ATTR_ERRMODE;
+new DOMDocument()->ownerDocument;
+new Dom\\Element;
+str_contains('', '');
+new Stringable;
+gone();
+RoundingMode::HalfEven;
+";
+    let polyfill = "<?php
+function str_contains() {}
+class Stringable {}
+";
+    let root = project("php_files", &[("a.php", text), ("polyfill.php", polyfill)]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    for (needle, file, expected) in [
+        ("strlen", "Core/Core.php", "strlen(string $string): int"),
+        ("ArrayObject", "SPL/SPL.php", "ArrayObject implements"),
+        ("getMessage", "Core/Core_c.php", "getMessage(): string"),
+        ("JSON_THROW", "json/json.php", "JSON_THROW_ON_ERROR'"),
+        ("ATTR_ERRMODE", "PDO/PDO.php", "ATTR_ERRMODE = 3;"),
+        ("ownerDocument", "dom/dom_c.php", "$ownerDocument;"),
+        ("Element;", "dom/dom_n.php", "Element extends"),
+        ("HalfEven", "standard/standard_10.php", "HalfEven;"),
+        // プロジェクトの宣言があれば、そちらだけ。
+        ("str_contains", "polyfill.php", "str_contains() {}"),
+        ("Stringable", "polyfill.php", "Stringable {}"),
+    ] {
+        let found = pointed_texts(&client.definition(&path, place(text, needle)));
+        let [(file_found, text_found)] = &found[..] else {
+            panic!("{needle}: {found:?}");
+        };
+        assert!(file_found.ends_with(file), "{needle}: {file_found:?}");
+        assert!(text_found.starts_with(expected), "{needle}: {text_found}");
+    }
+    assert_eq!(client.defined(&path, place(text, "gone")), []);
+
+    // 開いても、宣言は二重にならない。
+    let mut found = pointed_texts(&client.definition(&path, place(text, "getMessage")));
+    let file = found.remove(0).0;
+    let source = fs::read_to_string(&file).unwrap();
+    client.did_open(&file, &source);
+    let (line, column) = place(&source, "class ErrorException extends Exception");
+    let places = [
+        (&path, place(text, "getMessage")),
+        (&file, place(&source, "getMessage()")),
+        (
+            &file,
+            (line, column + "class ErrorException extends ".len()),
+        ),
+    ];
+    for (path, place) in places {
+        assert_eq!(client.definition(path, place).as_array().unwrap().len(), 1);
+    }
+    let candidates = client.request("textDocument/completion", &at(&path, 2, 15));
+    let labels = candidates["items"].as_array().unwrap().iter();
+    let same = labels.filter(|item| item["label"] == "ArrayObject");
+    assert_eq!(same.count(), 1);
+
+    // どの名前も、変えられない。
+    for (needle, skip) in [
+        ("class ErrorException", 6),
+        ("getMessage()", 0),
+        ("$message = ", 0),
+    ] {
+        let (line, column) = place(&source, needle);
+        let reason = client.refusal(&file, (line, column + skip));
+        assert!(reason.contains("PHP の標準の宣言"), "{needle}: {reason}");
+    }
+    client.did_close(&file);
+    assert_eq!(
+        client.hover(&path, place(text, "getMessage")),
+        "Exception::getMessage(): string"
+    );
+}
+
 /// 検索に時間のかかるプロジェクト。どのファイルも `A::run` を 1 回使う。
 fn heavy(name: &str, files: usize) -> PathBuf {
     let body = "$a = [1, 2, 3]; foreach ($a as $b) { $c = $b + 1; if ($c) { $a[] = $c; } }\n";
@@ -1977,7 +2112,14 @@ fn samples_have_the_same_answers_as_the_library() {
                                     (uri, place.split(':').next().unwrap().to_owned())
                                 })
                                 .collect();
-                        assert_eq!(found, expected, "{name}");
+                        if expected.is_empty() && symbol.is_some() {
+                            // PHP の標準の宣言。
+                            let mut files = found.iter().map(|(uri, _)| uri);
+                            let is_php = |uri: &String| uri.contains("/tmp/php-taso-lsp/");
+                            assert!(files.len() == 1 && files.all(is_php), "{name}: {found:?}");
+                        } else {
+                            assert_eq!(found, expected, "{name}");
+                        }
                         definitions += 1;
                     }
                 }
