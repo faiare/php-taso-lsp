@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use lsp_server::ResponseError;
 use lsp_types::{
-    ClientCapabilities, Hover, HoverContents, Location, LocationLink, MarkupContent, MarkupKind,
-    Position, ResourceOperationKind, Uri,
+    ClientCapabilities, CompletionItem, Hover, HoverContents, Location, LocationLink,
+    MarkupContent, MarkupKind, Position, ResourceOperationKind, Uri,
 };
 use mago_allocator::LocalArena;
 use serde_json::{Value, json};
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::pointed::{Pointed, declarations};
 use super::position::Encoding;
 use super::search::Search;
-use super::uri;
+use super::{completion, uri};
 use crate::index::{ClassKind, Found, Function, Index, summarize};
 use crate::infer::Symbol;
 use crate::parse::parse;
@@ -70,6 +70,8 @@ pub struct Client {
     pub encoding: Encoding,
     links: bool,
     markdown: bool,
+    /// 候補の `detail` を、`completionItem/resolve` で受け取る。
+    pub resolves_detail: bool,
     /// `prepareRename` を使う。
     pub prepares_rename: bool,
     /// 編集を `documentChanges` で受け取る。
@@ -91,6 +93,10 @@ impl Client {
         let markdown = document
             .and_then(|document| document.hover.as_ref()?.content_format.as_ref())
             .is_some_and(|formats| formats.contains(&MarkupKind::Markdown));
+        let resolves_detail = document
+            .and_then(|document| document.completion.as_ref()?.completion_item.as_ref())
+            .and_then(|item| item.resolve_support.as_ref())
+            .is_some_and(|support| support.properties.iter().any(|name| name == "detail"));
         let prepares_rename = document
             .and_then(|document| document.rename.as_ref()?.prepare_support)
             .unwrap_or_default();
@@ -106,6 +112,7 @@ impl Client {
             encoding: Encoding::choose(accepted.unwrap_or_default()),
             links,
             markdown,
+            resolves_detail,
             prepares_rename,
             document_changes,
             // 名前の変更は `documentChanges` にしか書けない。
@@ -125,6 +132,13 @@ pub enum Kind {
     PrepareRename,
     /// 新しい名前。
     Rename(String),
+    /// `typed` は、打って補完を始めた文字。
+    Completion {
+        typed: Option<char>,
+    },
+    Signature,
+    /// 候補に説明を足す。位置は使わない。
+    Resolve(Box<CompletionItem>),
 }
 
 impl Kind {
@@ -168,16 +182,31 @@ impl Query {
     ) -> Option<Result<Answer, ResponseError>> {
         let proceed = || (!cancelled.load(Ordering::Relaxed)).then_some(());
         proceed()?;
+        if let Kind::Resolve(item) = &self.kind {
+            let item = CompletionItem::clone(item);
+            let value = completion::resolve(snapshot, item, client.markdown);
+            return Some(Ok(value.into()));
+        }
         let source = snapshot.source(&self.path);
         let text = source
             .as_deref()
             .and_then(|source| str::from_utf8(source).ok())
             .unwrap_or_default();
+        let offset = client.encoding.offset(text, self.position);
+        // 書きかけの位置は、名前を指さない。
+        let index = &snapshot.index;
+        if let Kind::Completion { typed } = self.kind {
+            let items = completion::items(index, text, offset, typed, client);
+            return Some(Ok(items.into()));
+        }
+        if matches!(self.kind, Kind::Signature) {
+            let help = completion::signature_help(index, text, offset);
+            return Some(Ok(help.unwrap_or_default().into()));
+        }
         let arena = LocalArena::new();
         let program = parse(&arena, text.as_bytes());
-        let offset = client.encoding.offset(text, self.position);
         let offset = u32::try_from(offset).unwrap_or(u32::MAX);
-        let pointed = Pointed::at(program, &snapshot.index, offset);
+        let pointed = Pointed::at(program, index, offset);
         proceed()?;
         let read = |path: &Path| snapshot.source(path).map(Cow::into_owned);
         let search = |pointed| Search {
@@ -200,6 +229,7 @@ impl Query {
             } => return into_answer(search(pointed).references(*include_declaration)),
             Kind::PrepareRename => return into_answer(search(pointed).prepare_rename()),
             Kind::Rename(new_name) => return search(pointed).rename(new_name),
+            Kind::Completion { .. } | Kind::Signature | Kind::Resolve(_) => Value::Null,
         };
         Some(Ok(value.into()))
     }
@@ -283,7 +313,7 @@ fn hover(snapshot: &Snapshot, client: Client, text: &str, pointed: Option<Pointe
 }
 
 /// 同じものを指すか。PHP は、クラスと関数とメソッドと名前空間の大文字と小文字を区別しない。
-fn same(left: &Symbol, right: &Symbol) -> bool {
+pub fn same(left: &Symbol, right: &Symbol) -> bool {
     match (left, right) {
         (Symbol::Class(a), Symbol::Class(b)) | (Symbol::Function(a), Symbol::Function(b)) => {
             a.eq_ignore_ascii_case(b)
@@ -305,7 +335,7 @@ fn same(left: &Symbol, right: &Symbol) -> bool {
 }
 
 /// `symbol` を宣言しているかもしれないファイル。PHP の標準の宣言には、示せる場所がない。
-fn declaring_files<'a>(index: &'a Index, symbol: &Symbol) -> Vec<&'a Path> {
+pub fn declaring_files<'a>(index: &'a Index, symbol: &Symbol) -> Vec<&'a Path> {
     let mut files: Vec<&Path> = match symbol {
         Symbol::Function(name) => index.functions(name).filter_map(|(path, _)| path).collect(),
         Symbol::Class(class)
@@ -350,7 +380,7 @@ fn declared_in(
 /// ホバーに出す 1 行。伝えることがなければ `None`。
 ///
 /// `evaluated` は、その名前を式として評価した型。
-fn describe(
+pub fn describe(
     index: &Index,
     written: &str,
     symbol: Option<&Symbol>,
@@ -383,19 +413,13 @@ fn describe(
         Some(Symbol::Function(name)) => {
             let function = index.function(name)?;
             let types = function.parameters.iter().map(|p| p.r#type.clone());
-            let parameters = parameters(function, types);
+            let parameters = parameters(function, types).join(", ");
             typed(format!("function {name}({parameters})"), &function.returned)
         }
         Some(Symbol::GlobalConstant(name)) => typed(name.to_string(), evaluated),
         Some(symbol @ Symbol::Method { class, name }) => {
             let found = index.method(class, name)?;
-            let types = if found.owner.kind == ClassKind::Trait {
-                let parameters = found.member.parameters.iter();
-                parameters.map(|p| p.r#type.clone()).collect()
-            } else {
-                index.parameter_types(found.owner, found.member)
-            };
-            let parameters = parameters(found.member, types);
+            let parameters = method_parameters(index, &found).join(", ");
             typed(
                 format!("{symbol}({parameters})"),
                 &member_type(&found, &found.member.returned),
@@ -421,8 +445,19 @@ fn describe(
     })
 }
 
-/// 引数を、宣言の形で並べる。既定値は索引にないので書かない。
-fn parameters(function: &Function, types: impl IntoIterator<Item = Type>) -> String {
+/// メソッドの引数。
+pub fn method_parameters(index: &Index, found: &Found<Function>) -> Vec<String> {
+    let types = if found.owner.kind == ClassKind::Trait {
+        let parameters = found.member.parameters.iter();
+        parameters.map(|p| p.r#type.clone()).collect()
+    } else {
+        index.parameter_types(found.owner, found.member)
+    };
+    parameters(found.member, types)
+}
+
+/// 引数それぞれの、宣言の形。既定値は書かない。
+pub fn parameters(function: &Function, types: impl IntoIterator<Item = Type>) -> Vec<String> {
     let parameters = function.parameters.iter().zip(types);
     let parameters = parameters.map(|(parameter, r#type)| {
         let mut written = String::new();
@@ -437,7 +472,7 @@ fn parameters(function: &Function, types: impl IntoIterator<Item = Type>) -> Str
         }
         written + "$" + &parameter.name
     });
-    parameters.collect::<Vec<_>>().join(", ")
+    parameters.collect()
 }
 
 /// メンバーの型。`self` は、使うクラスで変わるトレイトでは、`declared` に書かれたまま残す。

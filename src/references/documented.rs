@@ -240,6 +240,7 @@ impl Reader<'_, '_> {
                 returned,
                 name,
                 parameters,
+                ..
             } => {
                 self.optional(returned.as_ref());
                 for parameter in parameters {

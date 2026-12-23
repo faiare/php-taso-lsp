@@ -6,9 +6,10 @@ use std::sync::Arc;
 use mago_span::HasSpan;
 use mago_syntax::comments::docblock::get_docblock_before_position;
 use mago_syntax::cst::{
-    Argument, Call, ClassLikeMember, EnumCaseItem, Expression, FunctionCall,
-    FunctionLikeParameterList, FunctionLikeReturnTypeHint, Hint, Identifier, IfBody, Literal,
-    LocalIdentifier, Method, Modifier, Program, Property as PropertySyntax, PropertyItem,
+    Access, Argument, AttributeList, BinaryOperator, Call, ClassLikeConstantSelector,
+    ClassLikeMember, EnumCaseItem, Expression, FunctionCall, FunctionLikeParameterList,
+    FunctionLikeReturnTypeHint, Hint, Identifier, IfBody, Literal, LocalIdentifier, Method,
+    Modifier, PartialArgument, Program, Property as PropertySyntax, PropertyItem, Sequence,
     Statement, TraitUse, TraitUseAdaptation, TraitUseMethodReference, TraitUseSpecification,
     Trivia,
 };
@@ -16,7 +17,8 @@ use mago_syntax::cst::{
 use super::narrow::narrow;
 use super::{
     Assert, Class, ClassDocs, ClassKind, Constant, ConstantValue, FileSummary, Function,
-    FunctionDocs, Parameter, Property, Template, TraitAlias, Words, local_names,
+    FunctionDocs, Parameter, Property, Template, TraitAlias, Visibility, Words, attribute_target,
+    local_names,
 };
 use crate::docblock::{Name, Tag, TagKind, TypeSyntax, tags};
 use crate::documented::{DocScope, LocalNames};
@@ -157,6 +159,9 @@ impl<'a> Collector<'a> {
         let mut class = self.class(kind, name, members.as_slice(), docblock.as_ref(), names);
         match statement {
             Statement::Class(syntax) => {
+                class.r#abstract = syntax.modifiers.iter().any(Modifier::is_abstract);
+                class.r#final = syntax.modifiers.iter().any(Modifier::is_final);
+                class.attribute = attribute_targets(&syntax.attribute_lists, names);
                 class.parents = resolve(syntax.extends.iter().flat_map(|e| e.types.iter()), names);
                 class.interfaces =
                     resolve(syntax.implements.iter().flat_map(|i| i.types.iter()), names);
@@ -230,6 +235,7 @@ impl<'a> Collector<'a> {
             }),
             conditional: false,
             private: false,
+            protected: false,
         }
     }
 
@@ -268,6 +274,8 @@ impl<'a> Collector<'a> {
             returned: declared_type(hint.map(|hint| &hint.hint), names),
             documented: None,
             private: false,
+            protected: false,
+            r#static: false,
         };
         let Some(docblock) = self.docblock(node) else {
             return function;
@@ -371,6 +379,9 @@ impl<'a> Collector<'a> {
             properties: Vec::new(),
             constants: Vec::new(),
             documented: None,
+            r#abstract: false,
+            r#final: false,
+            attribute: None,
             framework: None,
         };
         let mut docs = docblock.map_or_else(ClassDocs::default, |d| class_docs(d, names));
@@ -400,6 +411,7 @@ impl<'a> Collector<'a> {
                                 .0
                                 .replaced(&|_| Some(Type::Missing)),
                             private: constant.modifiers.iter().any(Modifier::is_private),
+                            protected: constant.modifiers.iter().any(Modifier::is_protected),
                             ..self.constant(
                                 text(item.name.value),
                                 TextRange::of(&item.name),
@@ -425,6 +437,7 @@ impl<'a> Collector<'a> {
                         value: None,
                         conditional: false,
                         private: false,
+                        protected: false,
                     });
                 }
                 ClassLikeMember::Property(property) => {
@@ -443,6 +456,8 @@ impl<'a> Collector<'a> {
                         ),
                     };
                     let private = modifiers.iter().any(Modifier::is_private);
+                    let protected = modifiers.iter().any(Modifier::is_protected);
+                    let r#static = modifiers.iter().any(Modifier::is_static);
                     let declared = declared_type(hint.as_ref(), names);
                     let docblock = self.docblock(property);
                     class.properties.extend(items.iter().map(|item| {
@@ -460,6 +475,8 @@ impl<'a> Collector<'a> {
                             range: TextRange::of(variable),
                             hooked,
                             private,
+                            protected,
+                            r#static,
                         }
                     }));
                 }
@@ -473,6 +490,8 @@ impl<'a> Collector<'a> {
                         &local,
                     );
                     function.private = method.modifiers.iter().any(Modifier::is_private);
+                    function.protected = method.modifiers.iter().any(Modifier::is_protected);
+                    function.r#static = method.modifiers.iter().any(Modifier::is_static);
                     self.promoted(method, &function, scope, &mut class.properties);
                     class.methods.push(function);
                 }
@@ -518,8 +537,60 @@ impl<'a> Collector<'a> {
                 range: TextRange::of(&parameter.variable),
                 hooked: parameter.hooks.is_some(),
                 private: parameter.modifiers.iter().any(Modifier::is_private),
+                protected: parameter.modifiers.iter().any(Modifier::is_protected),
+                r#static: false,
             });
         }
+    }
+}
+
+fn visibility(modifier: &Modifier) -> Option<Visibility> {
+    match modifier {
+        Modifier::Public(_) => Some(Visibility::Public),
+        Modifier::Protected(_) => Some(Visibility::Protected),
+        Modifier::Private(_) => Some(Visibility::Private),
+        _ => None,
+    }
+}
+
+/// `#[Attribute(...)]` の、付けられる相手。書かれていないか、読めない式なら、すべて。
+fn attribute_targets(lists: &Sequence<AttributeList>, names: &NameScope) -> Option<u8> {
+    let mut attributes = lists.iter().flat_map(|list| &list.attributes);
+    let attribute = attributes.find(|attribute| {
+        names
+            .class(&attribute.name)
+            .eq_ignore_ascii_case("Attribute")
+    })?;
+    let arguments = attribute.argument_list.as_ref();
+    let flags = arguments.and_then(|list| match list.arguments.first()? {
+        PartialArgument::Positional(argument) => Some(argument.value),
+        PartialArgument::Named(argument) => Some(argument.value),
+        _ => None,
+    });
+    Some(flags.map_or(attribute_target::ALL, targets))
+}
+
+fn targets(flags: &Expression) -> u8 {
+    match flags {
+        Expression::Parenthesized(inner) => targets(inner.expression),
+        Expression::Binary(binary) if matches!(binary.operator, BinaryOperator::BitwiseOr(_)) => {
+            targets(binary.lhs) | targets(binary.rhs)
+        }
+        Expression::Access(Access::ClassConstant(access)) => match &access.constant {
+            ClassLikeConstantSelector::Identifier(name) => match name.value {
+                b"TARGET_CLASS" => attribute_target::CLASS,
+                b"TARGET_FUNCTION" => attribute_target::FUNCTION,
+                b"TARGET_METHOD" => attribute_target::METHOD,
+                b"TARGET_PROPERTY" => attribute_target::PROPERTY,
+                b"TARGET_CLASS_CONSTANT" => attribute_target::CLASS_CONSTANT,
+                b"TARGET_PARAMETER" => attribute_target::PARAMETER,
+                b"TARGET_CONSTANT" => attribute_target::CONSTANT,
+                b"IS_REPEATABLE" => 0,
+                _ => attribute_target::ALL,
+            },
+            _ => attribute_target::ALL,
+        },
+        _ => attribute_target::ALL,
     }
 }
 
@@ -579,6 +650,7 @@ fn adaptations(r#use: &TraitUse, class: &mut Class, names: &NameScope) {
                     r#trait,
                     method: text(method.value).into(),
                     alias: text(alias.value).into(),
+                    visibility: rule.modifier.as_ref().and_then(visibility),
                 });
             }
         }
@@ -740,6 +812,7 @@ fn class_docs(docblock: &Docblock, names: &NameScope) -> ClassDocs {
             TagKind::Method {
                 returned,
                 name: Some(name),
+                is_static,
                 ..
             } => docs.methods.push(Function {
                 name: name.text.into(),
@@ -748,6 +821,8 @@ fn class_docs(docblock: &Docblock, names: &NameScope) -> ClassDocs {
                 returned: known(returned.as_ref(), scope),
                 documented: None,
                 private: false,
+                protected: false,
+                r#static: is_static,
             }),
             TagKind::Property {
                 r#type,
@@ -760,6 +835,8 @@ fn class_docs(docblock: &Docblock, names: &NameScope) -> ClassDocs {
                 // 読み書きは `__get` と `__set` を通る。
                 hooked: true,
                 private: false,
+                protected: false,
+                r#static: false,
             }),
             _ => {}
         }

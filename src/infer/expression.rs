@@ -24,7 +24,7 @@ use crate::php_value::Arithmetic;
 use crate::types::{ArrayKey, Type};
 
 /// どこからでも読める配列。
-const SUPERGLOBALS: [&str; 9] = [
+pub const SUPERGLOBALS: [&str; 9] = [
     "GLOBALS", "_COOKIE", "_ENV", "_FILES", "_GET", "_POST", "_REQUEST", "_SERVER", "_SESSION",
 ];
 
@@ -204,6 +204,9 @@ impl Analyzer<'_> {
 
     pub(super) fn read(&mut self, variable: &DirectVariable) -> Type {
         let name = variable_name(variable);
+        let scope = &self.scope;
+        self.observer
+            .scope(TextRange::of(variable), &|| scope.visible());
         if let Some(declared) = self.scope.declared.get(&name) {
             let symbol = Symbol::Variable(*declared);
             self.observer

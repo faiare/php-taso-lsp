@@ -144,6 +144,7 @@ impl<'a> Parser<'a> {
             returned,
             name,
             parameters,
+            is_static,
         }
     }
 
