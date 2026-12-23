@@ -919,7 +919,7 @@ pub(super) fn property(access: &Access) -> Option<String> {
     }
 }
 
-fn is_property(name: &str) -> bool {
+pub(super) fn is_property(name: &str) -> bool {
     name.starts_with(PROPERTY)
 }
 

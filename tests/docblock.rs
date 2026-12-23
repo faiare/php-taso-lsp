@@ -199,6 +199,7 @@ impl Printer {
                 returned,
                 name,
                 parameters,
+                ..
             } => {
                 write("MethodTag", &mut |this| {
                     if written.contains(" static ") {

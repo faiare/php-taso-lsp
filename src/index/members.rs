@@ -378,6 +378,7 @@ impl Index {
         })
     }
 
+    /// `class` が `parent` か、その子孫か。
     #[must_use]
     pub fn is_subclass(&self, class: &str, parent: &str) -> bool {
         self.class(class).is_some_and(|class| {

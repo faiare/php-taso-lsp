@@ -16,6 +16,7 @@ mod observer;
 mod operator;
 mod outcome;
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -38,7 +39,8 @@ use crate::parse::TextRange;
 use crate::types::Type;
 
 use deferred::Deferred;
-use narrow::known;
+pub use expression::SUPERGLOBALS;
+use narrow::{is_property, known};
 pub use observer::{Observer, Symbol};
 use outcome::Outcome;
 
@@ -81,6 +83,19 @@ impl Scope {
             Some(shared) => Type::known_union([r#type, shared.clone()]),
             None => r#type,
         }
+    }
+
+    /// 名前の分かっている変数と、その型。後に宣言したものから順に並べる。
+    fn visible(&self) -> Vec<(String, Type)> {
+        let names = self.types.keys().chain(self.shared.keys());
+        let names = names.chain(self.written.keys());
+        let mut names: Vec<_> = names.filter(|name| !is_property(name)).collect();
+        names.sort_by_key(|name| (Reverse(self.declared.get(*name).copied()), *name));
+        names.dedup();
+        let variables = names.into_iter();
+        variables
+            .map(|name| (name.clone(), self.value(name)))
+            .collect()
     }
 
     /// 外側の変数を引き継ぐ。
@@ -831,6 +846,8 @@ impl Analyzer<'_> {
         let name = variable_name(variable);
         let r#type = self.documented_or(&name, r#type);
         let range = TextRange::of(variable);
+        let scope = &self.scope;
+        self.observer.scope(range, &|| scope.visible());
         let declared = *self.scope.declared.entry(name.clone()).or_insert(range);
         self.scope.fixed.remove(&name);
         self.observer.expression(range, &r#type);

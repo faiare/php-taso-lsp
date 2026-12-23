@@ -616,6 +616,7 @@ dependencies = [
  "mago-database",
  "mago-span",
  "mago-syntax",
+ "mago-syntax-core",
  "postcard",
  "rayon",
  "serde",

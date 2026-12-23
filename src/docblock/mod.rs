@@ -43,6 +43,8 @@ pub enum TagKind<'a> {
         returned: Option<TypeSyntax<'a>>,
         name: Option<Name<'a>>,
         parameters: Vec<Typed<'a>>,
+        /// `static` と書いてあるか。`static foo()` は、戻り値の型かもしれない。
+        is_static: bool,
     },
     Mixin(Option<TypeSyntax<'a>>),
     Template {
