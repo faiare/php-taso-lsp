@@ -196,19 +196,25 @@ function check(string $sample, string $way): void
             PHP;
         $classes = array_filter($after, fn ($path) => str_starts_with($path, $root));
         succeed([PHP_BINARY, '-r', $load, '--', ...array_map($class, array_values($classes))], $copy, $label);
-        // `bin/console` は拡張子がないので索引になく、中の `App\Kernel` は書き換わらない。
-        if ($old === 'App\Kernel') {
-            echo "$label: 起動は確かめない\n";
-        } else {
-            succeed($boot, $copy, $label);
+        // 拡張子のない `bin/console` の中の `App\Kernel` は、書き換えずに知らせる。
+        $left = preg_match_all('/^不明: .*\/(bin\/console:\d+)$/m', $output, $found) ? $found[1] : [];
+        if ($left !== ($old === 'App\\Kernel' ? ['bin/console:4'] : [])) {
+            fwrite(STDERR, "$label: bin/console の知らせが違う: ".implode('、', $left)."\n");
+            exit(1);
         }
+        if ($left) {
+            file_put_contents("$copy/bin/console", strtr(file_get_contents("$copy/bin/console"), [
+                "use $old;" => "use $new as Kernel;",
+            ]));
+        }
+        succeed($boot, $copy, $label);
         ++$count;
 
-        foreach ([...$directories, 'var'] as $directory) {
+        foreach ([...$directories, 'var', 'bin'] as $directory) {
             run(['rm', '-rf', "$copy/$directory"], '/');
         }
-        foreach ($directories as $directory) {
-            succeed(['cp', '-cR', "$origin/$directory", "$copy/$directory"], '/', $label);
+        foreach ([...$directories, 'bin'] as $directory) {
+            is_dir("$origin/$directory") && succeed(['cp', '-cR', "$origin/$directory", "$copy/$directory"], '/', $label);
         }
     }
     echo "{$sample} {$way}: {$count} 件\n";

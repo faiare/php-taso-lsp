@@ -16,6 +16,7 @@ use super::rewrite::{
     Declaration, Relocation, Renames, block_at, block_starts, declarations, join, key,
     namespace_of, rewrite,
 };
+use super::unindexed::{Names, mentions};
 use super::{located, name};
 use crate::composer::{Autoload, Named};
 use crate::index::Index;
@@ -31,6 +32,9 @@ pub struct Moved {
     pub edits: Vec<(Location, String)>,
     /// 前の名前に見えるが、指すものが分からないので、変えないもの。
     pub maybe: Vec<Location>,
+    /// 索引に入らないファイルに書かれた、前の完全な名前と、クラスの残らない名前空間。変えないもの。
+    /// 範囲は名前空間を含む。
+    pub unindexed: Vec<Location>,
     /// 名前を変えなかったファイル（移す前のパス）と、その理由。
     pub kept: Vec<(PathBuf, Kept)>,
 }
@@ -165,6 +169,11 @@ pub fn moved(project: &Project, moves: &[(PathBuf, PathBuf)]) -> Result<Moved, S
     }
     result.maybe.sort_unstable();
     result.maybe.dedup();
+    let changed = steps.iter().flat_map(|step| &step.renames);
+    let names = changed.map(|(old, _)| &*old.name);
+    let names = Names::new(names, emptied(project.index, &steps));
+    let edits = result.edits.iter().map(|(place, _)| place);
+    result.unindexed = mentions(project, &names, edits.chain(&result.maybe))?;
     Ok(result)
 }
 
@@ -352,6 +361,38 @@ fn drop_conflicts(index: &Index, steps: &mut Vec<Step>, kept: &mut Vec<(PathBuf,
         let step = steps.remove(number);
         kept.push((step.path, Kept::Conflict(name)));
     }
+}
+
+/// 移すとクラスが 1 つも残らなくなる名前空間（小文字）。
+///
+/// `services.yaml` の `App\Service\:` や `composer.json` の `psr-4` などが、何も指さなくなる。
+fn emptied(index: &Index, steps: &[Step]) -> HashSet<String> {
+    let outer = |name: &str| {
+        let parents = std::iter::successors(Some(namespace_of(name).to_owned()), |namespace| {
+            Some(namespace_of(namespace).to_owned())
+        });
+        parents.take_while(|namespace| !namespace.is_empty())
+    };
+    let renames = steps.iter().flat_map(|step| &step.renames);
+    let classes = renames.filter(|(old, _)| old.kind == ImportKind::Class);
+    let (old, new): (HashSet<String>, Vec<String>) = classes
+        .map(|(old, new)| (old.name.to_ascii_lowercase(), new.to_ascii_lowercase()))
+        .unzip();
+    let mut emptied: HashSet<String> = old.iter().flat_map(|name| outer(name)).collect();
+    let files = index.paths().filter_map(|path| index.file(path));
+    let staying = files
+        .flat_map(|file| &file.classes)
+        .map(|class| class.name.to_ascii_lowercase())
+        .filter(|name| !old.contains(name));
+    for name in new.into_iter().chain(staying) {
+        if emptied.is_empty() {
+            break;
+        }
+        for namespace in outer(&name) {
+            emptied.remove(&namespace);
+        }
+    }
+    emptied
 }
 
 /// 完全な名前の宣言すべての、ファイルと短い名前の範囲。PHP の標準の宣言では、ファイルは `None`。
