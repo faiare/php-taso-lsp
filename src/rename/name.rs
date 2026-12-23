@@ -3,7 +3,7 @@
 use crate::index::is_word_byte;
 use crate::infer::Symbol;
 
-/// クラスと関数の名前にできない語。
+/// クラス・関数・クラスの外の定数の名前にできない語。
 const KEYWORDS: &str = "abstract and array as break callable case catch class clone const continue \
     declare default die do echo else elseif empty enddeclare endfor endforeach endif endswitch \
     endwhile eval exit extends final finally fn for foreach function global goto if implements \
@@ -29,6 +29,7 @@ pub(super) fn is_valid(symbol: &Symbol, name: &str) -> bool {
         && match symbol {
             Symbol::Class(_) => !within(KEYWORDS) && !within(TYPES),
             Symbol::Function(_) => !within(KEYWORDS),
+            Symbol::GlobalConstant(_) => !within(KEYWORDS) && !within("true false null"),
             Symbol::Method { .. } => !is_magic(name),
             Symbol::Property { .. } => true,
             // `Foo::class` は、クラスの名前になる。

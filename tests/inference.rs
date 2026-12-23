@@ -10,7 +10,7 @@ use std::{env, fs};
 use mago_allocator::LocalArena;
 use mago_syntax::cst::{Call, Expression, Node};
 use php_taso_lsp::index::{Index, summarize};
-use php_taso_lsp::infer::{Observer, analyze};
+use php_taso_lsp::infer::{Observer, Symbol, analyze};
 use php_taso_lsp::names::written;
 use php_taso_lsp::parse::{TextRange, parse};
 use php_taso_lsp::php_value::Scalar;
@@ -40,26 +40,73 @@ struct Assertions<'a> {
     evaluated: std::slice::Iter<'a, String>,
     ran: usize,
     failures: Vec<String>,
+    /// 最後に知らせてきた記号。
+    symbol: Option<Symbol>,
+    /// 囲む関数の戻り値がまだ分からない `wrReturnType` の、位置と期待する型。
+    returns: Vec<(TextRange, String)>,
+    /// `wrAssertOffset` の、位置と期待する型と調べる位置。
+    offsets: Vec<(TextRange, String, u32)>,
+    expressions: Vec<(TextRange, Type)>,
 }
 
 impl Assertions<'_> {
-    fn check(&mut self, name: &str, arguments: &[Type]) -> Result<(), String> {
+    fn check(&mut self, range: TextRange, name: &str, arguments: &[Type]) -> Result<(), String> {
+        let string = |r#type: &Type| match r#type.scalar() {
+            Some(Scalar::String(value)) => Ok(value),
+            _ => Err(format!("期待する値が文字列でない: {type}")),
+        };
         let (expected, actual) = match (name, arguments) {
-            ("wrAssertType", [expected, actual, ..]) => match expected.scalar() {
-                Some(Scalar::String(expected)) => (expected, actual.to_string()),
-                _ => return Err(format!("期待する型が文字列でない: {expected}")),
-            },
+            ("wrReturnType", [expected]) => {
+                self.returns.push((range, string(expected)?));
+                return Ok(());
+            }
+            ("wrAssertOffset", [expected, Type::IntLiteral { value, .. }]) => {
+                let offset = u32::try_from(*value).unwrap();
+                self.offsets.push((range, string(expected)?, offset));
+                return Ok(());
+            }
+            ("wrAssertSymbolName", [expected, _]) => {
+                let actual = self.symbol.as_ref().map(ToString::to_string);
+                (string(expected)?, actual.unwrap_or_default())
+            }
+            ("wrAssertType", [expected, actual, ..]) => (string(expected)?, actual.to_string()),
             ("wrAssertEval", [actual, ..]) => match self.evaluated.next() {
                 Some(expected) => (expected.clone(), actual.to_string()),
                 None => return Err("eval_expected.tsv に期待値がない".into()),
             },
             (name, _) => return Err(format!("{name} には対応していない")),
         };
-        if expected == actual {
-            Ok(())
-        } else {
-            Err(format!("期待 {expected} / 実際 {actual}"))
+        compare(&expected, &actual)
+    }
+
+    fn record(&mut self, range: TextRange, result: Result<(), String>) {
+        if let Err(failure) = result {
+            let line = self.source[..range.start as usize].matches('\n').count() + 1;
+            self.failures.push(format!("{line}: {failure}"));
         }
+    }
+
+    /// 評価し終えてから確かめるもの。
+    fn finish(&mut self) {
+        for (range, expected, offset) in std::mem::take(&mut self.offsets) {
+            let around = self.expressions.iter();
+            let innermost = around
+                .filter(|(range, _)| range.start <= offset && offset < range.end)
+                .min_by_key(|(range, _)| range.end - range.start);
+            let actual = innermost.map(|(_, t)| t.to_string()).unwrap_or_default();
+            self.record(range, compare(&expected, &actual));
+        }
+        for (range, _) in std::mem::take(&mut self.returns) {
+            self.record(range, Err("囲む関数の戻り値を知らせてこない".into()));
+        }
+    }
+}
+
+fn compare(expected: &str, actual: &str) -> Result<(), String> {
+    if expected == actual {
+        Ok(())
+    } else {
+        Err(format!("期待 {expected} / 実際 {actual}"))
     }
 }
 
@@ -69,9 +116,26 @@ impl Observer for Assertions<'_> {
             return;
         }
         self.ran += 1;
-        if let Err(failure) = self.check(name, arguments) {
-            let line = self.source[..range.start as usize].matches('\n').count() + 1;
-            self.failures.push(format!("{line}: {failure}"));
+        let result = self.check(range, name, arguments);
+        self.record(range, result);
+    }
+
+    fn expression(&mut self, range: TextRange, r#type: &Type) {
+        self.expressions.push((range, r#type.clone()));
+    }
+
+    fn reference(&mut self, _: TextRange, symbol: Option<&Symbol>) {
+        self.symbol = symbol.cloned();
+    }
+
+    fn returned(&mut self, body: TextRange, r#type: &Type) {
+        // 内側の関数から順に知らせてくる。
+        for (range, expected) in std::mem::take(&mut self.returns) {
+            if body.start <= range.start && range.end <= body.end {
+                self.record(range, compare(&expected, &r#type.to_string()));
+            } else {
+                self.returns.push((range, expected));
+            }
         }
     }
 }
@@ -87,8 +151,13 @@ fn run(source: &str, evaluated: &[String]) -> Vec<String> {
         evaluated: evaluated.iter(),
         ran: 0,
         failures: Vec::new(),
+        symbol: None,
+        returns: Vec::new(),
+        offsets: Vec::new(),
+        expressions: Vec::new(),
     };
     analyze(program, &index, &mut assertions);
+    assertions.finish();
 
     // 評価されなかった検証があれば、合格とみなさない。
     let Assertions {

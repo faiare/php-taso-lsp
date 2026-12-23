@@ -148,6 +148,7 @@ pub fn parse_symbol(index: &Index, text: &str) -> Symbol {
             None => method(class, name),
         },
         None if index.class(text).is_some() => Symbol::Class(text.into()),
+        None if index.constants(text).next().is_some() => Symbol::GlobalConstant(text.into()),
         None => Symbol::Function(text.into()),
     }
 }

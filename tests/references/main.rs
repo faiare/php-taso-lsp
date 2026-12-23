@@ -210,6 +210,48 @@ fn functions_are_found_through_imports() {
 }
 
 #[test]
+fn global_constants_are_found_through_imports_and_the_fallback() {
+    check(
+        &Symbol::GlobalConstant("N\\X".into()),
+        &[
+            (
+                "a.php",
+                "<?php namespace N; const «X» = 1, Y = ‹X›; function f($a = ‹X›) { yield ‹X›; x; X(); new X; $a->X; A::X; \\X; }
+                #[A(‹X›)] class A { const X = ‹X›; }",
+            ),
+            (
+                "b.php",
+                "<?php namespace M; use const N\\‹X›; use const N\\{‹X› as Z}; use function N\\X; use N;
+                ‹X›; ‹Z›; z; N\\‹X›; \\n\\‹X›; namespace\\X; defined('N\\{?X?}'); 'X';",
+            ),
+            ("c.php", "<?php X; const X = 2;"),
+        ],
+    );
+    // 名前空間の中に宣言がなければ、外のものを使う。
+    check(
+        &Symbol::GlobalConstant("X".into()),
+        &[
+            (
+                "a.php",
+                "<?php if (!defined('{?X?}')) { define('«X»', 1); } ‹X›; constant('\\\\{?X?}'); 'x'; 'X::a';",
+            ),
+            (
+                "b.php",
+                "<?php namespace M; ‹X›; \\‹X›; namespace\\X; M\\X;",
+            ),
+            ("c.php", "<?php namespace N; const X = 1; X; \\‹X›;"),
+        ],
+    );
+    check(
+        &Symbol::GlobalConstant("N\\X".into()),
+        &[(
+            "a.php",
+            "<?php namespace M; define('N\\\\«X»', 1); define(\"\\\\n\\\\«X»\", 1); \\N\\‹X›; X;",
+        )],
+    );
+}
+
+#[test]
 fn traits_and_anonymous_classes_are_followed() {
     check(
         &method("T", "run"),
@@ -280,9 +322,9 @@ fn a_search_can_be_stopped() {
     assert_eq!(result, Err(Stopped::Unreadable("/p/a.php".into())));
 }
 
-/// `as` で付けた別名は、別の名前なので、どこで使っても漏らさない。
+/// `as` で付けた別名で使ったものも、漏らさない。
 #[test]
-fn aliases_of_trait_methods_are_uncertain() {
+fn aliases_of_trait_methods_are_followed() {
     check(
         &method("T", "run"),
         &[
@@ -292,10 +334,26 @@ fn aliases_of_trait_methods_are_uncertain() {
             ),
             (
                 "b.php",
-                "<?php class Other { function go() {} } (new A)->{?go?}(); (new Other)->go();",
+                "<?php class Other { function go() {} } (new A)->‹go›(); (new Other)->go(); $x->{?go?}();",
             ),
         ],
     );
+    // 別のメソッドに付けた名前。`I` の宣言は上書きしている。
+    let files = |t: &'static str, i: &'static str| {
+        let calls = "class Other { use T { go as run; } }
+            function f(C $c, Other $o) { $c->run(); $o->run(); $c->go(); }";
+        let calls = match i {
+            "run" => calls.to_owned(),
+            _ => calls
+                .replace("as run", "as {?run?}")
+                .replace("$c->run", "$c->{?run?}"),
+        };
+        format!(
+            "<?php trait T {{ function {t}() {{}} function go() {{}} }} interface I {{ function {i}(); }}
+            class C implements I {{ use T {{ go as {{?run?}}; }} }} {calls}"
+        )
+    };
+    check(&method("I", "run"), &[("a.php", &files("run", "«run»"))]);
 }
 
 /// サンプルの 1 つの記号の正解。

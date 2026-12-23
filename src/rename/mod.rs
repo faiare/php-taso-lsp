@@ -15,7 +15,8 @@ use crate::index::Index;
 use crate::infer::Symbol;
 use crate::parse::TextRange;
 use crate::references::{
-    Hits, Location, Member, MemberKind, Occurrences, Project, Scopes, Stopped, Target, short,
+    Hits, Location, Member, MemberKind, Occurrences, Project, Scopes, Stopped, Target,
+    constant_name, short,
 };
 
 /// 改名の結果。
@@ -111,6 +112,7 @@ pub fn rename(
         Symbol::Variable(declared) => renaming.variable(file, *declared)?,
         Symbol::Class(class) => renaming.class(class)?,
         Symbol::Function(function) => renaming.function(function)?,
+        Symbol::GlobalConstant(constant) => renaming.constant(constant)?,
         Symbol::Method { class, name } => {
             if name::is_magic(name) {
                 return Err(Refusal::Predefined(name.to_string()));
@@ -132,8 +134,8 @@ struct Renaming<'a> {
     result: Rename,
 }
 
-impl Renaming<'_> {
-    fn index(&self) -> &Index {
+impl<'a> Renaming<'a> {
+    fn index(&self) -> &'a Index {
         self.project.index
     }
 
@@ -225,26 +227,46 @@ impl Renaming<'_> {
     }
 
     fn function(&mut self, function: &str) -> Result<String, Refusal> {
-        let declared: Vec<_> = self
-            .index()
-            .functions(function)
-            .map(|(path, function)| (path.map(Path::to_owned), function.range))
-            .collect();
-        self.declarations(function, &declared)?;
-        // 名前空間の中の関数は、外の同じ名前の関数への呼び出しを奪う。
-        let renamed = sibling(function, self.new_name);
-        if !renamed.eq_ignore_ascii_case(function) {
-            for name in [&*renamed, self.new_name] {
-                if let Some((path, other)) = self.index().functions(name).next() {
-                    return Err(conflict(name, path, other.range));
+        let index = self.index();
+        self.global(function, &Target::Function(function.to_owned()), |name| {
+            let declared = index.functions(name);
+            let declared = declared.map(|(path, f)| (path.map(Path::to_owned), f.range));
+            declared.collect()
+        })
+    }
+
+    fn constant(&mut self, constant: &str) -> Result<String, Refusal> {
+        let index = self.index();
+        let target = Target::GlobalConstant(constant.to_owned());
+        self.global(constant, &target, |name| {
+            let declared = index.constants(name);
+            let declared = declared.map(|(path, c)| (path.map(Path::to_owned), constant_name(c)));
+            declared.collect()
+        })
+    }
+
+    /// 関数か、クラスの外の定数。`declared` は、完全な名前の宣言の場所。
+    fn global(
+        &mut self,
+        symbol: &str,
+        target: &Target,
+        declared: impl Fn(&str) -> Vec<(Option<PathBuf>, TextRange)>,
+    ) -> Result<String, Refusal> {
+        self.declarations(symbol, &declared(symbol))?;
+        let old_name = short(symbol);
+        // 名前空間の中の宣言は、外の同じ名前のものを使う場所を奪う。
+        if !target.same_name(old_name, self.new_name) {
+            for name in [&*sibling(symbol, self.new_name), self.new_name] {
+                if let Some((path, range)) = declared(name).first() {
+                    return Err(conflict(name, path.as_deref(), *range));
                 }
             }
         }
-        self.names(&Target::Function(function.to_owned()))?;
-        Ok(short(function).to_owned())
+        self.names(target)?;
+        Ok(old_name.to_owned())
     }
 
-    /// クラスか関数の宣言を変える。
+    /// クラス・関数・定数の宣言を変える。
     fn declarations(
         &mut self,
         symbol: &str,
@@ -260,7 +282,7 @@ impl Renaming<'_> {
         Ok(())
     }
 
-    /// クラスか関数の、書かれた名前を変える。
+    /// クラス・関数・定数の、書かれた名前を変える。
     fn names(&mut self, target: &Target) -> Result<(), Refusal> {
         for (path, hits) in self.project.scan(target, false, Some(self.new_name))? {
             let edited = !hits.references.is_empty()
@@ -314,7 +336,7 @@ impl Renaming<'_> {
 
     /// `class` から、新しい名前のメンバーがすでに使えないこと。
     fn check_member(&self, kind: MemberKind, class: &str) -> Result<(), Refusal> {
-        let Some(owner) = kind.owner(self.index(), class, self.new_name) else {
+        let Some((owner, declared)) = kind.owner(self.index(), class, self.new_name) else {
             return Ok(());
         };
         let (path, _) = self
@@ -322,11 +344,11 @@ impl Renaming<'_> {
             .classes(&owner.name)
             .find(|(_, class)| std::ptr::eq(*class, owner))
             .unwrap_or((None, owner));
-        let (range, private) = kind.declared(owner, self.new_name).unwrap_or_default();
+        let (range, private) = kind.declared(owner, declared).unwrap_or_default();
         if !owner.name.eq_ignore_ascii_case(class) && family::is_hidden(owner, private) {
             return Ok(());
         }
-        let name = format!("{}::{}", owner.name, self.new_name);
+        let name = format!("{}::{declared}", owner.name);
         Err(conflict(&name, path, range))
     }
 
@@ -379,6 +401,11 @@ impl Renaming<'_> {
             list.sort_unstable();
             list.dedup();
         }
+        let edits = &self.result.edits;
+        // `define` の文字列は、宣言として変える。
+        self.result
+            .maybe
+            .retain(|place| edits.binary_search(place).is_err());
         let ignores_case = matches!(
             symbol,
             Symbol::Class(_) | Symbol::Function(_) | Symbol::Method { .. }

@@ -26,6 +26,8 @@ pub enum Symbol {
         class: Arc<str>,
         name: Arc<str>,
     },
+    /// クラスの外の定数。
+    GlobalConstant(Arc<str>),
     /// 同じファイルの中で、最初に値を入れた場所。
     Variable(TextRange),
 }
@@ -33,7 +35,9 @@ pub enum Symbol {
 impl fmt::Display for Symbol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Class(name) | Self::Function(name) => f.write_str(name),
+            Self::Class(name) | Self::Function(name) | Self::GlobalConstant(name) => {
+                f.write_str(name)
+            }
             Self::Method { class, name } | Self::Constant { class, name } => {
                 write!(f, "{class}::{name}")
             }
@@ -52,6 +56,9 @@ pub trait Observer {
 
     /// 名前の指すもの。指すものが分からなければ `None`。
     fn reference(&mut self, _range: TextRange, _symbol: Option<&Symbol>) {}
+
+    /// 関数・メソッド・クロージャの中身から分かる、戻り値の型。値を返さなければ `void`。
+    fn returned(&mut self, _body: TextRange, _type: &Type) {}
 
     /// 関数の呼び出し。`name` は書かれたとおりの名前（先頭の `\` は除く）。
     fn call(&mut self, _range: TextRange, _name: &str, _arguments: &[Type]) {}

@@ -3,7 +3,7 @@
 //! 推論した型。
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -12,15 +12,21 @@ use crate::php_value::{Scalar, float_to_string};
 /// 文字列のリテラルを表示するときの、最大のバイト数。
 const MAX_SHOWN_STRING: usize = 255;
 
+/// 配列の要素の型を、リテラルのまま合わせる最大の種類の数。
+const MAX_ELEMENT_LITERALS: usize = 32;
+
+static CLOSURE: LazyLock<Arc<str>> = LazyLock::new(|| "Closure".into());
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ArrayKey {
     Int(i64),
     String(Arc<str>),
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Type {
     /// 分からない。推測で別の型にしない。
+    #[default]
     Missing,
     Mixed,
     Null,
@@ -51,6 +57,16 @@ pub enum Type {
     Class {
         name: Arc<str>,
         arguments: Vec<Type>,
+    },
+    /// 引数と戻り値の分かる `Closure`。
+    Closure {
+        parameters: Vec<Type>,
+        returned: Box<Type>,
+    },
+    /// 列挙型 `class` の `case`。
+    EnumCase {
+        class: Arc<str>,
+        case: Arc<str>,
     },
     /// 宣言に書かれた `self` と `static`。使う場所で [`Type::bind`] する。
     SelfClass,
@@ -94,8 +110,88 @@ impl Type {
     #[must_use]
     pub fn class_name(&self) -> Option<&Arc<str>> {
         match self {
-            Self::Class { name, .. } => Some(name),
+            Self::Class { name, .. } | Self::EnumCase { class: name, .. } => Some(name),
+            Self::Closure { .. } => Some(&CLOSURE),
             _ => None,
+        }
+    }
+
+    /// `yield` を含む関数の戻り値。`key` は、キーを書いた `yield` があるときだけ。`returned` は、中の
+    /// `return` の値（なければ分からないとする）。
+    #[must_use]
+    pub fn generator(key: Option<Self>, value: Self, returned: Self) -> Self {
+        Self::Class {
+            name: "Generator".into(),
+            arguments: match key {
+                key if returned.is_defined() => {
+                    vec![key.unwrap_or(Self::Int), value, Self::Mixed, returned]
+                }
+                Some(key) if key.is_defined() || value.is_defined() => vec![key, value],
+                None if value.is_defined() => vec![value],
+                _ => Vec::new(),
+            },
+        }
+    }
+
+    /// `::` の左や、呼び出せる配列の先頭で、この値が指すクラス。
+    #[must_use]
+    pub fn named_class(self) -> Self {
+        match self {
+            Self::ClassString(Some(name)) => Self::class(&name),
+            Self::StringLiteral(name) => Self::class(name.trim_start_matches('\\')),
+            other => other,
+        }
+    }
+
+    /// `yield from` の結果になる、ジェネレーターの `return` の値。
+    #[must_use]
+    pub fn generator_return(&self) -> Self {
+        match self {
+            Self::Class { name, arguments } if is_generator(name) => {
+                arguments.get(3).cloned().unwrap_or(Self::Missing)
+            }
+            _ => Self::Missing,
+        }
+    }
+
+    /// 何を渡すかの分からない `Generator`。
+    #[must_use]
+    pub fn is_plain_generator(&self) -> bool {
+        matches!(self, Self::Class { name, arguments } if arguments.is_empty() && is_generator(name))
+    }
+
+    #[must_use]
+    pub fn is_number_or_bool(&self) -> bool {
+        matches!(
+            self,
+            Self::Bool
+                | Self::BoolLiteral(_)
+                | Self::Int
+                | Self::IntLiteral { .. }
+                | Self::Float
+                | Self::FloatLiteral(_)
+        )
+    }
+
+    /// `declared` と書かれた定数やプロパティに入れた後の型。
+    ///
+    /// スカラーは、書かれた型に合わせて変換されることがある（`float` に入れた `1` は `1.0`）。
+    #[must_use]
+    pub fn stored_as(&self, declared: &Self) -> Self {
+        let members = |r#type: &Self| match Self::union([r#type.generalize()]) {
+            Self::Union(types) => types,
+            other => vec![other],
+        };
+        let declared_members = members(declared);
+        let is_kept = |t: &Self| {
+            let scalar = t.is_number_or_bool() || *t == Self::String;
+            !scalar || declared_members.contains(t)
+        };
+        match (self, declared) {
+            (Self::Missing, _) => declared.clone(),
+            (_, Self::Missing | Self::Mixed) => self.clone(),
+            _ if members(self).iter().all(is_kept) => self.clone(),
+            _ => declared.clone(),
         }
     }
 
@@ -109,6 +205,13 @@ impl Type {
             Self::Class { name, arguments } => Self::Class {
                 name: name.clone(),
                 arguments: arguments.iter().map(bind).collect(),
+            },
+            Self::Closure {
+                parameters,
+                returned,
+            } => Self::Closure {
+                parameters: parameters.iter().map(bind).collect(),
+                returned: Box::new(bind(returned)),
             },
             Self::Array { key, value } => Self::Array {
                 key: key.as_deref().map(|key| Box::new(bind(key))),
@@ -215,6 +318,17 @@ impl Type {
         }
     }
 
+    /// すべて分かるときだけ合わせる。1 つでも分からなければ、分からないとする。
+    #[must_use]
+    pub fn known_union(types: impl IntoIterator<Item = Self>) -> Self {
+        let types: Vec<Self> = types.into_iter().collect();
+        if types.iter().all(Self::is_defined) {
+            Self::join(types)
+        } else {
+            Self::Missing
+        }
+    }
+
     #[must_use]
     pub fn reduce(self) -> Self {
         let (mut types, is_union) = match self {
@@ -270,9 +384,14 @@ impl Type {
             Self::FloatLiteral(_) => Self::Float,
             Self::StringLiteral(_) => Self::String,
             Self::ArrayLiteral(_) => Self::Array {
-                key: Some(Box::new(self.key_type())),
-                value: Box::new(self.value_type()),
+                key: Some(Box::new(self.key_type().generalize())),
+                value: Box::new(self.value_type().generalize()),
             },
+            Self::Array { key, value } => Self::Array {
+                key: key.as_deref().map(|key| Box::new(key.generalize())),
+                value: Box::new(value.generalize()),
+            },
+            Self::EnumCase { class, .. } => Self::class(class),
             Self::Nullable(inner) => Self::Nullable(Box::new(inner.generalize())),
             Self::Union(types) => Self::union(types.iter().map(Self::generalize)).reduce(),
             other => other.clone(),
@@ -284,7 +403,13 @@ impl Type {
     pub fn value_type(&self) -> Self {
         match self {
             Self::Array { value, .. } => (**value).clone(),
-            Self::ArrayLiteral(items) => general_type(items.iter().map(|(_, value)| value.clone())),
+            Self::ArrayLiteral(items) => {
+                element_union(items.iter().map(|(_, value)| value.clone()))
+            }
+            Self::Class { name, arguments } if is_generator(name) => match &arguments[..] {
+                [value] | [_, value, ..] => value.clone(),
+                [] => Self::Missing,
+            },
             Self::Union(types) => Self::join(types.iter().map(Self::value_type)),
             Self::Nullable(inner) => inner.value_type(),
             _ => Self::Missing,
@@ -296,7 +421,11 @@ impl Type {
     pub fn key_type(&self) -> Self {
         match self {
             Self::Array { key: Some(key), .. } => (**key).clone(),
-            Self::ArrayLiteral(items) => general_type(items.iter().map(|(key, _)| key.r#type())),
+            Self::ArrayLiteral(items) => element_union(items.iter().map(|(key, _)| key.r#type())),
+            Self::Class { name, arguments } if is_generator(name) => match &arguments[..] {
+                [key, _, ..] => key.clone(),
+                _ => Self::Missing,
+            },
             Self::Union(types) => Self::join(types.iter().map(Self::key_type)),
             Self::Nullable(inner) => inner.key_type(),
             _ => Self::Missing,
@@ -321,9 +450,12 @@ impl Type {
 
     /// `$array[$key] = $value` の後の配列の型。
     #[must_use]
-    pub fn with_item(&self, key: Option<ArrayKey>, value: Self) -> Self {
-        match (self, key) {
-            (Self::ArrayLiteral(items), Some(key)) => {
+    pub fn with_item(&self, key: &Self, value: Self) -> Self {
+        let Self::ArrayLiteral(items) = self else {
+            return self.with_general_item(key, &value);
+        };
+        match ArrayKey::from_type(key) {
+            Some(key) => {
                 let mut items = items.to_vec();
                 match items.iter_mut().find(|(candidate, _)| *candidate == key) {
                     Some(item) => item.1 = value,
@@ -331,22 +463,11 @@ impl Type {
                 }
                 Self::ArrayLiteral(items.into())
             }
-            (Self::ArrayLiteral(items), None) if items.is_empty() => Self::Array {
-                key: Some(Box::new(Self::Missing)),
+            None if items.is_empty() => Self::Array {
+                key: Some(Box::new(key.generalize())),
                 value: Box::new(value),
             },
-            _ => {
-                let before = self.generalize();
-                let key = match before {
-                    Self::Array { ref key, .. } => key.clone(),
-                    _ => None,
-                };
-                let value = Self::join([before.value_type(), value.generalize()]);
-                Self::Array {
-                    key,
-                    value: Box::new(value),
-                }
-            }
+            None => self.with_general_item(key, &value),
         }
     }
 
@@ -355,11 +476,26 @@ impl Type {
     pub fn with_pushed(&self, value: Self) -> Self {
         match self {
             Self::ArrayLiteral(items) if value.scalar().is_some() || value.is_array() => {
-                let next = next_index(items);
-                self.with_item(Some(ArrayKey::Int(next)), value)
+                self.with_item(&Self::int(next_index(items)), value)
             }
             Self::ArrayLiteral(items) if items.is_empty() => Self::array_of(value),
-            _ => self.with_item(None, value),
+            _ => self.with_general_item(&Self::Int, &value),
+        }
+    }
+
+    /// 要素を足した後の、キーと要素の種類だけの分かる配列。前の種類が分からなければ、足した後も分からない。
+    fn with_general_item(&self, key: &Self, value: &Self) -> Self {
+        let before = self.generalize();
+        let value = Self::known_union([before.value_type(), value.generalize()]);
+        let key = match before {
+            Self::Array { key: before, .. } => {
+                before.map(|before| Box::new(Self::known_union([*before, key.generalize()])))
+            }
+            _ => None,
+        };
+        Self::Array {
+            key,
+            value: Box::new(value),
         }
     }
 
@@ -374,7 +510,11 @@ impl Type {
         }
         match self {
             Self::ArrayLiteral(items) if items.is_empty() => Trinary::True,
-            Self::ArrayLiteral(_) | Self::Class { .. } | Self::Object => Trinary::False,
+            Self::ArrayLiteral(_)
+            | Self::Class { .. }
+            | Self::Closure { .. }
+            | Self::EnumCase { .. }
+            | Self::Object => Trinary::False,
             _ => Trinary::Maybe,
         }
     }
@@ -434,18 +574,25 @@ fn push_unique(types: &mut Vec<Type>, r#type: Type) {
     }
 }
 
-/// すべて同じ型に一般化できればその型。できなければ `mixed`。
-fn general_type(types: impl IntoIterator<Item = Type>) -> Type {
-    let mut general: Option<Type> = None;
-    for r#type in types {
-        let r#type = r#type.generalize();
-        match &general {
-            None => general = Some(r#type),
-            Some(first) if *first == r#type => {}
-            Some(_) => return Type::Mixed,
+fn is_generator(class: &str) -> bool {
+    class.eq_ignore_ascii_case("Generator")
+}
+
+/// 配列の要素のどれか。種類が多ければ一般化し、それでも多ければ `mixed`。
+fn element_union(types: impl Iterator<Item = Type> + Clone) -> Type {
+    let distinct = |types: &mut dyn Iterator<Item = Type>| {
+        let mut unique = Vec::new();
+        for r#type in types {
+            push_unique(&mut unique, r#type);
+            if unique.len() > MAX_ELEMENT_LITERALS {
+                return None;
+            }
         }
-    }
-    general.unwrap_or(Type::Missing)
+        Some(unique)
+    };
+    distinct(&mut types.clone())
+        .or_else(|| distinct(&mut types.map(|t| t.generalize())))
+        .map_or(Type::Mixed, Type::known_union)
 }
 
 impl fmt::Display for ArrayKey {
@@ -527,6 +674,21 @@ impl fmt::Display for Type {
                     f.write_str(">")
                 }
             }
+            Self::Closure {
+                parameters,
+                returned,
+            } => {
+                f.write_str("Closure(")?;
+                for (index, parameter) in parameters.iter().enumerate() {
+                    write!(f, "{}{parameter}", if index == 0 { "" } else { "," })?;
+                }
+                f.write_str(")")?;
+                if returned.is_defined() {
+                    write!(f, ": {returned}")?;
+                }
+                Ok(())
+            }
+            Self::EnumCase { class, case } => write!(f, "enum({class}::{case})"),
             Self::SelfClass => f.write_str("self"),
             Self::Static => f.write_str("static"),
             Self::Nullable(inner) => write!(f, "?{inner}"),

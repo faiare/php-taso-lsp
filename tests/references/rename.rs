@@ -46,6 +46,7 @@ fn renamed_symbol(symbol: &Symbol, name: &str, edits: &[Location]) -> Symbol {
     match symbol {
         Symbol::Class(class) => Symbol::Class(sibling(class)),
         Symbol::Function(function) => Symbol::Function(sibling(function)),
+        Symbol::GlobalConstant(constant) => Symbol::GlobalConstant(sibling(constant)),
         Symbol::Method { class, .. } => method(class, name),
         Symbol::Property { class, .. } => property(class, name),
         Symbol::Constant { class, .. } => constant(class, name),
@@ -274,12 +275,46 @@ fn functions_are_renamed_through_imports() {
 }
 
 #[test]
+fn global_constants_are_renamed() {
+    check(
+        &Symbol::GlobalConstant("N\\X".into()),
+        "RENAMED",
+        &[
+            ("a.php", "<?php namespace N; const «X» = 1; ‹X›; x;"),
+            (
+                "b.php",
+                "<?php use const N\\‹X›; use const N\\‹X› as Z; ‹X›; Z; \\N\\‹X›;",
+            ),
+        ],
+    );
+    check(
+        &Symbol::GlobalConstant("X".into()),
+        "RENAMED",
+        &[
+            (
+                "a.php",
+                "<?php if (!defined('{?X?}')) define('«X»', 1); else define(\"‹X›\", 2);",
+            ),
+            ("b.php", "<?php namespace M; ‹X›; \\‹X›;"),
+        ],
+    );
+}
+
+#[test]
+fn aliases_with_the_same_name_are_renamed_with_their_method() {
+    let source = "<?php trait T { function «run»() {} } class C { use T { T::‹run› as public ‹run›; } } (new C)->‹run›();";
+    check(&method("T", "run"), "renamed", &[("a.php", source)]);
+}
+
+#[test]
 fn the_case_of_a_name_can_be_changed() {
     let files = [(
         "a.php",
         "<?php class «foo» { function RUN() { $this->run(); } } new ‹foo›;",
     )];
     check(&Symbol::Class("foo".into()), "Foo", &files);
+    let files = [("a.php", "<?php const «run» = 1; ‹run›;")];
+    check(&Symbol::GlobalConstant("run".into()), "RUN", &files);
     let files = [(
         "a.php",
         "<?php class A { function «run»() { $this->‹run›(); } }",
@@ -296,10 +331,11 @@ fn unchanged_names_need_no_edits() {
 
 #[test]
 fn names_must_be_valid() {
-    let source = "<?php class A { function m($«a») {} const C = 1; public $p; } function f() {}";
+    let source = "<?php class A { function m($«a») {} const C = 1; public $p; } function f() {} const G = 1;";
     let files = [("a.php", source)];
     let class = Symbol::Class("A".into());
     let function = Symbol::Function("f".into());
+    let global = Symbol::GlobalConstant("G".into());
     let a = variable(&Marked::new(&files));
     for (symbol, name) in [
         (&class, "1a"),
@@ -309,6 +345,8 @@ fn names_must_be_valid() {
         (&class, "String"),
         (&class, "match"),
         (&function, "list"),
+        (&global, "list"),
+        (&global, "NULL"),
         (&method("A", "m"), "__call"),
         (&constant("A", "C"), "class"),
         (&a, "this"),
@@ -333,6 +371,7 @@ fn names_must_be_valid() {
     accepts(&method("A", "m"), "list");
     accepts(&constant("A", "C"), "String");
     accepts(&function, "string");
+    accepts(&global, "string");
     accepts(&class, "日本語");
 }
 
@@ -367,6 +406,7 @@ fn declarations_outside_the_project_are_not_renamed() {
     check_outside(&Symbol::Class("V\\Foo".into()), &files, "V\\Foo");
     check_outside(&Symbol::Class("ArrayObject".into()), &files, "ArrayObject");
     check_outside(&Symbol::Function("strlen".into()), &files, "strlen");
+    check_outside(&Symbol::GlobalConstant("PHP_EOL".into()), &files, "PHP_EOL");
     check_outside(&method("BackedEnum", "from"), &files, "BackedEnum::from");
 }
 
@@ -429,6 +469,23 @@ fn names_in_use_are_refused() {
             ("b.php", "<?php namespace M; function b() {} a();"),
         ],
     );
+
+    let constant = Symbol::GlobalConstant("N\\A".into());
+    let declared = ("b.php", "<?php namespace N; const A = 1;");
+    check_conflict(&constant, "PHP_EOL", &[declared]);
+    for other in [
+        "<?php namespace N; const B = 1;",
+        "<?php use const N\\A; use const M\\X as B; A;",
+        "<?php namespace M; use const N\\A; B;",
+    ] {
+        check_conflict(&constant, "B", &[("a.php", other), declared]);
+    }
+    let global = Symbol::GlobalConstant("A".into());
+    let user = ("b.php", "<?php namespace M; const B = 1; A;");
+    check_conflict(&global, "B", &[("a.php", "<?php const A = 1;"), user]);
+
+    let aliased = "<?php trait T { function a() {} function c() {} } class C { use T { c as b; } }";
+    check_conflict(&method("T", "a"), "b", &[("a.php", aliased)]);
 }
 
 #[test]

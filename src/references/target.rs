@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::index::{Class, Index};
+use crate::index::{Class, Constant, Index, constant_key};
 use crate::infer::Symbol;
 use crate::parse::TextRange;
 use crate::types::Type;
@@ -41,12 +41,25 @@ impl MemberKind {
         }
     }
 
-    /// `class` から使えるメンバーを宣言しているクラス。
-    pub(crate) fn owner<'a>(self, index: &'a Index, class: &str, name: &str) -> Option<&'a Class> {
+    /// `class` から使えるメンバーを宣言しているクラスと、宣言の名前。
+    ///
+    /// トレイトのメソッドを `as` の別名で使うときだけ、宣言の名前は `name` と違う。
+    pub(crate) fn owner<'a>(
+        self,
+        index: &'a Index,
+        class: &str,
+        name: &str,
+    ) -> Option<(&'a Class, &'a str)> {
         match self {
-            Self::Method => index.method(class, name).map(|found| found.owner),
-            Self::Property => index.property(class, name).map(|found| found.owner),
-            Self::Constant => index.constant(class, name).map(|found| found.owner),
+            Self::Method => index
+                .method(class, name)
+                .map(|found| (found.owner, &*found.member.name)),
+            Self::Property => index
+                .property(class, name)
+                .map(|found| (found.owner, &*found.member.name)),
+            Self::Constant => index
+                .constant(class, name)
+                .map(|found| (found.owner, &*found.member.name)),
         }
     }
 }
@@ -71,6 +84,8 @@ pub(crate) enum Target {
     Class(String),
     /// 完全な名前。
     Function(String),
+    /// クラスの外の定数の、完全な名前。
+    GlobalConstant(String),
     Member(Member),
     /// 名前付き引数。`function` は、引数のある関数かメソッド。
     Argument {
@@ -110,6 +125,7 @@ impl Target {
         Some(match symbol {
             Symbol::Class(name) => Self::Class(name.to_string()),
             Symbol::Function(name) => Self::Function(name.to_string()),
+            Symbol::GlobalConstant(name) => Self::GlobalConstant(name.to_string()),
             Symbol::Method { class, name } => member(MemberKind::Method, class, name),
             Symbol::Property { class, name } => member(MemberKind::Property, class, name),
             Symbol::Constant { class, name } => member(MemberKind::Constant, class, name),
@@ -125,18 +141,27 @@ impl Target {
     /// ソースに書かれる、最後の部分の名前。
     pub(crate) fn name(&self) -> &str {
         match self {
-            Self::Class(name) | Self::Function(name) => short(name),
+            Self::Class(name) | Self::Function(name) | Self::GlobalConstant(name) => short(name),
             Self::Member(member) => &member.name,
             Self::Argument { name, .. } => name,
         }
     }
 
-    pub(crate) fn is(&self, symbol: &Symbol) -> bool {
-        match (self, symbol) {
-            (Self::Class(name), Symbol::Class(other))
-            | (Self::Function(name), Symbol::Function(other)) => name.eq_ignore_ascii_case(other),
-            (Self::Member(member), symbol) => member.is(symbol),
-            _ => false,
+    /// 名前空間を除いた名前どうしが、同じものを指すか。
+    pub(crate) fn same_name(&self, left: &str, right: &str) -> bool {
+        match self {
+            Self::Class(_) | Self::Function(_) => left.eq_ignore_ascii_case(right),
+            Self::Member(member) => member.kind.same_name(left, right),
+            Self::GlobalConstant(_) | Self::Argument { .. } => left == right,
+        }
+    }
+
+    /// 完全な名前 `full` の、クラス・関数・定数か。
+    pub(crate) fn is_named(&self, full: &str) -> bool {
+        match self {
+            Self::Class(name) | Self::Function(name) => name.eq_ignore_ascii_case(full),
+            Self::GlobalConstant(name) => constant_key(name) == constant_key(full),
+            Self::Member(_) | Self::Argument { .. } => false,
         }
     }
 }
@@ -178,6 +203,11 @@ impl Member {
         self.kind == kind && kind.same_name(&self.declared, name) && self.owned_by(class)
     }
 
+    /// 宣言の名前で書いたもの。
+    pub(crate) fn original(&self) -> Self {
+        self.renamed(self.declared.clone())
+    }
+
     /// `as` で付けた別名で書いたもの。
     pub(crate) fn renamed(&self, name: String) -> Self {
         Self {
@@ -192,9 +222,15 @@ impl Member {
 
     /// `class` から `kind` のメンバーとして使った、同じ名前の指すもの。
     pub(crate) fn reach(&self, index: &Index, class: &str, kind: MemberKind) -> Reach {
-        if let Some(owner) = kind.owner(index, class, &self.name) {
-            return if self.kind == kind && self.owned_by(&owner.name) {
+        if let Some((owner, declared)) = kind.owner(index, class, &self.name) {
+            let same = kind.same_name(&self.declared, declared);
+            return if self.kind == kind && same && self.owned_by(&owner.name) {
                 Reach::Certain
+            } else if !kind.same_name(&self.name, declared)
+                && self.relatives.contains(&class.to_ascii_lowercase())
+            {
+                // トレイトの別のメソッドに `as` でこの名前を付けて、上書きしている。
+                Reach::Maybe
             } else {
                 Reach::Not
             };
@@ -225,14 +261,39 @@ pub(crate) fn short(name: &str) -> &str {
     name.rsplit('\\').next().unwrap_or(name)
 }
 
+/// クラスの外の定数の、名前だけの範囲。`define` では、索引にあるのは引用符を含む文字列の範囲。
+pub(crate) fn constant_name(constant: &Constant) -> TextRange {
+    let length = short(&constant.name).len();
+    let range = constant.range;
+    if (range.end - range.start) as usize == length {
+        return range;
+    }
+    let inside = TextRange {
+        end: range.end.saturating_sub(1),
+        ..range
+    };
+    inside.last(length)
+}
+
 /// 値の型から、メンバーを探すクラス。1 つでも分からなければ `None`。
 pub(crate) fn receivers(r#type: &Type) -> Option<Vec<&str>> {
     match r#type {
-        Type::Class { name, .. } | Type::ClassString(Some(name)) => Some(vec![name]),
+        Type::Class { name, .. }
+        | Type::EnumCase { class: name, .. }
+        | Type::ClassString(Some(name)) => Some(vec![name]),
         Type::StringLiteral(name) => Some(vec![name.trim_start_matches('\\')]),
         Type::Nullable(inner) => receivers(inner),
         Type::Union(types) => {
-            let classes = types.iter().filter(|t| **t != Type::Null).map(receivers);
+            // メンバーを持てない値は、使えたときには含まれない。
+            let objects = types.iter().filter(|t| {
+                let scalar = matches!(t, Type::Null | Type::Void);
+                !scalar && !t.is_array() && !t.is_number_or_bool()
+            });
+            let classes = objects.map(receivers);
+            Some(classes.collect::<Option<Vec<_>>>()?.concat())
+        }
+        Type::Intersection(types) => {
+            let classes = types.iter().map(receivers);
             Some(classes.collect::<Option<Vec<_>>>()?.concat())
         }
         _ => None,

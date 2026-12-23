@@ -13,14 +13,18 @@ impl Children {
     pub(super) fn add(&mut self, file: usize, summary: &FileSummary) {
         for (position, class) in summary.classes.iter().enumerate() {
             for parent in class.direct_ancestors() {
-                add(&mut self.0, parent, Location { file, position });
+                add(
+                    &mut self.0,
+                    parent.to_ascii_lowercase(),
+                    Location { file, position },
+                );
             }
         }
     }
 
     pub(super) fn forget(&mut self, file: usize, summary: &FileSummary) {
         for parent in summary.classes.iter().flat_map(Class::direct_ancestors) {
-            drop_file(&mut self.0, parent, file);
+            drop_file(&mut self.0, &parent.to_ascii_lowercase(), file);
         }
     }
 }
@@ -52,7 +56,7 @@ impl Index {
         let mut followed = HashSet::from([name.to_ascii_lowercase()]);
         let mut pending = vec![name];
         while let Some(name) = pending.pop() {
-            for (path, summary, at) in self.locate(&self.children.0, name) {
+            for (path, summary, at) in self.locate(&self.children.0, &name.to_ascii_lowercase()) {
                 let class = &summary.classes[at];
                 // 同じ名前の宣言が複数あれば、どれも含める。
                 if !class.name.eq_ignore_ascii_case(start) && seen.insert((path, at)) {

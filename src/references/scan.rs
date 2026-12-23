@@ -3,7 +3,7 @@
 //! 推論が評価しない場所の名前も漏らさないように、同じ名前の場所は構文木から集め、指すものを推論の結果で
 //! 確かめる。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use mago_span::HasSpan;
 use mago_syntax::cst::{
@@ -93,8 +93,8 @@ pub(crate) fn scan(
 struct Block {
     start: u32,
     names: NameScope,
-    /// `as` で付けた別名。小文字。
-    aliases: HashSet<String>,
+    /// 探す記号に `as` で付けた別名。
+    aliases: Vec<String>,
 }
 
 struct Scanner<'a> {
@@ -128,7 +128,7 @@ impl Scanner<'_> {
                     Block {
                         start: TextRange::of(namespace).start,
                         names: NameScope::of(namespace),
-                        aliases: HashSet::new(),
+                        aliases: Vec::new(),
                     },
                 );
                 Node::NamespaceBody(&namespace.body).visit_children(|child| self.visit(child));
@@ -145,7 +145,7 @@ impl Scanner<'_> {
             Node::TraitUse(r#use) => self.trait_use(r#use),
             Node::Identifier(name) => return self.class_name(name),
             // 定数の名前は、クラスの名前ではない。
-            Node::ConstantAccess(_) => return,
+            Node::ConstantAccess(constant) => return self.constant(&constant.name),
             Node::LiteralString(string) => self.string(string),
             // `"${name}"` の名前は、クラスの名前ではない。
             Node::IndirectVariable(variable) if braced_name(variable).is_some() => {
@@ -203,10 +203,16 @@ impl Scanner<'_> {
     fn occupies(&mut self, name: &str, range: TextRange) {
         if self
             .new_name
-            .is_some_and(|new| new.eq_ignore_ascii_case(name))
+            .is_some_and(|new| self.target.same_name(new, name))
         {
             self.hits.taken.push(range);
         }
+    }
+
+    /// `written` が、探す記号に `as` で付けた別名か。
+    fn is_alias(&self, block: &Block, written: &str) -> bool {
+        let mut aliases = block.aliases.iter();
+        aliases.any(|alias| self.target.same_name(alias, written))
     }
 
     // クラスの名前。
@@ -227,9 +233,9 @@ impl Scanner<'_> {
         let written = written(name);
         let range = last(name, &written);
         let found = self.answers.symbols.get(&range);
-        if found.is_some_and(|symbol| self.target.is(symbol)) {
-            let aliased = matches!(name, Identifier::Local(_))
-                && self.block.aliases.contains(&written.to_ascii_lowercase());
+        if matches!(found, Some(Symbol::Class(class)) if self.target.is_named(class)) {
+            let aliased =
+                matches!(name, Identifier::Local(_)) && self.is_alias(&self.block, &written);
             if aliased {
                 self.hits.aliased.push(range);
             } else {
@@ -277,24 +283,19 @@ impl Scanner<'_> {
         let full = prefix.map_or(name.clone(), |p| format!("{}\\{name}", written(p)));
         let same = match (self.target, kind) {
             // 別名のクラス（`use DB;`）は、推論の答えで分かる。
-            (Target::Class(class), None) => {
-                class.eq_ignore_ascii_case(&full)
-                    || self
-                        .answers
-                        .symbols
-                        .get(&range)
-                        .is_some_and(|symbol| self.target.is(symbol))
+            (Target::Class(_), None) => {
+                let found = self.answers.symbols.get(&range);
+                self.target.is_named(&full)
+                    || matches!(found, Some(Symbol::Class(class)) if self.target.is_named(class))
             }
-            (Target::Function(function), Some(UseType::Function(_))) => {
-                function.eq_ignore_ascii_case(&full)
-            }
+            (Target::Function(_), Some(UseType::Function(_)))
+            | (Target::GlobalConstant(_), Some(UseType::Const(_))) => self.target.is_named(&full),
             _ => return,
         };
         if same {
             self.hits.references.push(range);
             if let Some(alias) = &item.alias {
-                let alias = text(alias.identifier.value).to_ascii_lowercase();
-                self.block.aliases.insert(alias);
+                self.block.aliases.push(text(alias.identifier.value));
             }
         } else {
             match &item.alias {
@@ -331,7 +332,7 @@ impl Scanner<'_> {
                 let last = name.last_segment();
                 // 文章の中の、小文字の単語は除く。
                 if last == short(class).as_bytes()
-                    && !block.aliases.contains(&text(word).to_ascii_lowercase())
+                    && !self.is_alias(block, &text(word))
                     && block.names.class(&name).eq_ignore_ascii_case(class)
                 {
                     found.push(TextRange::at(end - last.len(), last.len()));
@@ -342,7 +343,7 @@ impl Scanner<'_> {
         }
     }
 
-    // 関数の呼び出し。
+    // 関数の呼び出しと、クラスの外の定数。
 
     fn function<'b>(
         &mut self,
@@ -354,44 +355,61 @@ impl Scanner<'_> {
         };
         let candidates = self.block.names.function(name);
         let called = candidates.iter().find_map(|name| self.index.function(name));
-        let is = |target: &str| called.is_some_and(|f| f.name.eq_ignore_ascii_case(target));
+        let is = |target: &Target| called.is_some_and(|f| target.is_named(&f.name));
         match self.target {
             Target::Function(target) => {
-                let written = written(name);
-                let range = last(name, &written);
-                let local = matches!(name, Identifier::Local(_));
-                if is(target) {
-                    if local && self.block.aliases.contains(&written.to_ascii_lowercase()) {
-                        self.hits.aliased.push(range);
-                        return;
-                    }
-                    self.hits.references.push(range);
-                    // `foo()` は、名前空間の中に同じ名前の関数があれば、そちらを指す。
-                    if let Some(new) = self.new_name
-                        && local
-                        && !target.contains('\\')
-                        && self.block.names.qualify(new) != new
-                        && self
-                            .index
-                            .function(&self.block.names.qualify(new))
-                            .is_some()
-                    {
-                        self.hits.taken.push(range);
-                    }
-                } else if local {
-                    self.occupies(&written, range);
-                }
+                let index = self.index;
+                self.global(name, target, is(self.target), |name| {
+                    index.function(name).is_some()
+                });
             }
-            Target::Argument { function, name } => {
-                let Target::Function(target) = &**function else {
-                    return;
-                };
-                if is(target) {
-                    let same = arguments.filter(|written| written.value == name.as_bytes());
-                    self.hits.references.extend(same.map(TextRange::of));
-                }
+            Target::Argument { function, name } if is(function) => {
+                let same = arguments.filter(|written| written.value == name.as_bytes());
+                self.hits.references.extend(same.map(TextRange::of));
             }
-            Target::Class(_) | Target::Member(_) => {}
+            _ => {}
+        }
+    }
+
+    fn constant(&mut self, name: &Identifier) {
+        let Target::GlobalConstant(target) = self.target else {
+            return;
+        };
+        let index = self.index;
+        let candidates = self.block.names.constant(name);
+        let mut candidates = candidates.iter();
+        let used = candidates.find_map(|name| index.constants(name).next());
+        let is = used.is_some_and(|(_, constant)| self.target.is_named(&constant.name));
+        self.global(name, target, is, |name| {
+            index.constants(name).next().is_some()
+        });
+    }
+
+    /// 関数か定数を使った場所。`is` は、完全な名前が `target` の、探す記号か。
+    fn global(&mut self, name: &Identifier, target: &str, is: bool, exists: impl Fn(&str) -> bool) {
+        let written = written(name);
+        let range = last(name, &written);
+        let local = matches!(name, Identifier::Local(_));
+        if !is {
+            if local {
+                self.occupies(&written, range);
+            }
+            return;
+        }
+        if local && self.is_alias(&self.block, &written) {
+            self.hits.aliased.push(range);
+            return;
+        }
+        self.hits.references.push(range);
+        // 名前空間を書かない名前は、同じ名前空間に宣言があれば、外のものより先にそちらを指す。
+        if let Some(new) = self.new_name
+            && local
+            && !target.contains('\\')
+        {
+            let nearer = self.block.names.qualify(new);
+            if nearer != new && exists(&nearer) {
+                self.hits.taken.push(range);
+            }
         }
     }
 
@@ -503,11 +521,14 @@ impl Scanner<'_> {
 
     fn judge(&self, member: &Member, access: &Access) -> Reach {
         if let Some(symbol) = self.answers.symbols.get(&access.name) {
-            return if member.is(symbol) {
-                Reach::Certain
-            } else {
-                Reach::Not
-            };
+            if member.is(symbol) {
+                return Reach::Certain;
+            }
+            let aliased = matches!(symbol, Symbol::Method { name, .. }
+                if !name.eq_ignore_ascii_case(&access.written));
+            if !aliased {
+                return Reach::Not;
+            }
         }
         // 推論が評価しない場所でも、書かれたクラスの名前は分かる。
         match access.receiver {
@@ -581,9 +602,13 @@ impl Scanner<'_> {
         else {
             return;
         };
-        let matches = |name: &LocalIdentifier| {
-            member.kind == MemberKind::Method && member.name.eq_ignore_ascii_case(&text(name.value))
+        let same = |name: &LocalIdentifier, expected: &Member| {
+            let name = text(name.value);
+            expected.kind == MemberKind::Method && expected.name.eq_ignore_ascii_case(&name)
         };
+        // 別名を探しているときも、もとのメソッドは宣言の名前で書いてある。
+        let original = member.original();
+        let matches = |name: &LocalIdentifier| same(name, &original);
         for adaptation in &body.adaptations {
             let (absolute, local, alias) = match adaptation {
                 TraitUseAdaptation::Precedence(rule) => (Some(&rule.method_reference), None, None),
@@ -599,23 +624,27 @@ impl Scanner<'_> {
             let mut reach = Reach::Not;
             if let Some(name) = absolute.filter(|name| matches(&name.method_name)) {
                 let class = self.block.names.class(&name.trait_name);
-                reach = self.reach(member, &class, MemberKind::Method);
+                reach = self.reach(&original, &class, MemberKind::Method);
                 self.found(TextRange::of(&name.method_name), reach);
             }
             if let Some(name) = local.filter(|name| matches(name)) {
                 let traits = r#use.trait_names.iter();
                 let classes = traits.map(|name| self.block.names.class(name));
-                reach = strongest(classes.map(|c| self.reach(member, &c, MemberKind::Method)));
+                reach = strongest(classes.map(|c| self.reach(&original, &c, MemberKind::Method)));
                 self.found(TextRange::of(name), reach);
             }
             let Some(alias) = alias else {
                 continue;
             };
-            // 別名のメソッドは、索引にない。
             if reach != Reach::Not {
                 self.hits.aliases.push(text(alias.value));
-            } else if matches(alias) {
-                self.hits.maybe.push(TextRange::of(alias));
+            }
+            if same(alias, member) {
+                // 同じ名前の別名（`T::foo as foo`）のほかは、別名の宣言で、使った場所ではない。別の
+                // メソッドに付けた名前でも、親の宣言を上書きしていることがある。
+                let uses = reach == Reach::Certain && same(alias, &original);
+                let reach = if uses { reach } else { Reach::Maybe };
+                self.found(TextRange::of(alias), reach);
             }
         }
     }
@@ -657,7 +686,9 @@ impl Scanner<'_> {
                 let member = split.map_or(0, |(class, _)| value.len() - class.len());
                 content.len().checked_sub(member)
             }
-            Target::Function(full) if full.eq_ignore_ascii_case(class) && split.is_none() => {
+            Target::Function(_) | Target::GlobalConstant(_)
+                if self.target.is_named(class) && split.is_none() =>
+            {
                 Some(content.len())
             }
             Target::Member(member) => {

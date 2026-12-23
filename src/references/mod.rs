@@ -24,7 +24,7 @@ use crate::infer::Symbol;
 use crate::parse::{TextRange, parse};
 
 pub(crate) use scan::Hits;
-pub(crate) use target::{Member, MemberKind, Target, short};
+pub(crate) use target::{Member, MemberKind, Target, constant_name, short};
 pub(crate) use variables::{Occurrences, Scopes};
 
 /// 検索の対象。
@@ -116,6 +116,8 @@ pub fn find(project: &Project, file: &Path, symbol: &Symbol) -> Result<Reference
             }
         }
     }
+    // `define` の文字列は、宣言。
+    found.maybe.retain(|place| !declarations.contains(place));
     found.declarations = declarations;
     found.sort();
     Ok(found)
@@ -262,14 +264,22 @@ impl Project<'_> {
 
     /// 変数でない記号の宣言。PHP の標準の宣言では、ファイルは `None`。
     fn declared(&self, symbol: &Symbol) -> impl Iterator<Item = (Option<&Path>, TextRange)> {
-        let (class, function) = match symbol {
-            Symbol::Function(name) => (None, Some(&**name)),
-            Symbol::Class(name) => (Some(&**name), None),
-            Symbol::Method { class, .. }
-            | Symbol::Property { class, .. }
-            | Symbol::Constant { class, .. } => (Some(&**class), None),
-            Symbol::Variable(_) => (None, None),
-        };
+        let (mut class, mut function, mut constant) = (None, None, None);
+        match symbol {
+            Symbol::Function(name) => function = Some(&**name),
+            Symbol::GlobalConstant(name) => constant = Some(&**name),
+            Symbol::Class(class_name)
+            | Symbol::Method {
+                class: class_name, ..
+            }
+            | Symbol::Property {
+                class: class_name, ..
+            }
+            | Symbol::Constant {
+                class: class_name, ..
+            } => class = Some(&**class_name),
+            Symbol::Variable(_) => {}
+        }
         let member = match symbol {
             Symbol::Method { name, .. } => Some((MemberKind::Method, name.clone())),
             Symbol::Property { name, .. } => Some((MemberKind::Property, name.clone())),
@@ -280,11 +290,15 @@ impl Project<'_> {
         let functions = function
             .into_iter()
             .flat_map(|name| self.index.functions(name));
+        let constants = constant
+            .into_iter()
+            .flat_map(|name| self.index.constants(name));
         classes
             .filter_map(move |(path, class)| match &member {
                 Some((kind, name)) => Some((path, kind.declared(class, name)?.0)),
                 None => Some((path, class.range.last(short(&class.name).len()))),
             })
             .chain(functions.map(|(path, function)| (path, function.range)))
+            .chain(constants.map(|(path, constant)| (path, constant_name(constant))))
     }
 }
