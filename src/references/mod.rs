@@ -20,6 +20,7 @@ use mago_allocator::LocalArena;
 use mago_syntax::cst::Program;
 use rayon::prelude::*;
 
+use crate::framework;
 use crate::index::Index;
 use crate::infer::Symbol;
 use crate::parse::{TextRange, parse};
@@ -138,6 +139,7 @@ fn collect(
     let declarations = project.declarations(symbol);
     let outside = project.reaches_outside(symbol);
     let mut found = References::default();
+    aliases.extend(framework::other_names(project.index, symbol));
     let mut files = Vec::new();
     for (path, hits) in scan(&target, outside)? {
         aliases.extend(hits.aliases.iter().map(|name| name.to_ascii_lowercase()));

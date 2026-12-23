@@ -192,7 +192,8 @@ foreach ($run ? [] : $annotations as $annotation) {
     // `use` で付けた別名は、もとの名前の記号を指す。トレイトのメソッドは、最後の部分だけを書く。
     $original = str_contains($value, '::') ? '\w+::'.short($value) : preg_quote($value, '/');
     $alias = preg_match("/^(?:use |\s+)$original as $name;/m", $sources[$annotation->file]) === 1;
-    if (strcasecmp($name, short($value)) !== 0 && ! $alias) {
+    $spelled = in_array($name, $sample->spellings(short($value)), true);
+    if (strcasecmp($name, short($value)) !== 0 && ! $alias && ! $spelled) {
         $problems[] = "$annotation->place: '$name' と $value の名前が違う";
     }
     if ($annotation->kind === 'decl') {

@@ -16,6 +16,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::documented::LocalNames;
+use crate::framework::facts::{ClassFacts, FileFacts};
 use crate::names::NameScope;
 use crate::parse::TextRange;
 use crate::types::Type;
@@ -37,6 +38,9 @@ pub struct FileSummary {
     pub words: Words,
     /// `const` と `define` の定数。
     pub constants: Vec<Constant>,
+    /// フレームワークの設定のファイルに書かれたこと。
+    #[serde(skip)]
+    pub(crate) framework: Option<Box<FileFacts>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +74,9 @@ pub struct Class {
     pub constants: Vec<Constant>,
     /// ないことが多いので、別に置く。
     pub documented: Option<Box<ClassDocs>>,
+    /// フレームワークの規則が使うこと。
+    #[serde(skip)]
+    pub(crate) framework: Option<Box<ClassFacts>>,
 }
 
 /// クラスの docblock だけに書かれたこと。型は、型引数を残した書かれたとおりのもの。
