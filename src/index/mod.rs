@@ -34,7 +34,7 @@ pub use words::{Words, is_word_byte};
 /// 1 つのファイルの宣言。
 ///
 /// 保存できる（[`crate::stubs`]）。名前の範囲と単語は、ソースと離れると意味がないので保存しない。
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FileSummary {
     pub classes: Vec<Class>,
     pub functions: Vec<Function>,
@@ -56,7 +56,7 @@ pub enum ClassKind {
 }
 
 /// クラス・インターフェース・トレイト・列挙型。
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Class {
     /// 完全な名前（先頭の `\` は付けない）。
     pub name: Arc<str>,
@@ -177,7 +177,7 @@ pub fn local_names(templates: &[Template]) -> LocalNames {
 }
 
 /// トレイトのメソッドに付けた別の名前（`as`）。
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct TraitAlias {
     /// 書かれていなければ、使うトレイトのどれか。
     pub r#trait: Option<Arc<str>>,
@@ -238,7 +238,7 @@ pub struct Property {
 }
 
 /// 定数か、列挙型の `case`。
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Constant {
     /// クラスの外の定数は完全な名前。
     pub name: Arc<str>,
@@ -255,7 +255,7 @@ pub struct Constant {
 }
 
 /// 定数の値の式。ほかの定数を使うことがあるので、書かれたまま残し、使うときに評価する。
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConstantValue {
     pub source: Arc<[u8]>,
     pub names: Arc<NameScope>,

@@ -48,16 +48,17 @@ fn main() -> io::Result<()> {
             .push((place.range, text));
     }
     println!(
-        "編集 {} か所（{} ファイル）、不明 {}、{:.1} ms",
+        "編集 {} か所（{} ファイル）、不明 {}、索引の外 {}、{:.1} ms",
         result.edits.len(),
         files.len(),
         result.maybe.len(),
+        result.unindexed.len(),
         taken.as_secs_f64() * 1e3
     );
     for (path, kept) in &result.kept {
         println!("変えない: {}: {kept}", path.display());
     }
-    for place in &result.maybe {
+    for place in result.maybe.iter().chain(&result.unindexed) {
         let source = fs::read(&place.path)?;
         let line = source[..place.range.start as usize]
             .split(|byte| *byte == b'\n')

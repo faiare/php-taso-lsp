@@ -33,6 +33,7 @@ use lsp_types::request::{
     Completion, DocumentDiagnosticRequest, DocumentHighlightRequest, GotoDefinition, HoverRequest,
     Initialize, PrepareRenameRequest, References, RegisterCapability, Rename, Request as _,
     ResolveCompletionItem, Shutdown, SignatureHelpRequest, WillRenameFiles, WorkDoneProgressCreate,
+    WorkspaceDiagnosticRefresh,
 };
 use lsp_types::{
     CompletionOptions, DiagnosticOptions, DiagnosticServerCapabilities,
@@ -61,6 +62,9 @@ const RESPONDERS: usize = 2;
 
 /// 打つと補完を始める文字。名前の文字は、相手が自分で始める。
 const COMPLETION_TRIGGERS: [&str; 5] = [">", ":", "$", "\\", "@"];
+
+/// 診断を尋ね直すように頼む要求の番号。
+const REFRESHING: &str = "php-taso-lsp/refreshing";
 
 /// 索引作りの進み具合の印。知らせる前の要求の番号にも使う。
 const INDEXING: &str = "php-taso-lsp/indexing";
@@ -145,10 +149,10 @@ fn serve(
     incoming: &Receiver<Event>,
     outgoing: Sender<Message>,
 ) -> io::Result<ExitCode> {
-    let Some((id, params)) = await_initialize(incoming, &outgoing) else {
+    let Some((id, params, refreshes)) = await_initialize(incoming, &outgoing) else {
         return Ok(ExitCode::FAILURE);
     };
-    let mut server = Server::new(&params, events, outgoing)?;
+    let mut server = Server::new(&params, refreshes, events, outgoing)?;
     let result = serde_json::to_value(server.initialize_result())?;
     server.respond(id, Ok(result));
     server.start_indexing();
@@ -160,16 +164,19 @@ fn serve(
     Ok(ExitCode::FAILURE)
 }
 
-/// `initialize` を待つ。その前に終わったら `None`。
+/// `initialize` を待つ。その前に終わったら `None`。診断を尋ね直すように頼めるかも返す。
 fn await_initialize(
     incoming: &Receiver<Event>,
     outgoing: &Sender<Message>,
-) -> Option<(RequestId, InitializeParams)> {
+) -> Option<(RequestId, InitializeParams, bool)> {
     for event in incoming {
         let (id, code, message) = match event {
             Event::Message(Message::Request(request)) if request.method == Initialize::METHOD => {
+                // `lsp-types` は、仕様の `diagnostics` を `diagnostic` という名前で読む。
+                let workspace = &request.params["capabilities"]["workspace"];
+                let refreshes = workspace["diagnostics"]["refreshSupport"] == true;
                 match serde_json::from_value(request.params) {
-                    Ok(params) => return Some((request.id, params)),
+                    Ok(params) => return Some((request.id, params, refreshes)),
                     Err(error) => (request.id, ErrorCode::InvalidParams, error.to_string()),
                 }
             }
@@ -212,6 +219,18 @@ struct Pending {
     cancelled: Arc<AtomicBool>,
 }
 
+/// 診断を尋ね直すように頼むこと。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refreshing {
+    /// 相手が受け付けない。
+    Off,
+    Idle,
+    /// 相手の答えを待っている。
+    Asked,
+    /// 待つ間に、また索引が変わった。答えが届いたら、もう 1 度頼む。
+    Outdated,
+}
+
 /// 索引作りの進み具合を、相手に見せてよいか。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reporting {
@@ -250,12 +269,14 @@ struct Server {
     registers_watchers: bool,
     shows_progress: bool,
     reporting: Reporting,
+    refreshing: Refreshing,
     shut_down: bool,
 }
 
 impl Server {
     fn new(
         params: &InitializeParams,
+        refreshes: bool,
         events: Sender<Event>,
         outgoing: Sender<Message>,
     ) -> io::Result<Self> {
@@ -288,6 +309,11 @@ impl Server {
                 .and_then(|window| window.work_done_progress)
                 .unwrap_or_default(),
             reporting: Reporting::Off,
+            refreshing: if refreshes {
+                Refreshing::Idle
+            } else {
+                Refreshing::Off
+            },
             shut_down: false,
         })
     }
@@ -660,12 +686,16 @@ impl Server {
     }
 
     /// 開いているファイルの内容が変わった。前の内容の位置を尋ねた要求には、もう答えられない。
+    ///
+    /// 診断は位置を尋ねないので、いまの内容で作り直す。
     fn content_changed(&mut self, path: &Path) {
         self.revision += 1;
         self.abandon(
             ErrorCode::ContentModified,
             "内容が変わった",
-            |request| request.query.path == path,
+            |request| {
+                request.query.path == path && !matches!(request.query.kind, Kind::Diagnostics)
+            },
         );
     }
 
@@ -711,6 +741,25 @@ impl Server {
             self.end_report();
         }
         self.finish_reading();
+        self.refresh_diagnostics();
+    }
+
+    /// 開いたファイルの編集のほかで索引が変わったので、診断を尋ね直すように頼む。
+    ///
+    /// 相手が答えるまでに続けて変わったら、答えの後に 1 度だけ頼む。
+    fn refresh_diagnostics(&mut self) {
+        match self.refreshing {
+            Refreshing::Idle if !self.shut_down => {
+                self.refreshing = Refreshing::Asked;
+                self.send(Request::new(
+                    REFRESHING.to_owned().into(),
+                    WorkspaceDiagnosticRefresh::METHOD.into(),
+                    (),
+                ));
+            }
+            Refreshing::Asked => self.refreshing = Refreshing::Outdated,
+            Refreshing::Off | Refreshing::Idle | Refreshing::Outdated => {}
+        }
     }
 
     /// 索引に関わるファイルの変更を、知らせるように頼む。断られても、開いたファイルの変更は分かる。
@@ -786,32 +835,42 @@ impl Server {
         let index = Arc::make_mut(&mut self.snapshot.index);
         // 索引にない名前は、消えたディレクトリかもしれないので、その下も除く。
         let mut directories = HashSet::new();
+        let mut is_changed = false;
         for Reloaded { path, files } in &reloaded {
-            if index.file(path).is_some() {
-                if !documents.contains_key(path) {
-                    index.remove(path);
-                }
-            } else if !matches!(&files[..], [(file, _)] if file == path) {
+            if matches!(&files[..], [(file, _)] if file == path) {
+                continue;
+            }
+            if index.file(path).is_none() {
                 directories.insert(path.as_path());
+            } else if !documents.contains_key(path) {
+                index.remove(path);
+                is_changed = true;
             }
         }
         if !directories.is_empty() {
+            let read = reloaded.iter().flat_map(|reloaded| &reloaded.files);
+            let read: HashSet<&Path> = read.map(|(path, _)| path.as_path()).collect();
             let gone: Vec<PathBuf> = index
                 .paths()
                 .filter(|path| path.ancestors().any(|above| directories.contains(above)))
-                .filter(|path| !documents.contains_key(*path))
+                .filter(|path| !documents.contains_key(*path) && !read.contains(path))
                 .map(Path::to_owned)
                 .collect();
+            is_changed |= !gone.is_empty();
             for path in gone {
                 index.remove(&path);
             }
         }
         for (path, summary) in reloaded.into_iter().flat_map(|reloaded| reloaded.files) {
-            if !documents.contains_key(&path) {
+            if !documents.contains_key(&path) && index.file(&path) != Some(&summary) {
                 index.set(path, summary);
+                is_changed = true;
             }
         }
         self.finish_reading();
+        if is_changed {
+            self.refresh_diagnostics();
+        }
     }
 
     fn finish_reading(&mut self) {
@@ -839,8 +898,17 @@ impl Server {
         ));
     }
 
-    /// こちらから送る要求は、進み具合を見せてよいかだけ。
     fn answered_by_client(&mut self, response: &Response) {
+        if response.id == REFRESHING.to_owned().into() {
+            let before = self.refreshing;
+            if matches!(before, Refreshing::Asked | Refreshing::Outdated) {
+                self.refreshing = Refreshing::Idle;
+            }
+            if before == Refreshing::Outdated {
+                self.refresh_diagnostics();
+            }
+            return;
+        }
         if self.reporting != Reporting::Asked || response.id != INDEXING.to_owned().into() {
             return;
         }
