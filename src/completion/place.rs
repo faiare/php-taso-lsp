@@ -5,16 +5,14 @@
 //! 位置より前の字句だけから決める。書きかけの文は木に残らないことがあり、後ろの文とも混ざるが、
 //! 前の字句は変わらない。
 
-use mago_database::file::FileId;
 use mago_syntax::lexer::Lexer;
-use mago_syntax::settings::LexerSettings;
 use mago_syntax::token::{Token, TokenKind as T};
-use mago_syntax_core::input::Input;
 
 use super::frame::{Around, Frame, Frames, is_control};
 use super::keywords;
 use crate::index::attribute_target as target;
 use crate::names::ImportKind;
+use crate::parse::Syntax;
 
 /// クラスの使い方。使える種類が違う。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,11 +87,8 @@ pub struct Place<'a> {
 
 /// `source` は、位置 `offset` に印の名前を差し込んだもの。
 #[must_use]
-pub fn place<'a>(source: &'a [u8], offset: usize) -> Place<'a> {
-    let mut lexer = Lexer::new(
-        Input::new(FileId::new(b""), source),
-        LexerSettings::default(),
-    );
+pub fn place<'a>(syntax: Syntax, source: &'a [u8], offset: usize) -> Place<'a> {
+    let mut lexer = syntax.lexer(source);
     let mut frames = Frames::default();
     let mut previous: Option<Token> = None;
     let nothing = |frames| Place {
@@ -137,6 +132,8 @@ pub fn place<'a>(source: &'a [u8], offset: usize) -> Place<'a> {
                 What::Docblock(String::from_utf8_lossy(&source[start..offset]).into_owned())
             }
             T::Variable => variable(&frames, previous),
+            // Blade のディレクティブの名前。
+            T::Identifier if token.value.starts_with(b"@") => What::Nothing,
             T::Identifier | T::QualifiedIdentifier | T::FullyQualifiedIdentifier => {
                 match previous.map(|token| token.kind) {
                     // `<?ph`・`<<<TXT`・`12a`。

@@ -185,6 +185,22 @@ impl<'a> Framework<'a> {
         self.laravel.as_ref()?.wrapped(class)
     }
 
+    /// Blade の `directive` のブロックの中だけで使える変数。
+    pub(crate) fn given(&self, directive: &[u8]) -> Option<(&'static str, Type)> {
+        self.laravel.as_ref()?;
+        laravel::given(directive)
+    }
+
+    /// Blade の `directive` が、`arguments` を受け取って値を入れる変数。
+    pub(crate) fn injected(
+        &self,
+        directive: &[u8],
+        arguments: &[Type],
+    ) -> Option<(Arc<str>, Type)> {
+        let laravel = self.laravel.as_ref()?;
+        laravel.injected(directive, arguments)
+    }
+
     /// 型の書かれていないプロパティ `name` の値。
     pub(crate) fn value(&self, class: &str, name: &str) -> Option<Type> {
         self.laravel.as_ref()?.value(class, name)

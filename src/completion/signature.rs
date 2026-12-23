@@ -7,6 +7,7 @@ use super::view::{Callee, Marked};
 use super::{Item, ItemKind, starts_with, written};
 use crate::index::{Index, Parameter};
 use crate::infer::Symbol;
+use crate::parse::Syntax;
 
 /// 呼び出しの案内。
 #[derive(Debug, PartialEq, Eq)]
@@ -21,8 +22,8 @@ pub struct Signature {
 
 /// `offset` を囲む、いちばん内側の呼び出し。呼ぶものが分からなければ `None`。
 #[must_use]
-pub fn signature(index: &Index, source: &str, offset: usize) -> Option<Signature> {
-    let marked = Marked::new(source, offset)?;
+pub fn signature(index: &Index, syntax: Syntax, source: &str, offset: usize) -> Option<Signature> {
+    let marked = Marked::new(syntax, source, offset)?;
     let frames = marked.place().frames;
     let (arguments, _) = frames.call()?;
     let callee = marked.callee(index, &frames, arguments.start)?;

@@ -1,6 +1,7 @@
 // Ported from Phpactor (MIT, Copyright (c) 2018 Daniel Leech): lib/Completion/Tests/Integration/Bridge/TolerantParser/WorseReflection/WorseSignatureHelperTest.php @ 8244fb37
 
 use php_taso_lsp::completion::signature;
+use php_taso_lsp::parse::Syntax;
 
 use super::{Checks, index, split};
 
@@ -63,7 +64,7 @@ fn the_innermost_call_and_its_argument() {
     ];
     for (body, expected) in cases {
         let (source, offset) = split(&format!("<?php {DECLARED}{body}"));
-        let found = signature(&index(&[&source]), &source, offset);
+        let found = signature(&index(&[&source]), Syntax::Php, &source, offset);
         let found = found.map(|found| (found.symbol.to_string(), found.active));
         let expected = expected.map(|(symbol, active)| (symbol.to_owned(), active));
         checks.equal(body, found, expected);

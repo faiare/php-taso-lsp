@@ -1,5 +1,6 @@
 //! Taso Code の PHP 言語サーバー。
 
+mod blade;
 pub mod completion;
 mod composer;
 pub mod diagnostics;

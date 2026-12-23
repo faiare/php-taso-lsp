@@ -6,7 +6,7 @@ use mago_allocator::LocalArena;
 use php_taso_lsp::completion::{Item, ItemKind, complete, signature};
 use php_taso_lsp::index::{Index, summarize};
 use php_taso_lsp::infer::{Observer, Symbol, analyze};
-use php_taso_lsp::parse::{TextRange, parse};
+use php_taso_lsp::parse::{Syntax, TextRange, parse};
 use php_taso_lsp::project::index_directory;
 use php_taso_lsp::types::Type;
 use rayon::prelude::*;
@@ -50,7 +50,7 @@ fn set(index: &mut Index, path: &str, source: &str) {
 fn offered(index: &mut Index, code: &str) -> Vec<Item> {
     let (source, offset) = split(&format!("<?php {code}"));
     set(index, "/tried.php", &source);
-    complete(index, &source, offset).items
+    complete(index, Syntax::Php, &source, offset).items
 }
 
 fn labels(items: &[Item], kind: ItemKind) -> Vec<&str> {
@@ -76,7 +76,7 @@ fn arguments_given_by_laravel_are_not_written() {
         let items = offered(&mut index, &code);
         assert_eq!(labels(&items, ItemKind::Argument), ["words:"], "{call}");
         let (source, offset) = split(&format!("<?php {code}"));
-        let found = signature(&index, &source, offset).expect(call);
+        let found = signature(&index, Syntax::Php, &source, offset).expect(call);
         assert_eq!(found.symbol.to_string(), "App\\Models\\Draft::scopeTitled");
         assert_eq!((found.supplied, found.active), (1, 0), "{call}");
     }
@@ -282,7 +282,7 @@ fn answered(index: &Index, receiver: &str, item: &Item) -> Result<(), String> {
     if symbol != declared {
         return Err(format!("{declared:?} と {symbol:?}"));
     }
-    let help = signature(index, &source, expression.end as usize - 1);
+    let help = signature(index, Syntax::Php, &source, expression.end as usize - 1);
     match help.map(|help| help.supplied) {
         Some(supplied) if supplied != item.supplied => Err(format!("渡される引数 {supplied}")),
         None if declared.is_some() => Err("案内がない".into()),

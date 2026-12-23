@@ -1,0 +1,890 @@
+//! Blade のテンプレートを、PHP の字句の列として読む。
+//!
+//! `@if` は `if`、`@endif` は `}`、`{{ … }}` は `echo … ;` の字句にする。字句の位置と値は元のテンプレートの
+//! ものなので、構文木の位置もそのまま使える。対応する文字のない `(` や `{` は、長さ 0 の字句で補う。地の文は
+//! 字句にしない。
+//!
+//! 中身の分からないディレクティブは、`@can('update', $post)` のように `@` の付いた名前の関数の呼び出しとする。
+//! PHP の名前に `@` は使えないので、本物の関数と取り違えない。
+
+use std::collections::{HashSet, VecDeque};
+
+use mago_database::file::FileId;
+use mago_span::Position;
+use mago_syntax::lexer::Lexer;
+use mago_syntax::settings::LexerSettings;
+use mago_syntax::token::{Token, TokenKind as T};
+use mago_syntax_core::input::Input;
+use memchr::{memchr, memchr3, memmem};
+
+/// `@end…` か `@endif` で閉じる、条件つきのディレクティブ。
+const BRANCHES: [&[u8]; 16] = [
+    b"auth",
+    b"can",
+    b"canany",
+    b"cannot",
+    b"context",
+    b"env",
+    b"error",
+    b"guest",
+    b"hassection",
+    b"hasstack",
+    b"once",
+    b"prependonce",
+    b"production",
+    b"pushif",
+    b"pushonce",
+    b"sectionmissing",
+];
+
+/// `@end…` で閉じるが、中身をいつも実行するディレクティブ。
+const SECTIONS: [&[u8]; 9] = [
+    b"component",
+    b"componentfirst",
+    b"fragment",
+    b"lang",
+    b"prepend",
+    b"push",
+    b"section",
+    b"slot",
+    b"verbatim",
+];
+
+/// 引数を PHP の式として読む、そのほかのディレクティブ。
+const CALLS: [&[u8]; 34] = [
+    b"aware",
+    b"bool",
+    b"checked",
+    b"choice",
+    b"class",
+    b"dd",
+    b"disabled",
+    b"dump",
+    b"each",
+    b"extends",
+    b"extendsfirst",
+    b"include",
+    b"includefirst",
+    b"includeif",
+    b"includeisolated",
+    b"includeunless",
+    b"includewhen",
+    b"inject",
+    b"js",
+    b"json",
+    b"livewire",
+    b"method",
+    b"props",
+    b"readonly",
+    b"required",
+    b"selected",
+    b"stack",
+    b"style",
+    b"vite",
+    b"yield",
+    b"session",
+    b"fonts",
+    b"csrf",
+    b"parent",
+];
+
+/// 属性の `:name="…"` を PHP の式として読むタグ。ほかのタグでは、Vue や Alpine の式。
+const COMPONENTS: [&[u8]; 4] = [b"<x-", b"<x:", b"<livewire:", b"<flux:"];
+
+/// 読んでから捨ててよい字句の数。閉じていない引数と、PHP でなかった引数で捨てる。同じ所を何度も読んで、
+/// 時間がかかり続けないようにする。
+const MAX_WASTED: usize = 100_000;
+
+/// `source` の PHP の字句。書きかけの所は、行の終わりまでとみなす。
+pub(crate) fn tokens(source: &[u8]) -> VecDeque<Token<'_>> {
+    let mut reader = Reader {
+        source,
+        at: 0,
+        tokens: VecDeque::new(),
+        blocks: Vec::new(),
+        ends: ends(source),
+        tag: Tag::Outside,
+        echo_end: Close::new(b"}}"),
+        raw_end: Close::new(b"!!}"),
+        comment_end: Close::new(b"--}}"),
+        php_end: Close::new(b"@endphp"),
+        verbatim_end: Close::new(b"@endverbatim"),
+        wasted: 0,
+    };
+    reader.read();
+    reader.tokens
+}
+
+/// `@end…` の、`…` の部分。小文字。
+fn ends(source: &[u8]) -> HashSet<Vec<u8>> {
+    let found = memmem::find_iter(source, b"@end");
+    found
+        .map(|at| word(source, at + 4).to_ascii_lowercase())
+        .collect()
+}
+
+/// `at` から続く、正規表現の `\w+`。
+fn word(source: &[u8], at: usize) -> &[u8] {
+    let rest = &source[at..];
+    let length = rest.iter().take_while(|byte| is_word(**byte)).count();
+    &rest[..length]
+}
+
+fn is_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// 開いているブロック。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Block {
+    If,
+    Loop,
+    /// `@empty` の後も含む。
+    Forelse,
+    Switch,
+}
+
+/// 読んでいる所が、[`COMPONENTS`] のタグの中か。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tag {
+    Outside,
+    Inside,
+    /// この引用符で囲んだ、属性の値の中。
+    Quoted(u8),
+}
+
+/// 前から順に探す閉じ括弧。見つけた場所を覚え、ファイルの終わりまで何度も探さない。
+struct Close {
+    text: &'static [u8],
+    found: Option<usize>,
+}
+
+impl Close {
+    fn new(text: &'static [u8]) -> Self {
+        Self {
+            text,
+            found: Some(0),
+        }
+    }
+
+    /// `from` から後ろの、最初の場所。
+    fn find(&mut self, source: &[u8], from: usize) -> Option<usize> {
+        // 0 は、まだ探していないことも表す。どの閉じ括弧も、先頭には来ない。
+        if self.found? < from.max(1) {
+            self.found = memmem::find(&source[from..], self.text).map(|at| from + at);
+        }
+        self.found
+    }
+}
+
+/// ディレクティブの名前（`@` を含む）の範囲。
+#[derive(Clone, Copy)]
+struct Name {
+    start: usize,
+    end: usize,
+    /// 引数の `(` の位置。
+    arguments: Option<usize>,
+}
+
+struct Reader<'a> {
+    source: &'a [u8],
+    /// 次に読む位置。
+    at: usize,
+    tokens: VecDeque<Token<'a>>,
+    /// 外側から順に並べる。
+    blocks: Vec<Block>,
+    ends: HashSet<Vec<u8>>,
+    tag: Tag,
+    echo_end: Close,
+    raw_end: Close,
+    comment_end: Close,
+    php_end: Close,
+    verbatim_end: Close,
+    /// 読んでから捨てた字句の数。
+    wasted: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn read(&mut self) {
+        while self.at < self.source.len() {
+            if self.tag == Tag::Outside {
+                let rest = &self.source[self.at..];
+                let Some(next) = memchr3(b'<', b'{', b'@', rest) else {
+                    break;
+                };
+                self.at += next;
+            }
+            let at = self.at;
+            let rest = &self.source[at..];
+            match rest[0] {
+                b'<' if is_php(rest) => self.raw_php(),
+                b'<' if COMPONENTS.iter().any(|tag| rest.starts_with(tag)) => {
+                    self.tag = Tag::Inside;
+                    self.at += 1;
+                }
+                b'{' if rest.starts_with(b"{{--") => self.comment(),
+                b'{' if rest.starts_with(b"{{") || rest.starts_with(b"{!!") => self.echo(),
+                b'@' if at == 0 || !is_word(self.source[at - 1]) => self.directive(),
+                byte => {
+                    self.at += 1;
+                    self.attribute(byte);
+                }
+            }
+        }
+        while self.blocks.pop().is_some() {
+            self.mark(T::RightBrace, self.source.len());
+        }
+    }
+
+    fn push(&mut self, kind: T, start: usize, end: usize) {
+        self.tokens.push_back(Token {
+            kind,
+            start: position(start),
+            value: &self.source[start..end],
+        });
+    }
+
+    /// 対応する文字のない字句。
+    fn mark(&mut self, kind: T, at: usize) {
+        self.push(kind, at, at);
+    }
+
+    /// `start` から `end` までを、PHP として読む。
+    fn php(&mut self, start: usize, end: usize) {
+        let input = Input::anchored_at(FILE, &self.source[start..end], position(start));
+        let mut lexer = Lexer::scripting(input, LexerSettings::default());
+        while let Some(token) = next(&mut lexer) {
+            self.tokens.push_back(token);
+        }
+    }
+
+    /// `at` のある行の終わり。
+    fn line_end(&self, at: usize) -> usize {
+        memchr(b'\n', &self.source[at..]).map_or(self.source.len(), |length| at + length)
+    }
+
+    /// `<?php … ?>` と `<?= … ?>`。
+    fn raw_php(&mut self) {
+        let input = Input::anchored_at(FILE, &self.source[self.at..], position(self.at));
+        let mut lexer = Lexer::new(input, LexerSettings::default());
+        self.at = self.source.len();
+        while let Some(token) = next(&mut lexer) {
+            match token.kind {
+                // 残すと、すぐ後ろに `use` 文を足せることになる。Blade には PHP の始まりが何度もあり、
+                // 前の部分には効かない。
+                T::OpenTag => continue,
+                T::CloseTag => {
+                    self.at = end_of(&token);
+                    self.tokens.push_back(token);
+                    return;
+                }
+                _ => self.tokens.push_back(token),
+            }
+        }
+        self.mark(T::Semicolon, self.at);
+    }
+
+    fn comment(&mut self) {
+        let start = self.at;
+        self.at = match self.comment_end.find(self.source, start + 4) {
+            Some(end) => end + 4,
+            None => self.line_end(start),
+        };
+        self.push(T::MultiLineComment, start, self.at);
+    }
+
+    /// `{{ … }}`・`{{{ … }}}`・`{!! … !!}`。
+    fn echo(&mut self) {
+        let start = self.at;
+        let rest = &self.source[start..];
+        let is_raw = rest.starts_with(b"{!!");
+        let width = if is_raw || rest.starts_with(b"{{{") {
+            3
+        } else {
+            2
+        };
+        let inside = start + width;
+        let close = self.echo_close(inside, is_raw);
+        let end = close.unwrap_or_else(|| self.line_end(inside));
+        let first = self.tokens.len();
+        self.push(T::Echo, start, inside);
+        self.php(inside, end);
+        let mut written = self.tokens.range(first + 1..);
+        if written.all(|token| token.kind.is_trivia()) {
+            self.tokens.truncate(first);
+        } else {
+            self.mark(T::Semicolon, end);
+        }
+        self.at = close.map_or(end, |close| (close + width).min(self.source.len()));
+    }
+
+    /// `inside` から始まる中身の終わり。次の `{{` より後ろなら、書きかけで閉じていない。
+    fn echo_close(&mut self, inside: usize, is_raw: bool) -> Option<usize> {
+        let (close, open): (_, &[u8]) = if is_raw {
+            (&mut self.raw_end, b"{!!")
+        } else {
+            (&mut self.echo_end, b"{{")
+        };
+        let end = close.find(self.source, inside)?;
+        memmem::find(&self.source[inside..end], open)
+            .is_none()
+            .then_some(end)
+    }
+
+    /// タグの中の `byte` を読んだ後。
+    fn attribute(&mut self, byte: u8) {
+        self.tag = match (self.tag, byte) {
+            (Tag::Outside, _) | (Tag::Inside, b'>') => Tag::Outside,
+            (Tag::Inside, b'"' | b'\'') => Tag::Quoted(byte),
+            (Tag::Quoted(quote), _) if quote == byte => Tag::Inside,
+            (Tag::Inside, b':') if self.source[self.at - 2].is_ascii_whitespace() => {
+                self.bound();
+                Tag::Inside
+            }
+            (tag, _) => tag,
+        };
+    }
+
+    /// `:name="式"` か `:$name` の、`:` の後ろ。
+    fn bound(&mut self) {
+        let start = self.at;
+        let rest = &self.source[start..];
+        if rest.first() == Some(&b'$') {
+            let end = start + 1 + word(self.source, start + 1).len();
+            self.value(start, end);
+            self.at = end;
+            return;
+        }
+        let is_name = |byte: &u8| is_word(*byte) || b"-:.@%".contains(byte);
+        let length = rest.iter().take_while(|byte| is_name(byte)).count();
+        // `::name` は、Alpine などに渡す `:name` の書き方。
+        let is_escaped = rest.first() == Some(&b':');
+        self.at += length;
+        let [b'=', quote @ (b'"' | b'\''), ..] = rest[length..] else {
+            return;
+        };
+        let inside = start + length + 2;
+        let close = memchr(quote, &self.source[inside..]).map(|length| inside + length);
+        let end = close.unwrap_or_else(|| self.line_end(inside));
+        if !is_escaped {
+            self.value(inside, end);
+        }
+        self.at = close.map_or(end, |close| close + 1);
+    }
+
+    /// 式 1 つの文。
+    fn value(&mut self, start: usize, end: usize) {
+        if self.source[start..end].iter().all(u8::is_ascii_whitespace) {
+            return;
+        }
+        self.php(start, end);
+        self.mark(T::Semicolon, end);
+    }
+
+    fn directive(&mut self) {
+        let start = self.at;
+        let rest = &self.source[start + 1..];
+        if rest.starts_with(b"@") {
+            // `@@if` は、文字どおりの `@if`。
+            self.at += 2 + word(self.source, start + 2).len();
+            return;
+        }
+        if rest.starts_with(b"{{") || rest.starts_with(b"{!!") {
+            let is_raw = rest.starts_with(b"{!!");
+            let close = self.echo_close(start + 3 + usize::from(is_raw), is_raw);
+            self.at = close.unwrap_or(start + 3);
+            return;
+        }
+        let mut end = start + 1 + word(self.source, start + 1).len();
+        if self.source[end..].starts_with(b"::") {
+            end += 2 + word(self.source, end + 2).len();
+        }
+        self.at = end;
+        let spaces = self.source[end..].iter();
+        let open = end + spaces.take_while(|byte| b" \t".contains(byte)).count();
+        let name = Name {
+            start,
+            end,
+            arguments: (self.source.get(open) == Some(&b'(')).then_some(open),
+        };
+        let written = self.source[start + 1..end].to_ascii_lowercase();
+        self.compile(&written, name);
+    }
+
+    fn compile(&mut self, written: &[u8], name: Name) {
+        let top = self.blocks.last().copied();
+        match (written, name.arguments) {
+            (b"", _) => {}
+            (b"php", None) => self.php_block(),
+            (b"php", Some(open)) => {
+                self.arguments(open);
+                self.mark(T::Semicolon, self.at);
+            }
+            (b"verbatim", _) => {
+                if let Some(end) = self.verbatim_end.find(self.source, self.at) {
+                    self.at = end + self.verbatim_end.text.len();
+                }
+            }
+            (b"use", Some(open)) => self.import(name, open),
+            (b"if", Some(open)) => self.block(T::If, name, open, Block::If),
+            (b"for", Some(open)) => self.block(T::For, name, open, Block::Loop),
+            (b"foreach", Some(open)) => self.block(T::Foreach, name, open, Block::Loop),
+            (b"forelse", Some(open)) => self.block(T::Foreach, name, open, Block::Forelse),
+            (b"while", Some(open)) => self.block(T::While, name, open, Block::Loop),
+            (b"switch", Some(open)) => self.block(T::Switch, name, open, Block::Switch),
+            (b"unless", Some(open)) => {
+                self.push(T::If, name.start, name.end);
+                self.mark(T::LeftParenthesis, name.end);
+                self.mark(T::Bang, name.end);
+                self.arguments(open);
+                self.mark(T::RightParenthesis, self.at);
+                self.open(Block::If);
+            }
+            (b"isset", Some(_)) => self.branch(T::If, T::Isset, name),
+            (b"empty", Some(_)) => self.branch(T::If, T::Empty, name),
+            (b"empty", None) if top == Some(Block::Forelse) => {
+                self.blocks.pop();
+                self.mark(T::RightBrace, name.start);
+                self.branch(T::If, T::Identifier, name);
+                self.blocks.pop();
+                self.blocks.push(Block::Forelse);
+            }
+            (b"elseif", Some(open)) if top == Some(Block::If) => {
+                self.blocks.pop();
+                self.mark(T::RightBrace, name.start);
+                self.block(T::ElseIf, name, open, Block::If);
+            }
+            (b"else", _) if top == Some(Block::If) => {
+                self.mark(T::RightBrace, name.start);
+                self.push(T::Else, name.start, name.end);
+                self.mark(T::LeftBrace, name.end);
+            }
+            // `@elsecan` や、`Blade::if` で作ったもの。
+            (written, _) if written.starts_with(b"else") && top == Some(Block::If) => {
+                self.blocks.pop();
+                self.mark(T::RightBrace, name.start);
+                self.branch(T::ElseIf, T::Identifier, name);
+            }
+            (b"case", Some(open)) if top == Some(Block::Switch) => {
+                self.push(T::Case, name.start, name.end);
+                self.arguments(open);
+                self.mark(T::Colon, self.at);
+            }
+            (b"default", None) if top == Some(Block::Switch) => {
+                self.push(T::Default, name.start, name.end);
+                self.mark(T::Colon, name.end);
+            }
+            (b"break", _) => self.leave(T::Break, name),
+            (b"continue", _) => self.leave(T::Continue, name),
+            (b"unset", Some(open)) => {
+                self.push(T::Unset, name.start, name.end);
+                self.arguments(open);
+                self.mark(T::Semicolon, self.at);
+            }
+            (written, _) => match written.strip_prefix(b"end") {
+                Some(closed) => self.close(closed),
+                None => self.other(written, name),
+            },
+        }
+    }
+
+    /// 決まった読み方のないディレクティブ。
+    fn other(&mut self, written: &[u8], name: Name) {
+        let is_known = CALLS.contains(&written) || SECTIONS.contains(&written);
+        let is_branch = BRANCHES.contains(&written)
+            // `@session` は、`@endsession` があるときだけ中身を持つ。`Blade::if` で作ったものも同じ。
+            || !SECTIONS.contains(&written) && self.ends.contains(written);
+        if is_branch {
+            self.branch(T::If, T::Identifier, name);
+            return;
+        }
+        let Some(open) = name.arguments else {
+            return;
+        };
+        if !is_known && self.wasted > MAX_WASTED {
+            return;
+        }
+        let first = self.tokens.len();
+        self.push(T::Identifier, name.start, name.end);
+        self.arguments(open);
+        self.mark(T::Semicolon, self.at);
+        // CSS の `@media (…)` などは PHP でない。作ったディレクティブなら、PHP の値を渡していることが多い。
+        let is_php = |token: &Token| matches!(token.kind, T::Variable | T::ColonColon);
+        if !is_known && !self.tokens.range(first..).any(is_php) {
+            self.wasted += self.tokens.len() - first;
+            self.tokens.truncate(first);
+            self.at = name.end;
+        }
+    }
+
+    /// `@php … @endphp`。
+    fn php_block(&mut self) {
+        let start = self.at;
+        let end = self.php_end.find(self.source, start);
+        self.php(start, end.unwrap_or(self.source.len()));
+        self.at = end.map_or(self.source.len(), |end| end + self.php_end.text.len());
+        if let Some(end) = end {
+            self.push(T::CloseTag, end, self.at);
+        } else {
+            self.mark(T::Semicolon, self.at);
+        }
+    }
+
+    /// `@if(…)` のように、PHP の同じ文になるもの。
+    fn block(&mut self, kind: T, name: Name, open: usize, block: Block) {
+        self.push(kind, name.start, name.end);
+        self.arguments(open);
+        self.open(block);
+    }
+
+    /// `if (called(…)) {`。`called` は、ディレクティブの名前を値とする字句の種類。
+    fn branch(&mut self, keyword: T, called: T, name: Name) {
+        self.mark(keyword, name.start);
+        self.mark(T::LeftParenthesis, name.start);
+        self.push(called, name.start, name.end);
+        if let Some(open) = name.arguments {
+            self.arguments(open);
+        }
+        self.mark(T::RightParenthesis, self.at);
+        self.open(Block::If);
+    }
+
+    fn open(&mut self, block: Block) {
+        self.mark(T::LeftBrace, self.at);
+        self.blocks.push(block);
+    }
+
+    /// `@end…` の、`…` が `closed` のもの。閉じ忘れた内側のブロックも閉じる。
+    fn close(&mut self, closed: &[u8]) {
+        if closed == b"php" || SECTIONS.contains(&closed) {
+            return;
+        }
+        let block = match closed {
+            b"for" | b"foreach" | b"while" => Block::Loop,
+            b"forelse" => Block::Forelse,
+            b"switch" => Block::Switch,
+            _ => Block::If,
+        };
+        let Some(outer) = self.blocks.iter().rposition(|open| *open == block) else {
+            return;
+        };
+        for _ in outer..self.blocks.len() {
+            self.mark(T::RightBrace, self.at);
+        }
+        self.blocks.truncate(outer);
+    }
+
+    /// `@break`・`@break(2)`・`@break($condition)`。
+    fn leave(&mut self, kind: T, name: Name) {
+        let Some(open) = name.arguments else {
+            self.push(kind, name.start, name.end);
+            self.mark(T::Semicolon, name.end);
+            return;
+        };
+        let first = self.tokens.len();
+        self.push(T::If, name.start, name.end);
+        self.arguments(open);
+        let mut written = self.tokens.range(first + 1..).map(|token| token.kind);
+        let is_level = written.all(|kind| {
+            let is_parenthesis = matches!(kind, T::LeftParenthesis | T::RightParenthesis);
+            is_parenthesis || kind == T::LiteralInteger || kind.is_trivia()
+        });
+        if is_level {
+            self.tokens[first].kind = kind;
+        } else {
+            self.mark(kind, self.at);
+        }
+        self.mark(T::Semicolon, self.at);
+    }
+
+    /// `@use('App\Models\Post', 'Alias')`。
+    fn import(&mut self, name: Name, open: usize) {
+        let first = self.tokens.len();
+        self.arguments(open);
+        let is_closed = self
+            .tokens
+            .back()
+            .is_some_and(|last| !last.value.is_empty());
+        self.tokens.truncate(first);
+        let close = self.at - usize::from(is_closed);
+        self.push(T::Use, name.start, name.end);
+        let inside = &self.source[open + 1..close];
+        let comma = memchr(b',', inside).filter(|_| memchr(b'{', inside).is_none());
+        let path = comma.map_or(close, |comma| open + 1 + comma);
+        self.unquoted(open + 1, path);
+        if path < close {
+            self.push(T::As, path, path + 1);
+            self.unquoted(path + 1, close);
+        }
+        self.push(T::Semicolon, close, self.at);
+    }
+
+    /// 文字列の中身を、PHP として読む。
+    fn unquoted(&mut self, mut start: usize, mut end: usize) {
+        let is_around = |byte: u8| byte.is_ascii_whitespace() || byte == b'"' || byte == b'\'';
+        while start < end && is_around(self.source[start]) {
+            start += 1;
+        }
+        while start < end && is_around(self.source[end - 1]) {
+            end -= 1;
+        }
+        self.php(start, end);
+    }
+
+    /// `open` の `(` から、対になる `)` までを読む。閉じていなければ、行の終わりまでとして `)` を補う。
+    fn arguments(&mut self, open: usize) {
+        let first = self.tokens.len();
+        if self.wasted <= MAX_WASTED {
+            if let Some(end) = self.balanced(open) {
+                self.at = end;
+                return;
+            }
+            self.wasted += self.tokens.len() - first;
+        }
+        self.tokens.truncate(first);
+        self.at = self.line_end(open);
+        self.php(open, self.at);
+        let mut depth = 0_usize;
+        for token in self.tokens.range(first..) {
+            match token.kind {
+                T::LeftParenthesis => depth += 1,
+                T::RightParenthesis => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        for _ in 0..depth {
+            self.mark(T::RightParenthesis, self.at);
+        }
+    }
+
+    /// `open` の `(` と対になる `)` の終わり。PHP の式に出てこないものがあれば、閉じていない。
+    fn balanced(&mut self, open: usize) -> Option<usize> {
+        let input = Input::anchored_at(FILE, &self.source[open..], position(open));
+        let mut lexer = Lexer::scripting(input, LexerSettings::default());
+        let mut depth = 0_usize;
+        let mut previous: Option<Token> = None;
+        while let Some(Ok(token)) = lexer.advance() {
+            let touched = previous.filter(|before| end_of(before) == token.start.offset as usize);
+            match (touched.map(|token| token.kind), token.kind) {
+                (_, T::CloseTag)
+                | (Some(T::LeftBrace), T::LeftBrace)
+                | (Some(T::LessThan), T::Slash) => return None,
+                (Some(T::LeftBrace), T::Bang)
+                    if self.source[token.start.offset as usize..].starts_with(b"!!") =>
+                {
+                    return None;
+                }
+                (_, T::LeftParenthesis) => depth += 1,
+                (_, T::RightParenthesis) => depth -= 1,
+                _ => {}
+            }
+            self.tokens.push_back(token);
+            if depth == 0 {
+                return Some(end_of(&token));
+            }
+            previous = Some(token);
+        }
+        None
+    }
+}
+
+const FILE: FileId = FileId::zero();
+
+fn position(at: usize) -> Position {
+    Position::new(u32::try_from(at).unwrap_or(u32::MAX))
+}
+
+fn end_of(token: &Token) -> usize {
+    token.start.offset as usize + token.value.len()
+}
+
+/// `<?xml` などは、PHP の始まりとみなさない。
+fn is_php(rest: &[u8]) -> bool {
+    let is_open = rest
+        .get(..5)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case(b"<?php"));
+    is_open || rest.starts_with(b"<?=")
+}
+
+/// 次の字句。読めないものは飛ばす。
+fn next<'a>(lexer: &mut Lexer<'a>) -> Option<Token<'a>> {
+    loop {
+        let before = lexer.current_position();
+        match lexer.advance()? {
+            Ok(token) => return Some(token),
+            Err(_) if lexer.current_position() == before => return None,
+            Err(_) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mago_allocator::LocalArena;
+
+    use super::*;
+    use crate::parse::Syntax;
+
+    /// 字句を、空白で区切って並べたもの。長さ 0 の字句は、種類の記号で書く。
+    fn read(source: &str) -> String {
+        let written = tokens(source.as_bytes()).into_iter().filter_map(|token| {
+            let start = token.start.offset as usize;
+            let value = str::from_utf8(token.value).unwrap();
+            assert_eq!(&source[start..start + value.len()], value, "{source}");
+            let mark = match token.kind {
+                T::Whitespace => return None,
+                T::If => "if",
+                T::ElseIf => "elseif",
+                T::Else => "else",
+                T::LeftParenthesis => "(",
+                T::RightParenthesis => ")",
+                T::LeftBrace => "{",
+                T::RightBrace => "}",
+                T::Semicolon => ";",
+                T::Colon => ":",
+                T::Bang => "!",
+                T::Break => "break",
+                _ => value,
+            };
+            Some(mark.to_owned())
+        });
+        written.collect::<Vec<_>>().join(" ")
+    }
+
+    fn assert_reads(cases: &[(&str, &str)]) {
+        for (source, expected) in cases {
+            assert_eq!(read(source), *expected, "{source}");
+            let arena = LocalArena::new();
+            let program = Syntax::Blade.parse(&arena, source.as_bytes());
+            assert!(program.errors.is_empty(), "{source}: {:?}", program.errors);
+        }
+    }
+
+    #[test]
+    fn echoes_are_statements() {
+        assert_reads(&[
+            ("<p>{{ $a }}</p>", "{{ $a ;"),
+            ("{!! $a !!}{{{ $b }}}", "{!! $a ; {{{ $b ;"),
+            ("{{ $a\n  ->b }}", "{{ $a -> b ;"),
+            ("a {{ }} b", ""),
+            ("{{-- $a --}}{{ $b }}", "{{-- $a --}} {{ $b ;"),
+            ("@{{ $a }} @{!! $b !!} {{ $c }}", "{{ $c ;"),
+            ("<?php $a = 1 ?>{{ $a }}", "$a = 1 ?> {{ $a ;"),
+            ("<?= $a ?>", "<?= $a ?>"),
+            ("<?xml version=\"1.0\"?>{{ $a }}", "{{ $a ;"),
+            (
+                "@verbatim {{ $a }} @if($b) @endverbatim {{ $c }}",
+                "{{ $c ;",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn directives_become_control_structures() {
+        assert_reads(&[
+            (
+                "@if($a) x @elseif ($b) y @else z @endif",
+                "if ( $a ) { } elseif ( $b ) { } else { }",
+            ),
+            ("@unless($a) @endunless", "if ( ! ( $a ) ) { }"),
+            ("@isset($a) @endisset", "if ( @isset ( $a ) ) { }"),
+            ("@empty($a) @endempty", "if ( @empty ( $a ) ) { }"),
+            (
+                "@foreach($a as $k => $b) {{ $b }} @endforeach",
+                "@foreach ( $a as $k => $b ) { {{ $b ; }",
+            ),
+            (
+                "@forelse($a as $b) x @empty y @endforelse",
+                "@forelse ( $a as $b ) { } if ( @empty ) { }",
+            ),
+            (
+                "@for($i = 0; $i < 3; $i++) @break($i > 1) @break @endfor",
+                "@for ( $i = 0 ; $i < 3 ; $i ++ ) { if ( $i > 1 ) break ; break ; }",
+            ),
+            (
+                "@switch($a) @case(1) x @break @default y @endswitch",
+                "@switch ( $a ) { @case ( 1 ) : break ; @default : }",
+            ),
+            (
+                "@while(true) @continue(1) @endwhile",
+                "@while ( true ) { @continue ( 1 ) ; }",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn other_directives_are_calls() {
+        assert_reads(&[
+            (
+                "@can('a', $b) x @elsecan('c') @endcan",
+                "if ( @can ( 'a' , $b ) ) { } elseif ( @elsecan ( 'c' ) ) { }",
+            ),
+            ("@auth x @else y @endauth", "if ( @auth ) { } else { }"),
+            (
+                "@hasSection('a') x @endif",
+                "if ( @hasSection ( 'a' ) ) { }",
+            ),
+            ("@admin x @endadmin", "if ( @admin ) { }"),
+            (
+                "@section('a') {{ $b }} @endsection",
+                "@section ( 'a' ) ; {{ $b ;",
+            ),
+            (
+                "@include('a', ['b' => $c])",
+                "@include ( 'a' , [ 'b' => $c ] ) ;",
+            ),
+            ("@money($a) @csrf", "@money ( $a ) ;"),
+            ("@media (max-width: 9px) { a { b: c } }", ""),
+            ("a@if.com @@if($a) @click=\"b($c)\"", ""),
+            (
+                "@php $a = 1 @endphp @php($b = 2)",
+                "$a = 1 @endphp ( $b = 2 ) ;",
+            ),
+            (
+                "@use('App\\A') @use(\"App\\B\", 'C')",
+                "@use App\\A ; @use App\\B , C ;",
+            ),
+            ("@use('App\\{A, B}')", "@use App \\ { A , B } ;"),
+            ("@use('function App\\a')", "@use function App\\a ;"),
+        ]);
+    }
+
+    #[test]
+    fn only_components_have_bound_attributes() {
+        assert_reads(&[
+            (
+                "<x-a :b=\"$c->d()\" :$e ::f=\"g\" h=\"i > {{ $j }}\" :k='$l' /> :m=\"$n\"",
+                "$c -> d ( ) ; $e ; {{ $j ; $l ;",
+            ),
+            ("<div :a=\"b\"><livewire:c :d=\"$e\">", "$e ;"),
+        ]);
+    }
+
+    #[test]
+    fn unfinished_parts_end_with_the_line() {
+        for (source, expected) in [
+            ("{{ $a->\n<p>{{ $b }}", "{{ $a -> ; {{ $b ;"),
+            ("@if($a->\n</p>{{ $b }} @endif", "if ( $a -> ) { {{ $b ; }"),
+            (
+                "@if($a) @foreach($b as $c) @endif",
+                "if ( $a ) { @foreach ( $b as $c ) { } }",
+            ),
+            ("@if($a)", "if ( $a ) { }"),
+            ("@endif @else @endforeach @case(1) @", ""),
+            ("<x-a :b=\"$c->\n", "$c -> ;"),
+        ] {
+            assert_eq!(read(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn every_prefix_can_be_read() {
+        let source = "<x-a :b=\"$c\" @class(['d' => $e])>{{-- f --}}@{{ g }}{!! $h !!}@{!! i !!}\
+            @use('A\\B', 'C')@php /** @var D $e */ @endphp<?php f(\"$g {$h[1]}\") ?>@@if(@if($i['j'])\
+            @forelse($k as $l)@break(2)@empty @endforelse@endif@money($m)@switch($n)@case('あ')@endswitch";
+        for (end, _) in source.char_indices() {
+            read(&source[..end]);
+            read(&source[end..]);
+        }
+    }
+}

@@ -283,7 +283,8 @@ where
             return false;
         }
 
-        let mut lexer = self.lexer.clone();
+        // コメントも数えるので、余分に写す。
+        let mut lexer = self.lexer.ahead(MAX_BRACE_OFFSET_TOKENS * 4);
         let buffered = (0..self.buffer.len()).filter_map(|index| self.buffer.get(index)).map(Ok);
         let rest = std::iter::from_fn(|| lexer.advance())
             .filter(|token| !matches!(token, Ok(token) if token.kind.is_trivia()));

@@ -14,7 +14,7 @@ use rayon::prelude::*;
 
 use super::located;
 use crate::index::is_word_byte;
-use crate::parse::TextRange;
+use crate::parse::{Syntax, TextRange};
 use crate::references::{Location, Project, Stopped, short};
 
 /// これより大きなファイルは調べない。人が書いた設定より、作られたデータのことが多い。
@@ -198,7 +198,7 @@ fn comments(program: &Program) -> Vec<TextRange> {
 }
 
 fn is_blade(path: &Path) -> bool {
-    path.as_os_str().as_encoded_bytes().ends_with(b".blade.php")
+    Syntax::of(path) == Syntax::Blade
 }
 
 fn proceed(project: &Project) -> Result<(), Stopped> {

@@ -24,10 +24,11 @@ use std::sync::Arc;
 use mago_span::HasSpan;
 use mago_syntax::comments::docblock::PrecedingDocblocks;
 use mago_syntax::cst::{
-    AttributeList, Block, ClassLikeMember, DeclareBody, DirectVariable, EnumCaseItem, Expression,
-    ForBody, ForeachBody, ForeachTarget, Function, FunctionLikeParameterList, IfBody, Method,
-    MethodBody, Program, Property, PropertyHookBody, PropertyHookConcreteBody, PropertyHookList,
-    PropertyItem, Statement, StaticItem, SwitchBody, SwitchCase, Trivia, Variable, WhileBody,
+    AttributeList, Block, Call, ClassLikeMember, DeclareBody, DirectVariable, EnumCaseItem,
+    Expression, ForBody, ForeachBody, ForeachTarget, Function, FunctionLikeParameterList, IfBody,
+    Method, MethodBody, Program, Property, PropertyHookBody, PropertyHookConcreteBody,
+    PropertyHookList, PropertyItem, Statement, StaticItem, SwitchBody, SwitchCase, Trivia,
+    Variable, WhileBody,
 };
 
 use crate::docblock::{TagKind, tags};
@@ -352,7 +353,9 @@ impl Analyzer<'_> {
             Statement::Foreach(foreach) => {
                 let iterated = self.expression(foreach.expression);
                 let (key, value) = self.iterated(&iterated);
+                let given = self.framework.given(foreach.foreach.value);
                 self.repeat(&[], |this| {
+                    let hidden = this.give(given);
                     match &foreach.target {
                         ForeachTarget::Value(target) => {
                             this.assign(target.value, value);
@@ -362,12 +365,14 @@ impl Analyzer<'_> {
                             this.assign(target.value, value);
                         }
                     }
-                    match &foreach.body {
+                    let flow = match &foreach.body {
                         ForeachBody::Statement(body) => this.statement(body),
                         ForeachBody::ColonDelimited(body) => {
                             this.statements(body.statements.as_slice())
                         }
-                    }
+                    };
+                    this.restore(hidden);
+                    flow
                 });
                 self.finish_references(foreach.expression, &foreach.target, &iterated);
             }
@@ -599,7 +604,10 @@ impl Analyzer<'_> {
                 self.scope.types = outcomes.when_true;
                 outcomes.when_false
             });
+            let given = condition.and_then(directive);
+            let hidden = self.give(given.and_then(|name| self.framework.given(name)));
             let flow = self.statements(statements);
+            self.restore(hidden);
             let end = std::mem::replace(&mut self.scope.types, skipped.unwrap_or_default());
             if flow == Flow::Next {
                 paths += 1;
@@ -623,6 +631,28 @@ impl Analyzer<'_> {
             self.settle(&before);
         }
         flow
+    }
+
+    /// フレームワークがブロックの中だけで値を入れる変数を足し、隠した変数を返す。
+    fn give(
+        &mut self,
+        given: Option<(&'static str, Type)>,
+    ) -> Option<(&'static str, Option<Type>)> {
+        let (name, r#type) = given?;
+        Some((name, self.scope.types.insert(name.into(), r#type)))
+    }
+
+    /// [`Self::give`] で隠した変数を戻す。
+    fn restore(&mut self, hidden: Option<(&'static str, Option<Type>)>) {
+        match hidden {
+            Some((name, Some(before))) => {
+                self.scope.types.insert(name.into(), before);
+            }
+            Some((name, None)) => {
+                self.scope.types.remove(name);
+            }
+            None => {}
+        }
     }
 
     fn switch(&mut self, subject: &Expression, r#type: &Type, cases: &[SwitchCase]) -> Flow {
@@ -973,6 +1003,17 @@ impl Analyzer<'_> {
             written.push(r#type.clone());
         }
         self.scope.types.insert(name.into(), r#type);
+    }
+}
+
+/// 条件として書かれた、Blade のディレクティブの名前（`@error` など）。
+fn directive<'a>(condition: &Expression<'a>) -> Option<&'a [u8]> {
+    let Expression::Call(Call::Function(call)) = condition else {
+        return None;
+    };
+    match call.function {
+        Expression::Identifier(name) => Some(name.value()).filter(|name| name.starts_with(b"@")),
+        _ => None,
     }
 }
 

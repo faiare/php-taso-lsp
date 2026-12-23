@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 use mago_allocator::LocalArena;
 use php_taso_lsp::completion::{Completion, Edit, Item, ItemKind, complete};
 use php_taso_lsp::index::{Index, summarize};
-use php_taso_lsp::parse::parse;
+use php_taso_lsp::parse::{Syntax, parse};
 use php_taso_lsp::stubs;
 
 /// 例ごとの食い違いを集めて、最後にまとめて失敗する。
@@ -66,7 +66,7 @@ pub fn complete_with(marked: &str, others: &[&str]) -> (String, Completion) {
     let (source, offset) = split(marked);
     let mut sources = vec![source.as_str()];
     sources.extend(others);
-    let found = complete(&index(&sources), &source, offset);
+    let found = complete(&index(&sources), Syntax::Php, &source, offset);
     (source, found)
 }
 

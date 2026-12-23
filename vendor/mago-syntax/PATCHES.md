@@ -7,6 +7,7 @@
 - `src/parser/mod.rs`・`src/parser/internal/expression.rs`: `recover_incomplete` のとき、式の木の高さを `MAX_EXPRESSION_HEIGHT`（1,000）までにする。超えたら、そこまでの左の部分を `Expression::Error` に置き換えて続きを読み、`RecursionLimitExceeded` を残す。ないと、`$a . $b . …` や `$a->b->…` が長いときに木が左へ深くなり、たどる側のスタックがあふれる。`span()` も左の端までたどるので、段数の 2 乗の時間がかかる。
 - `src/parser/internal/type_hint.rs`・`src/parser/internal/variable.rs`: 型（`A|B|…`）と `$$…a` の入れ子にも、`MAX_RECURSION_DEPTH` を当てはめる。
 - `src/parser/stream.rs`: `is_at_brace_offset` が先を読むのを、64 トークンまでにする。ないと、閉じていない `{` が並ぶときに、数の 2 乗の時間がかかる。
+- `src/lexer/mod.rs`・`src/parser/mod.rs`: ほかで切り出した字句の列を読む `Lexer::replay` と `parse_tokens_with_settings`。Blade のテンプレートを、元の位置のまま読むために使う。`is_at_brace_offset` の先読みは、溜めてある字句の全部を写さない（`Lexer::ahead`）。
 - `tests/expression_height.rs`: 上の 3 つの変更のテスト。テストの対象は `Cargo.toml` に並べる（`autotests = false`）。
 - `Cargo.toml`: ベンチマークと、それだけに要る依存を除き、mago のほかのクレートの版を固定した。
 

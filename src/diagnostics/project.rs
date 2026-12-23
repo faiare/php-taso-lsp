@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Component, Path};
 
+use crate::parse::Syntax;
 use serde_json::Value;
 
 /// それだけで動くパッケージの種類。`wordpress-plugin` などは、ほかのアプリの中で動き、その宣言を使う。
@@ -16,7 +17,7 @@ const STANDALONE: [&str; 3] = ["project", "library", "symfony-bundle"];
 pub fn is_checked(root: Option<&Path>, path: &Path) -> bool {
     let inner = root.and_then(|root| path.strip_prefix(root).ok());
     let mut names = inner.unwrap_or(path).iter();
-    !path.to_string_lossy().ends_with(".blade.php")
+    Syntax::of(path) != Syntax::Blade
         && !names.any(|name| name == "vendor" || name == ".phpstorm.meta.php")
 }
 

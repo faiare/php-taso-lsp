@@ -11,7 +11,7 @@ use std::{env, fs};
 use mago_allocator::LocalArena;
 use php_taso_lsp::completion::complete;
 use php_taso_lsp::index::summarize;
-use php_taso_lsp::parse::parse;
+use php_taso_lsp::parse::{Syntax, parse};
 use php_taso_lsp::project::index_directory;
 
 const TIMES: usize = 50;
@@ -33,7 +33,7 @@ fn main() {
         let mut times: Vec<_> = (0..TIMES)
             .map(|_| {
                 let start = Instant::now();
-                let found = complete(&index, &source, written.len());
+                let found = complete(&index, Syntax::Php, &source, written.len());
                 (start.elapsed(), found.items.len())
             })
             .collect();

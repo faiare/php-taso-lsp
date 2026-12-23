@@ -17,7 +17,7 @@ pub use crate::header::Edit;
 use crate::header::Header;
 use crate::index::Index;
 use crate::infer::{SUPERGLOBALS, Symbol};
-use crate::parse::TextRange;
+use crate::parse::{Syntax, TextRange};
 use crate::types::Type;
 use docblock::DocPlace;
 use frame::Frames;
@@ -113,8 +113,8 @@ fn keyword_items(keywords: &[&str], prefix: &str) -> Vec<Item> {
 
 /// `source` の `offset` の候補。`index` には、`source` の宣言も入れておく。
 #[must_use]
-pub fn complete(index: &Index, source: &str, offset: usize) -> Completion {
-    let Some(marked) = Marked::new(source, offset) else {
+pub fn complete(index: &Index, syntax: Syntax, source: &str, offset: usize) -> Completion {
+    let Some(marked) = Marked::new(syntax, source, offset) else {
         return Completion::default();
     };
     let place = marked.place();

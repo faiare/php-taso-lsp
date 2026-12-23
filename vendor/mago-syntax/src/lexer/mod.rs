@@ -148,6 +148,28 @@ impl<'input> Lexer<'input> {
         }
     }
 
+    /// ほかで切り出した字句の列を、順に返す。字句の位置は、元のソースのもの。
+    #[must_use]
+    pub fn replay(file_id: FileId, tokens: VecDeque<Token<'input>>) -> Lexer<'input> {
+        Lexer { buffer: tokens, ..Lexer::scripting(Input::new(file_id, b""), LexerSettings::default()) }
+    }
+
+    /// 先を読むための写し。溜めてある字句は `count` 個だけを写す。
+    pub(crate) fn ahead(&self, count: usize) -> Lexer<'input> {
+        Lexer {
+            input: self.input,
+            settings: self.settings,
+            mode: self.mode,
+            interpolating: self.interpolating,
+            brace_interpolating: self.brace_interpolating,
+            var_offset_depth: self.var_offset_depth,
+            expect_string_varname: self.expect_string_varname,
+            interpolation_depth: self.interpolation_depth,
+            object_operator_end: self.object_operator_end,
+            buffer: self.buffer.iter().take(count).copied().collect(),
+        }
+    }
+
     /// Check if the lexer has reached the end of the input.
     ///
     /// If this method returns `true`, the lexer will not produce any more tokens.

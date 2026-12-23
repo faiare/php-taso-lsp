@@ -139,9 +139,19 @@ fn any_position_of_a_broken_source_is_answered() {
     );
     let index = super::index(&[&source]);
     for offset in 0..=source.len() + 1 {
-        let found = php_taso_lsp::completion::complete(&index, &source, offset);
+        let found = php_taso_lsp::completion::complete(
+            &index,
+            php_taso_lsp::parse::Syntax::Php,
+            &source,
+            offset,
+        );
         let end = found.range.end as usize;
         assert!(found.items.is_empty() || end == offset, "{offset}");
-        let _ = php_taso_lsp::completion::signature(&index, &source, offset);
+        let _ = php_taso_lsp::completion::signature(
+            &index,
+            php_taso_lsp::parse::Syntax::Php,
+            &source,
+            offset,
+        );
     }
 }

@@ -73,6 +73,9 @@ impl<'a> Analyzer<'a> {
                 if let Some(made) = self.framework.returned(member.symbol.as_ref(), &arguments) {
                     returned = self.unchecked(made);
                 }
+                if let Some((name, made)) = self.framework.injected(name.value(), &arguments) {
+                    self.scope.types.insert(name, made);
+                }
                 self.receive(TextRange::of(name), (list, &arguments), &member, true);
                 let mut assertions = self.asserted(&member, None, list, &arguments);
                 let arguments = self.argument_types(list, arguments);

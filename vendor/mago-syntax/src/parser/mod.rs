@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use mago_allocator::prelude::*;
 
 use mago_database::file::File;
@@ -13,6 +15,7 @@ use crate::error::ParseError;
 use crate::lexer::Lexer;
 use crate::parser::stream::TokenStream;
 use crate::settings::ParserSettings;
+use crate::token::Token;
 use crate::token::TokenKind;
 
 mod internal;
@@ -317,4 +320,20 @@ where
 {
     let source_text = arena.alloc_slice_copy(content);
     Parser::new(arena, file_id, source_text, settings).parse(source_text, file_id)
+}
+
+/// 字句の列を読む。`source_text` は、字句の位置と値の元のソース。
+pub fn parse_tokens_with_settings<'arena, A>(
+    arena: &'arena A,
+    file_id: FileId,
+    source_text: &'arena [u8],
+    tokens: VecDeque<Token<'arena>>,
+    settings: ParserSettings,
+) -> &'arena Program<'arena>
+where
+    A: Arena,
+{
+    let mut parser = Parser::new(arena, file_id, source_text, settings);
+    parser.stream = TokenStream::new(arena, Lexer::replay(file_id, tokens), settings.elide_detached_whitespace);
+    parser.parse(source_text, file_id)
 }

@@ -24,7 +24,7 @@ use rayon::prelude::*;
 use crate::framework;
 use crate::index::Index;
 use crate::infer::Symbol;
-use crate::parse::{TextRange, parse};
+use crate::parse::{Syntax, TextRange};
 
 pub(crate) use documented::{Named, documented};
 pub(crate) use scan::Hits;
@@ -258,7 +258,7 @@ impl Project<'_> {
             return Err(Stopped::Unreadable(path.to_owned()));
         };
         let arena = LocalArena::new();
-        Ok(use_program(parse(&arena, &source)))
+        Ok(use_program(Syntax::of(path).parse(&arena, &source)))
     }
 
     /// `target` の名前のあるファイルを調べる。`outside` なら、プロジェクトの外のファイルも含める。

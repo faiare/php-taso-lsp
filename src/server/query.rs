@@ -21,7 +21,7 @@ use super::search::Search;
 use super::{completion, diagnostics, documentation, moved, php_files, uri};
 use crate::index::{ClassKind, Found, Function, Index, summarize};
 use crate::infer::Symbol;
-use crate::parse::{TextRange, parse};
+use crate::parse::{Syntax, TextRange};
 use crate::references::Project;
 use crate::types::Type;
 
@@ -226,16 +226,17 @@ impl Query {
         let offset = client.encoding.offset(text, self.position);
         // 書きかけの位置は、名前を指さない。
         let index = &snapshot.index;
+        let syntax = Syntax::of(&self.path);
         if let Kind::Completion { typed } = self.kind {
-            let items = completion::items(index, text, offset, typed, client);
+            let items = completion::items(index, syntax, text, offset, typed, client);
             return Some(Ok(items.into()));
         }
         if matches!(self.kind, Kind::Signature) {
-            let help = completion::signature_help(index, text, offset);
+            let help = completion::signature_help(index, syntax, text, offset);
             return Some(Ok(help.unwrap_or_default().into()));
         }
         let arena = LocalArena::new();
-        let program = parse(&arena, text.as_bytes());
+        let program = syntax.parse(&arena, text.as_bytes());
         let offset = u32::try_from(offset).unwrap_or(u32::MAX);
         let pointed = Pointed::at(program, index, offset);
         proceed()?;
@@ -422,7 +423,7 @@ fn declared_in(
     let (Some(source), Some(uri)) = (snapshot.source(path), snapshot.uri(path)) else {
         return Vec::new();
     };
-    let ranges = declared_ranges(&source, symbol).into_iter();
+    let ranges = declared_ranges(&source, Syntax::of(path), symbol).into_iter();
     let locations = ranges.map(|range| Location {
         uri: uri.clone(),
         range: encoding.range(&source, range),
@@ -430,9 +431,9 @@ fn declared_in(
     locations.collect()
 }
 
-pub(super) fn declared_ranges(source: &[u8], symbol: &Symbol) -> Vec<TextRange> {
+pub(super) fn declared_ranges(source: &[u8], syntax: Syntax, symbol: &Symbol) -> Vec<TextRange> {
     let arena = LocalArena::new();
-    let summary = summarize(parse(&arena, source));
+    let summary = summarize(syntax.parse(&arena, source));
     let declared = declarations(&summary).into_iter();
     declared
         .chain(documented_members(&summary))

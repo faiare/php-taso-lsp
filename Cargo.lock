@@ -633,6 +633,7 @@ dependencies = [
  "mago-span",
  "mago-syntax",
  "mago-syntax-core",
+ "memchr",
  "miniz_oxide",
  "postcard",
  "rayon",

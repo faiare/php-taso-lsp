@@ -10,7 +10,7 @@ use php_taso_lsp::completion::{complete, signature};
 use php_taso_lsp::diagnostics::diagnose;
 use php_taso_lsp::index::Index;
 use php_taso_lsp::infer::{Observer, Symbol, analyze};
-use php_taso_lsp::parse::{TextRange, parse};
+use php_taso_lsp::parse::{Syntax, TextRange, parse};
 use php_taso_lsp::project::summarize_source;
 use php_taso_lsp::references::{Project, find};
 use php_taso_lsp::types::Type;
@@ -45,20 +45,24 @@ impl Observer for End {
 /// どの入り口でも読めることを確かめ、後ろに書いた `$end` の型を返す。
 fn visit(code: &str) -> Option<Type> {
     // docblock の中の名前は、クラスの名前が書かれているファイルだけで探す。
-    visit_source(&format!(
-        "<?php class A {{ public $b; }} /** @see A::$b */ function f($a) {{ {code}\n $end = 1; gone(); }}"
-    ))
+    visit_source(
+        "/a.php",
+        &format!(
+            "<?php class A {{ public $b; }} /** @see A::$b */ function f($a) {{ {code}\n $end = 1; gone(); }}"
+        ),
+    )
 }
 
-fn visit_source(source: &str) -> Option<Type> {
-    let path = Path::new("/a.php");
+fn visit_source(path: &str, source: &str) -> Option<Type> {
+    let path = Path::new(path);
+    let syntax = Syntax::of(path);
     let mut index = Index::default();
-    let summary = summarize_source(&LocalArena::new(), source.as_bytes()).unwrap();
+    let summary = summarize_source(&LocalArena::new(), source.as_bytes(), syntax).unwrap();
     index.set(path.into(), summary);
 
     let arena = LocalArena::new();
     let mut end = End::default();
-    let program = parse(&arena, source.as_bytes());
+    let program = syntax.parse(&arena, source.as_bytes());
     analyze(program, &index, &mut end);
     let _ = diagnose(program, &index, &|_| None, &|| true);
 
@@ -85,11 +89,15 @@ fn visit_source(source: &str) -> Option<Type> {
 /// `code` の終わりを書いているときの、補完と引数の案内。
 fn write(code: &str) {
     let source = format!("<?php class A {{ public $b; }} function f($a) {{ {code}");
+    write_source(Syntax::Php, &source);
+}
+
+fn write_source(syntax: Syntax, source: &str) {
     let mut index = Index::default();
-    let summary = summarize_source(&LocalArena::new(), source.as_bytes()).unwrap();
+    let summary = summarize_source(&LocalArena::new(), source.as_bytes(), syntax).unwrap();
     index.set("/a.php".into(), summary);
-    let _ = complete(&index, &source, source.len());
-    let _ = signature(&index, &source, source.len());
+    let _ = complete(&index, syntax, source, source.len());
+    let _ = signature(&index, syntax, source, source.len());
 }
 
 #[test]
@@ -201,11 +209,14 @@ fn long_bindings_in_a_service_provider_do_not_overflow() {
             format!("$this->app{};", "->bind('a', A::class)".repeat(REPEATED)),
             "$this->app->bind('a', fn () => ".repeat(NESTED),
         ] {
-            visit_source(&format!(
-                "<?php class A extends \\Illuminate\\Support\\ServiceProvider {{
+            visit_source(
+                "/a.php",
+                &format!(
+                    "<?php class A extends \\Illuminate\\Support\\ServiceProvider {{
                     public $b;
                     public function register($a) {{ {body}"
-            ));
+                ),
+            );
         }
     });
 }
@@ -268,5 +279,37 @@ fn chains_as_long_as_in_real_code_are_kept() {
             &mut end,
         );
         assert_eq!(end.0, Some(Type::string(&"a".repeat(901))));
+    });
+}
+
+#[test]
+fn unfinished_templates_are_read_once() {
+    with_stack(|| {
+        for part in [
+            "@if(",
+            "@if($a) ",
+            "@foreach($a as $a) ",
+            "@forelse($a as $a) @empty ",
+            "@a(",
+            "@a(@b(1)",
+            "@a(1) ",
+            "@endif ",
+            "@if($a{",
+            "@php(",
+            "{{ ",
+            "{{ $a{ ",
+            "{!! {{ ",
+            "@{{ ",
+            "{{-- ",
+            "<x-a :b=\"",
+            "<x-a :$a ",
+            "<?php ",
+        ] {
+            for line in ["", "\n"] {
+                let source = [part, line].concat().repeat(REPEATED / 2);
+                visit_source("/a.blade.php", &format!("{{{{ $a }}}} {source}"));
+                write_source(Syntax::Blade, &source);
+            }
+        }
     });
 }

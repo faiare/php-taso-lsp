@@ -29,6 +29,8 @@ mago-database = "=1.68.0"
 mago-span = "=1.68.0"
 mago-syntax-core = "=1.68.0"
 rayon = "1.12"
+# 構文解析器も使っている。
+memchr = "2.8"
 # 標準のハッシュより速い。ほかの依存がすでに使っている。
 foldhash = "0.2"
 lsp-server = "0.10"

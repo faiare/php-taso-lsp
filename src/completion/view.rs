@@ -13,7 +13,7 @@ use crate::header::Header;
 use crate::index::Index;
 use crate::infer::{Observer, Symbol, analyze};
 use crate::names::NameScope;
-use crate::parse::{TextRange, parse};
+use crate::parse::{Syntax, TextRange};
 use crate::types::Type;
 
 /// 差し込む名前。
@@ -21,6 +21,7 @@ const MARK: &str = "taso_cursor_";
 
 /// 印を差し込んだソース。
 pub struct Marked {
+    syntax: Syntax,
     source: String,
     /// 印の始まり。もとのソースでの位置と同じ。
     offset: usize,
@@ -28,27 +29,28 @@ pub struct Marked {
 
 impl Marked {
     /// `offset` が文字の途中なら `None`。
-    pub fn new(source: &str, offset: usize) -> Option<Self> {
+    pub fn new(syntax: Syntax, source: &str, offset: usize) -> Option<Self> {
         let (before, after) = source.split_at_checked(offset)?;
         Some(Self {
+            syntax,
             source: format!("{before}{MARK}{after}"),
             offset,
         })
     }
 
     pub fn place(&self) -> Place<'_> {
-        place(self.source.as_bytes(), self.offset)
+        place(self.syntax, self.source.as_bytes(), self.offset)
     }
 
     pub fn header(&self) -> Header {
         let arena = LocalArena::new();
-        let program = parse(&arena, self.source.as_bytes());
+        let program = self.syntax.parse(&arena, self.source.as_bytes());
         Header::at(program, self.offset)
     }
 
     /// 印のソースを `find` で調べる。何も見つからなければ、位置より後ろを捨てて閉じたもので調べ直す。
     fn find<T>(&self, frames: &Frames, find: impl Fn(&Program) -> Option<T>) -> Option<T> {
-        let look = |source: &str| find(parse(&LocalArena::new(), source.as_bytes()));
+        let look = |source: &str| find(self.syntax.parse(&LocalArena::new(), source.as_bytes()));
         look(&self.source).or_else(|| {
             let end = self.offset + MARK.len();
             look(&format!("{}{}", &self.source[..end], frames.closers()?))

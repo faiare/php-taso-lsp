@@ -14,7 +14,7 @@ use mago_syntax::cst::{Access, Call, Expression, Node};
 use php_taso_lsp::completion::complete;
 use php_taso_lsp::index::{Index, summarize};
 use php_taso_lsp::infer::{Observer, Symbol, analyze};
-use php_taso_lsp::parse::{TextRange, parse};
+use php_taso_lsp::parse::{Syntax, TextRange, parse};
 use php_taso_lsp::project::{index_directory, php_files};
 use rayon::prelude::*;
 
@@ -95,7 +95,7 @@ fn order(index: &mut Index, path: &Path, source: &str, name: TextRange) -> Optio
     // サーバーと同じように、書きかけの内容を索引に入れる。
     let arena = LocalArena::new();
     index.set(path.into(), summarize(parse(&arena, cut.as_bytes())));
-    let found = complete(index, &cut, kept);
+    let found = complete(index, Syntax::Php, &cut, kept);
     let expected = &written[last..];
     let mut labels = found
         .items

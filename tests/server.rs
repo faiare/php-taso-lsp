@@ -1554,7 +1554,7 @@ fn names_left_outside_the_index_are_shown() {
             // PHP の部分は書き換える。
             (
                 "resources/views/storage/a.blade.php",
-                "<?php use App\\Kernel; ?>\n{{ App\\Kernel::class }}\n",
+                "<?php use App\\Kernel; ?>\n{{-- App\\Kernel --}}\n{{ App\\Kernel::class }}\n",
             ),
             // 調べないもの。
             ("vendor/a/config.yaml", "App\\Kernel"),
@@ -2736,4 +2736,50 @@ $a = new A; $a->views; A::make(1); $a->publish(); $a->bare();
         let column = line.find(needle).unwrap() + needle.len() - 1;
         assert_eq!(client.hover(&path, (17, column)), hover);
     }
+}
+
+#[test]
+fn templates_are_answered_at_their_own_places() {
+    let text = "\
+<p>あ {{ $post = new App\\Post }}</p>
+@if($post->title())
+    😀{{ $post->title() }}
+@endif
+";
+    let root = project(
+        "templates",
+        &[
+            (
+                "app/Post.php",
+                "<?php\nnamespace App;\nclass Post { function title(): string {} }\n",
+            ),
+            ("resources/views/a.blade.php", text),
+        ],
+    );
+    let class = root.join("app/Post.php");
+    let template = root.join("resources/views/a.blade.php");
+    let mut client = Client::open(&root, &renames());
+    let title = place(text, "title() }}");
+    assert_eq!(client.defined(&template, title).len(), 1);
+    assert!(client.hover(&template, title).contains("title(): string"));
+    assert_eq!(client.references(&class, (2, 23), false).len(), 2);
+    let highlights = client.request("textDocument/documentHighlight", &at(&template, 1, 5));
+    assert_eq!(highlights.as_array().unwrap().len(), 3, "{highlights}");
+
+    let edited = text.replace("title() }}", "ti }}");
+    client.did_open(&template, &edited);
+    let (line, column) = place(&edited, "ti }}");
+    // `place` はバイトで数える。絵文字は、UTF-8 で 4、UTF-16 で 2。
+    let column = column - 2;
+    let found = client.request("textDocument/completion", &at(&template, line, column + 2));
+    let item = &found["items"][0];
+    assert_eq!(item["label"], "title", "{found}");
+    assert_eq!(
+        item["textEdit"]["range"]["start"],
+        json!({"line": line, "character": column})
+    );
+    assert_eq!(client.diagnostics(&template), [""; 0]);
+    let answer = client.rename(&class, (2, 23), "heading");
+    let changes = answer["result"]["documentChanges"].to_string();
+    assert_eq!(changes.matches("\"heading\"").count(), 2, "{answer}");
 }

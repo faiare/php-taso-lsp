@@ -78,7 +78,9 @@ impl Header {
                 Statement::Use(r#use) => {
                     self.names.import(r#use);
                     let imports = imports(r#use);
-                    if let Some(first) = imports.first() {
+                    // Blade の `@use(…)` の隣には、`use` 文を足せない。
+                    let is_directive = r#use.r#use.value.starts_with(b"@");
+                    if let Some(first) = imports.first().filter(|_| !is_directive) {
                         let key = sort_key(first.kind, &first.name);
                         self.uses.push((TextRange::of(r#use), key));
                     }

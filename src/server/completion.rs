@@ -12,6 +12,7 @@ use super::query::{Client, Snapshot, describe, method_parameters, parameters};
 use crate::completion::{Edit, Item, ItemKind, complete, signature};
 use crate::index::Index;
 use crate::infer::Symbol;
+use crate::parse::Syntax;
 use crate::types::Type;
 
 /// `text` の `offset` の候補。説明は、選ばれたものだけを [`resolve`] で足す。
@@ -21,6 +22,7 @@ use crate::types::Type;
 /// `typed` は、打って補完を始めた文字。
 pub fn items(
     index: &Index,
+    syntax: Syntax,
     text: &str,
     offset: usize,
     typed: Option<char>,
@@ -36,7 +38,7 @@ pub fn items(
     if starts_nothing {
         return json!(CompletionList::default());
     }
-    let found = complete(index, text, offset);
+    let found = complete(index, syntax, text, offset);
     let range = |range| client.encoding.range(text.as_bytes(), range);
     // 行と列は先頭から数えるので、候補ごとに求めない。
     let replaced = range(found.range);
@@ -217,8 +219,8 @@ fn call(index: &Index, symbol: &Symbol, supplied: usize) -> Option<(String, Vec<
 }
 
 /// `offset` を囲む呼び出しの案内。
-pub fn signature_help(index: &Index, text: &str, offset: usize) -> Option<Value> {
-    let found = signature(index, text, offset)?;
+pub fn signature_help(index: &Index, syntax: Syntax, text: &str, offset: usize) -> Option<Value> {
+    let found = signature(index, syntax, text, offset)?;
     let (label, parameters) = call(index, &found.symbol, found.supplied)?;
     let parameters = parameters.into_iter().map(|label| ParameterInformation {
         label: ParameterLabel::Simple(label),

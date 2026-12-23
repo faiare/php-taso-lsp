@@ -52,6 +52,7 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde_json::{Value, json};
 
 use crate::index::{FileSummary, Index};
+use crate::parse::Syntax;
 use crate::project::{index_files, php_files, php_files_at, summarize_files, summarize_source};
 use query::{Answer, Client, Document, Kind, Query, Snapshot};
 
@@ -680,7 +681,7 @@ impl Server {
         };
         // 標準の宣言は、もう索引にある。
         if !php_files::contains(&path) {
-            Arc::make_mut(&mut self.snapshot.index).set(path.clone(), summary(&document));
+            Arc::make_mut(&mut self.snapshot.index).set(path.clone(), summary(&path, &document));
         }
         Arc::make_mut(&mut self.snapshot.documents).insert(path.clone(), document);
         self.content_changed(&path);
@@ -734,7 +735,7 @@ impl Server {
     fn indexed(&mut self, mut index: Index) {
         for (path, document) in &*self.snapshot.documents {
             if !php_files::contains(path) {
-                index.set(path.clone(), summary(document));
+                index.set(path.clone(), summary(path, document));
             }
         }
         self.snapshot.index = Arc::new(index);
@@ -955,8 +956,9 @@ fn pool(name: &'static str, threads: usize) -> io::Result<ThreadPool> {
 }
 
 /// 開いているファイルの宣言。解析が落ちたら、宣言がないものとする。
-fn summary(document: &Document) -> FileSummary {
-    summarize_source(&LocalArena::new(), document.text.as_bytes()).unwrap_or_default()
+fn summary(path: &Path, document: &Document) -> FileSummary {
+    let source = document.text.as_bytes();
+    summarize_source(&LocalArena::new(), source, Syntax::of(path)).unwrap_or_default()
 }
 
 fn error(code: ErrorCode, message: &str) -> ResponseError {

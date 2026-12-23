@@ -8,7 +8,7 @@ use super::pointed::declarations;
 use super::query::{Snapshot, declared_ranges, declaring_files, same};
 use crate::index::summarize;
 use crate::infer::Symbol;
-use crate::parse::{TextRange, parse};
+use crate::parse::{Syntax, TextRange};
 
 /// 宣言の docblock の、最初のタグより前の文章。
 pub(super) fn description(snapshot: &Snapshot, symbol: &Symbol) -> Option<String> {
@@ -16,7 +16,7 @@ pub(super) fn description(snapshot: &Snapshot, symbol: &Symbol) -> Option<String
     files.find_map(|path| {
         let source = snapshot.source(path)?;
         let arena = LocalArena::new();
-        let program = parse(&arena, &source);
+        let program = Syntax::of(path).parse(&arena, &source);
         let declared = declarations(&summarize(program));
         let (name, _) = declared
             .into_iter()
@@ -87,7 +87,7 @@ pub(super) fn tag(snapshot: &Snapshot, symbol: &Symbol) -> Option<Tag> {
     let files = declaring_files(&snapshot.index, symbol);
     files.into_iter().find_map(|path| {
         let source = snapshot.source(path)?;
-        let name = *declared_ranges(&source, symbol).first()?;
+        let name = *declared_ranges(&source, Syntax::of(path), symbol).first()?;
         let rest = String::from_utf8_lossy(source.get(name.end as usize..)?);
         // docblock の終わりを越えて読まない。
         let rest = &rest[..rest.find("*/")?];

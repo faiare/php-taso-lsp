@@ -12,7 +12,7 @@ use mago_allocator::LocalArena;
 use super::Read;
 use super::context::Context;
 use crate::index::{Class, ClassKind, Index, MemberKind};
-use crate::parse::parse;
+use crate::parse::Syntax;
 use crate::stubs;
 use crate::types::Type;
 
@@ -153,7 +153,7 @@ pub(super) fn may_be_created(index: &Index, read: &Read, object: &Type, name: &s
     own.union(&writers).any(|path| {
         // 消えたファイルは、使われない。
         read(path).is_some_and(|source| {
-            let context = Context::of(parse(&LocalArena::new(), &source));
+            let context = Context::of(Syntax::of(path).parse(&LocalArena::new(), &source));
             context.writes(name) || own.contains(path) && context.writes_unknown
         })
     })

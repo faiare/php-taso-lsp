@@ -10,7 +10,7 @@ use mago_allocator::LocalArena;
 use rayon::prelude::*;
 
 use crate::index::{FileSummary, Index, summarize};
-use crate::parse::parse;
+use crate::parse::Syntax;
 use crate::stubs;
 
 /// Laravel Idea が `vendor` に作るディレクトリ。`Request` や `Builder`、アプリのモデルと同じ名前の、中身のない
@@ -77,8 +77,8 @@ fn is_php(path: &Path) -> bool {
 
 /// ソースの宣言。解析が落ちたら `None`（1 つのファイルのために、ほかを巻き込まない）。
 #[must_use]
-pub fn summarize_source(arena: &LocalArena, source: &[u8]) -> Option<FileSummary> {
-    catch_unwind(AssertUnwindSafe(|| summarize(parse(arena, source)))).ok()
+pub fn summarize_source(arena: &LocalArena, source: &[u8], syntax: Syntax) -> Option<FileSummary> {
+    catch_unwind(AssertUnwindSafe(|| summarize(syntax.parse(arena, source)))).ok()
 }
 
 /// ファイルの内容。読めないか、[`MAX_SIZE`] を超えるなら `None`。
@@ -102,7 +102,8 @@ pub fn summarize_files(files: Vec<PathBuf>, done: impl Fn() + Sync) -> Vec<(Path
     files
         .into_par_iter()
         .map_init(LocalArena::new, |arena, path| {
-            let summary = read(&path).and_then(|source| summarize_source(arena, &source));
+            let summary =
+                read(&path).and_then(|source| summarize_source(arena, &source, Syntax::of(&path)));
             arena.reset();
             done();
             Some((path, summary?))

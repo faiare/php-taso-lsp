@@ -946,6 +946,26 @@ impl<'a> Laravel<'a> {
         self.made(id).map(|class| Type::class(class))
     }
 
+    /// `@inject('変数', 'サービス')`。
+    pub(super) fn injected(
+        &self,
+        directive: &[u8],
+        arguments: &[Type],
+    ) -> Option<(Arc<str>, Type)> {
+        let [Type::StringLiteral(name), service, ..] = arguments else {
+            return None;
+        };
+        if !directive.eq_ignore_ascii_case(b"@inject") {
+            return None;
+        }
+        let made = match service {
+            Type::ClassString(Some(class)) => Some(Type::class(class)),
+            Type::StringLiteral(id) => self.made(id).map(|class| Type::class(class)),
+            _ => None,
+        };
+        Some((name.clone(), made.unwrap_or_default()))
+    }
+
     pub(super) fn names_in(
         &self,
         call: &Call,
@@ -1218,4 +1238,14 @@ fn snake(name: &str) -> String {
         snake.extend(char.to_lowercase());
     }
     snake
+}
+
+/// Blade の `directive` のブロックの中だけで使える変数。
+pub(super) fn given(directive: &[u8]) -> Option<(&'static str, Type)> {
+    Some(match &*directive.to_ascii_lowercase() {
+        b"@foreach" | b"@forelse" => ("loop", Type::class("stdClass")),
+        b"@error" => ("message", Type::String),
+        b"@session" | b"@context" => ("value", Type::Mixed),
+        _ => return None,
+    })
 }
