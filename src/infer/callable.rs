@@ -67,6 +67,8 @@ impl Analyzer<'_> {
     pub(super) fn arrow_function(&mut self, function: &ArrowFunction) -> Type {
         let expected = std::mem::take(&mut self.expected);
         let mut scope = self.scope.clone();
+        // 外側がループなら、回ごとに変わっていることがある。
+        scope.fixed.clear();
         if function.r#static.is_some() {
             scope.types.remove("this");
         }
@@ -183,24 +185,31 @@ impl Analyzer<'_> {
         }
     }
 
-    /// 参照で渡した引数には、呼び出しの中で値が入る。
-    pub(super) fn pass_references(&mut self, list: &ArgumentList, member: &Member) {
+    /// 参照で渡した引数には、呼び出しの中で値が入る。`known` は、宣言より詳しい型の分かる引数の位置と型。
+    pub(super) fn pass_references(
+        &mut self,
+        list: &ArgumentList,
+        member: &Member,
+        known: Option<&(usize, Type)>,
+    ) {
         let Some(signature) = &member.signature else {
             return;
         };
         let declared = signature.parameters();
         for (position, argument) in list.arguments.iter().enumerate() {
-            let parameter = match argument {
+            let position = match argument {
                 // 展開した後の引数の位置は分からない。
                 Argument::Positional(argument) if argument.ellipsis.is_some() => return,
-                Argument::Positional(_) => declared
-                    .get(position)
-                    .or_else(|| declared.last().filter(|last| last.variadic)),
+                Argument::Positional(_) => Some(position),
                 Argument::Named(argument) => {
                     let name = text(argument.name.value);
-                    declared.iter().find(|p| *p.name == *name)
+                    declared.iter().position(|p| *p.name == *name)
                 }
             };
+            let parameter = position.and_then(|position| {
+                let variadic = declared.last().filter(|last| last.variadic);
+                declared.get(position).or(variadic)
+            });
             let Some(Parameter {
                 by_reference: true,
                 r#type,
@@ -214,8 +223,12 @@ impl Analyzer<'_> {
             | Expression::ArrayAppend(_)
             | Expression::Access(_) = argument.value()
             {
-                // 中で入れる値は、渡した値の型とは限らないので、型引数は決めない。
-                let r#type = r#type.replaced(&|_| Some(Type::Missing));
+                let known = known.filter(|(at, _)| Some(*at) == position);
+                let r#type = match known {
+                    Some((_, known)) => known.clone(),
+                    // 中で入れる値は、渡した値の型とは限らないので、型引数は決めない。
+                    None => r#type.replaced(&|_| Some(Type::Missing)),
+                };
                 self.assign(argument.value(), r#type);
             }
         }
