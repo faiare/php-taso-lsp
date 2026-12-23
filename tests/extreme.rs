@@ -64,7 +64,7 @@ fn visit_source(path: &str, source: &str) -> Option<Type> {
     let mut end = End::default();
     let program = syntax.parse(&arena, source.as_bytes());
     analyze(program, &index, &mut end);
-    let _ = diagnose(program, &index, &|_| None, &|| true);
+    let _ = diagnose(program, Path::new("a.php"), &index, &|_| None, &|| true);
 
     let project = Project {
         index: &index,

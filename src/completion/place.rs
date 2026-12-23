@@ -72,6 +72,8 @@ pub enum What {
         keywords: Vec<&'static str>,
     },
     MagicMethod,
+    /// 文字列の中。テンプレートの `<x-` の後も含む。
+    Text,
     /// docblock の中。内容は先頭（`/**`）から位置まで。
     Docblock(String),
 }
@@ -132,6 +134,8 @@ pub fn place<'a>(syntax: Syntax, source: &'a [u8], offset: usize) -> Place<'a> {
                 What::Docblock(String::from_utf8_lossy(&source[start..offset]).into_owned())
             }
             T::Variable => variable(&frames, previous),
+            T::LiteralString | T::PartialLiteralString => What::Text,
+            T::Identifier if token.value.starts_with(b"x-") => What::Text,
             // Blade のディレクティブの名前。
             T::Identifier if token.value.starts_with(b"@") => What::Nothing,
             T::Identifier | T::QualifiedIdentifier | T::FullyQualifiedIdentifier => {

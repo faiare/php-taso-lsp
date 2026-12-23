@@ -44,7 +44,7 @@ use crate::types::Type;
 use deferred::Deferred;
 pub use expression::SUPERGLOBALS;
 use narrow::{is_property, known};
-pub use observer::{Absent, Mention, Observer, Received, Role, Symbol};
+pub use observer::{Absent, KeyKind, Mention, Observer, Received, Role, Symbol};
 use outcome::Outcome;
 use views::Rendering;
 
@@ -859,8 +859,11 @@ impl Analyzer<'_> {
     /// 属性の引数。関数の中の属性や、引数に付けた属性からも、変数は見えない。
     fn attributes(&mut self, lists: &[AttributeList]) {
         let attributes = lists.iter().flat_map(|list| list.attributes.iter());
-        for arguments in attributes.filter_map(|attribute| attribute.argument_list.as_ref()) {
-            self.isolated(Scope::default(), |this| this.partial_arguments(arguments));
+        for attribute in attributes {
+            if let Some(arguments) = &attribute.argument_list {
+                self.isolated(Scope::default(), |this| this.partial_arguments(arguments));
+                self.report_attribute_key(&attribute.name, arguments);
+            }
         }
     }
 

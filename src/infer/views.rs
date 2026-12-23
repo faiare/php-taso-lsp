@@ -1,4 +1,4 @@
-//! テンプレートの始まりで見える変数。
+//! テンプレートの始まりで見える変数と、文字列に書かれたテンプレートなどの名前。
 //!
 //! 値を渡しているファイルを、ふだんと同じように評価して求める。`@include` で使うテンプレートには、使う側の
 //! 変数も渡るので、使う側に渡る値からたどる。
@@ -8,13 +8,18 @@ use std::sync::Arc;
 
 use mago_allocator::LocalArena;
 use mago_database::file::FileId;
-use mago_syntax::cst::{ArgumentList, Expression};
+use mago_syntax::cst::{
+    ArgumentList, ArrayElement, Expression, Identifier, Literal, LiteralString, PartialArgument,
+    PartialArgumentList,
+};
 
 use super::functions::Arguments;
-use super::{Analyzer, Env, Observer, evaluate};
+use super::{Analyzer, Env, Observer, Symbol, evaluate};
 use crate::blade::view;
-use crate::framework::{Framework, Renders};
+use crate::framework::{Framework, Keys, Renders};
 use crate::index::{Index, MemberKind, Parameter, Visibility};
+use crate::names::string_content;
+use crate::parse::TextRange;
 use crate::types::Type;
 
 /// テンプレートをたどる深さ。
@@ -139,6 +144,62 @@ impl Analyzer<'_> {
             variables.extend(rendered.given);
             let is_open = rendered.is_open || rendered.inherits && self.scope.has_unknown_names;
             self.observer.rendered(&rendered.view, &variables, is_open);
+        }
+    }
+
+    /// 引数に書いた、設定やビューの名前を知らせる。
+    pub(super) fn report_keys(
+        &mut self,
+        keys: Option<Keys>,
+        (list, types): (&ArgumentList, &[Type]),
+        parameters: &[Parameter],
+    ) {
+        let Some(keys) = keys else {
+            return;
+        };
+        let Some(arguments) = Arguments::new(list, types, parameters) else {
+            return;
+        };
+        let end = arguments.len().min(keys.from.saturating_add(keys.count));
+        for (value, _) in (keys.from..end).filter_map(|at| arguments.get(at)) {
+            match value {
+                Expression::Literal(Literal::String(string)) => {
+                    self.report_key(keys, string, keys.is_required);
+                }
+                // どれかを使うか、すべてを読む。
+                Expression::Array(array) => {
+                    for element in &array.elements {
+                        if let ArrayElement::Value(element) = element
+                            && let Expression::Literal(Literal::String(string)) = element.value
+                        {
+                            self.report_key(keys, string, false);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// `#[Config('app.name')]` の名前を知らせる。
+    pub(super) fn report_attribute_key(&mut self, class: &Identifier, list: &PartialArgumentList) {
+        let called = Symbol::Method {
+            class: self.names.class(class).into(),
+            name: "__construct".into(),
+        };
+        if let Some(keys) = self.framework.keys(&called)
+            && let Some(PartialArgument::Positional(argument)) =
+                list.arguments.iter().nth(keys.from)
+            && let Expression::Literal(Literal::String(string)) = argument.value
+        {
+            self.report_key(keys, string, keys.is_required);
+        }
+    }
+
+    fn report_key(&mut self, keys: Keys, string: &LiteralString, is_required: bool) {
+        if let Some((name, start)) = string_content(string) {
+            let range = TextRange::at(start, name.len());
+            self.observer.key(range, keys.kind, &name, is_required);
         }
     }
 

@@ -16,7 +16,7 @@ use crate::framework::Framework;
 pub use crate::header::Edit;
 use crate::header::Header;
 use crate::index::Index;
-use crate::infer::{SUPERGLOBALS, Symbol};
+use crate::infer::{KeyKind, SUPERGLOBALS, Symbol};
 use crate::parse::{Syntax, TextRange};
 use crate::types::Type;
 use docblock::DocPlace;
@@ -45,6 +45,8 @@ pub enum ItemKind {
     Namespace,
     /// docblock のタグ。
     Tag,
+    /// 設定やビューの名前。
+    Key,
 }
 
 /// 候補 1 つ。
@@ -65,7 +67,7 @@ pub struct Item {
 }
 
 impl Item {
-    fn new(label: &str, kind: ItemKind) -> Self {
+    pub(crate) fn new(label: &str, kind: ItemKind) -> Self {
         Self {
             label: label.to_owned(),
             kind,
@@ -86,6 +88,8 @@ pub struct Completion {
     pub items: Vec<Item>,
     /// 多すぎて切った。続きを打てば、ほかの候補が出る。
     pub is_incomplete: bool,
+    /// `range` に、この種類の名前を書く。候補は、ファイルを読める [`crate::keys`] で作る。
+    pub key: Option<KeyKind>,
 }
 
 /// 大文字と小文字を区別せずに、`prefix` で始まるか。
@@ -183,6 +187,17 @@ pub fn complete(index: &Index, syntax: Syntax, source: &str, offset: usize) -> C
             };
             (word, names, is_incomplete)
         }
+        What::Text => {
+            let Some(key) = marked.key(index, &place.frames) else {
+                return Completion::default();
+            };
+            let (start, kind) = (key.range.start as usize, key.kind);
+            return Completion {
+                range: TextRange::at(start, offset - start),
+                key: Some(kind),
+                ..Completion::default()
+            };
+        }
         What::Docblock(written) => {
             let (word, items, is_incomplete) = request.documented(&written);
             let start = offset - word;
@@ -193,6 +208,7 @@ pub fn complete(index: &Index, syntax: Syntax, source: &str, offset: usize) -> C
         range: TextRange::at(offset - word.len(), word.len()),
         items,
         is_incomplete,
+        key: None,
     }
 }
 

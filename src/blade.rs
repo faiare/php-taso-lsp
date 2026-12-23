@@ -237,6 +237,7 @@ impl<'a> Reader<'a> {
                 b'<' if COMPONENTS.iter().any(|tag| rest.starts_with(tag)) => {
                     self.tag = Tag::Inside;
                     self.at += 1;
+                    self.component();
                 }
                 b'{' if rest.starts_with(b"{{--") => self.comment(),
                 b'{' if rest.starts_with(b"{{") || rest.starts_with(b"{!!") => self.echo(),
@@ -348,6 +349,25 @@ impl<'a> Reader<'a> {
     }
 
     /// タグの中の `byte` を読んだ後。
+    /// `<x-alert` の名前を、`x-alert();` にする。`-` を含むので、本物の関数と混ざらない。
+    fn component(&mut self) {
+        let start = self.at;
+        let rest = &self.source[start..];
+        let is_name = |byte: &u8| is_word(*byte) || b"-.:".contains(byte);
+        let length = rest.iter().take_while(|byte| is_name(byte)).count();
+        let name = &rest[..length];
+        // `<x-slot:title>` は、囲んでいるコンポーネントに渡す中身。
+        let is_slot = name == b"x-slot" || name.starts_with(b"x-slot:");
+        if !name.starts_with(b"x-") || is_slot {
+            return;
+        }
+        self.at += length;
+        self.push(T::Identifier, start, self.at);
+        self.mark(T::LeftParenthesis, self.at);
+        self.mark(T::RightParenthesis, self.at);
+        self.mark(T::Semicolon, self.at);
+    }
+
     fn attribute(&mut self, byte: u8) {
         self.tag = match (self.tag, byte) {
             (Tag::Outside, _) | (Tag::Inside, b'>') => Tag::Outside,
@@ -870,7 +890,7 @@ mod tests {
         assert_reads(&[
             (
                 "<x-a :b=\"$c->d()\" :$e ::f=\"g\" h=\"i > {{ $j }}\" :k='$l' /> :m=\"$n\"",
-                "$c -> d ( ) ; $e ; {{ $j ; $l ;",
+                "x-a ( ) ; $c -> d ( ) ; $e ; {{ $j ; $l ;",
             ),
             ("<div :a=\"b\"><livewire:c :d=\"$e\">", "$e ;"),
         ]);
@@ -887,7 +907,7 @@ mod tests {
             ),
             ("@if($a)", "if ( $a ) { }"),
             ("@endif @else @endforeach @case(1) @", ""),
-            ("<x-a :b=\"$c->\n", "$c -> ;"),
+            ("<x-a :b=\"$c->\n", "x-a ( ) ; $c -> ;"),
         ] {
             assert_eq!(read(source), expected, "{source}");
         }

@@ -311,7 +311,7 @@ fn only_what_is_used_is_announced() {
                 "hoverProvider": true,
                 "completionProvider": {
                     "resolveProvider": true,
-                    "triggerCharacters": [">", ":", "$", "\\", "@"],
+                    "triggerCharacters": [">", ":", "$", "\\", "@", "'", "\"", ".", "-"],
                 },
                 "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
                 "diagnosticProvider": {
@@ -2782,4 +2782,46 @@ fn templates_are_answered_at_their_own_places() {
     let answer = client.rename(&class, (2, 23), "heading");
     let changes = answer["result"]["documentChanges"].to_string();
     assert_eq!(changes.matches("\"heading\"").count(), 2, "{answer}");
+}
+
+#[test]
+fn names_in_strings_lead_to_their_files() {
+    let page = "@include('parts.menu')\n<x-card />\n";
+    let root = project(
+        "names-in-strings",
+        &[
+            ("bootstrap/app.php", "<?php\n"),
+            (
+                "vendor/laravel.php",
+                "<?php\nnamespace Illuminate\\Foundation;\nclass Application {}\n",
+            ),
+            ("resources/views/page.blade.php", page),
+            ("resources/views/parts/menu.blade.php", "menu"),
+            ("resources/views/components/card.blade.php", "card"),
+            (
+                "app/a.php",
+                "<?php\nfunction view($name) {}\nview('gone');\n",
+            ),
+        ],
+    );
+    let template = root.join("resources/views/page.blade.php");
+    let mut client = Client::open(&root, &renames());
+    let menu = client.defined(&template, (0, 12));
+    assert_eq!(menu, [("menu.blade.php".to_owned(), 0)]);
+    let card = client.defined(&template, (1, 5));
+    assert_eq!(card, [("card.blade.php".to_owned(), 0)]);
+    let code = root.join("app/a.php");
+    assert_eq!(client.diagnostics(&code), ["undefined-view 2:6-2:10"]);
+
+    let complete = |client: &mut Client, line, character| {
+        let found = client.request("textDocument/completion", &at(&template, line, character));
+        let items = found["items"].as_array().unwrap().clone();
+        items
+            .into_iter()
+            .map(|item| item["label"].clone())
+            .collect::<Vec<_>>()
+    };
+    client.did_open(&template, "@include('pa')\n<x-c />\n");
+    assert_eq!(complete(&mut client, 0, 12), ["page", "parts.menu"]);
+    assert_eq!(complete(&mut client, 1, 4), ["x-card"]);
 }

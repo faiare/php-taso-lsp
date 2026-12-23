@@ -10,7 +10,7 @@ use mago_syntax::cst::{
 use super::functions::Arguments;
 use super::generics::{Receiver, Signature};
 use super::narrow::{Assertion, PROPERTY};
-use super::{Absent, Analyzer, Received, Symbol};
+use super::{Absent, Analyzer, KeyKind, Received, Symbol};
 use crate::index::{Class, ClassKind, Found, MemberKind, Parameter};
 use crate::names::{text, variable_name, written};
 use crate::parse::TextRange;
@@ -77,6 +77,17 @@ impl<'a> Analyzer<'a> {
                 let renders = self.framework.included(name.value());
                 let renders = renders.or_else(|| self.framework.renders(symbol?));
                 self.render(renders, None, (list, &arguments), member.parameters());
+                let keys = self.framework.directive_keys(name.value());
+                let keys = keys.or_else(|| self.framework.keys(symbol?));
+                self.report_keys(keys, (list, &arguments), member.parameters());
+                if let Some(component) = name.value().strip_prefix(b"x-") {
+                    let kind = KeyKind::Component;
+                    self.observer
+                        .key(TextRange::of(name), kind, &text(component), false);
+                }
+                for name in self.framework.declared(name.value(), &arguments) {
+                    self.scope.types.entry(name).or_default();
+                }
                 if let Some((name, made)) = self.framework.injected(name.value(), &arguments) {
                     self.scope.types.insert(name, made);
                 }
@@ -122,6 +133,8 @@ impl<'a> Analyzer<'a> {
             _ => None,
         };
         self.render(renders, object, (list, &arguments), member.parameters());
+        let keys = called.and_then(|called| self.framework.keys(called));
+        self.report_keys(keys, (list, &arguments), member.parameters());
         let made = self.framework.returned(called, &arguments);
         let returned = made.map_or(returned, |made| self.unchecked(made));
         let (selector, is_exact) = match call {

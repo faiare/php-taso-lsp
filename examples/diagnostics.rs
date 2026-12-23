@@ -46,7 +46,9 @@ fn run() -> io::Result<()> {
         analyze(program, &index, &mut Nothing);
         inferring += began.elapsed();
         let began = Instant::now();
-        let found = diagnose(program, &index, &|path| fs::read(path).ok(), &|| true);
+        let found = diagnose(program, &path, &index, &|path| fs::read(path).ok(), &|| {
+            true
+        });
         let took = began.elapsed();
         diagnosing += took;
         if took > slowest.0 {

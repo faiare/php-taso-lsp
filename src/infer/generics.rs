@@ -360,6 +360,8 @@ impl<'a> Analyzer<'a> {
             if let Some(list) = list {
                 let renders = self.framework.renders(&called);
                 self.render(renders, None, (list, types), &found.member.parameters);
+                let keys = self.framework.keys(&called);
+                self.report_keys(keys, (list, types), &found.member.parameters);
             }
             self.observer.received(Received {
                 range: TextRange::of(new.class),

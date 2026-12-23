@@ -13,6 +13,7 @@ use lsp_types::{
     MarkupContent, MarkupKind, Position, ResourceOperationKind, Uri,
 };
 use mago_allocator::LocalArena;
+use mago_syntax::cst::Program;
 use serde_json::{Value, json};
 
 use super::pointed::{Pointed, declarations, documented_members};
@@ -21,6 +22,7 @@ use super::search::Search;
 use super::{completion, diagnostics, documentation, moved, php_files, uri};
 use crate::index::{ClassKind, Found, Function, Index, summarize};
 use crate::infer::Symbol;
+use crate::keys::{self, App};
 use crate::parse::{Syntax, TextRange};
 use crate::references::Project;
 use crate::types::Type;
@@ -228,7 +230,7 @@ impl Query {
         let index = &snapshot.index;
         let syntax = Syntax::of(&self.path);
         if let Kind::Completion { typed } = self.kind {
-            let items = completion::items(index, syntax, text, offset, typed, client);
+            let items = completion::items(snapshot, &self.path, text, offset, typed, client);
             return Some(Ok(items.into()));
         }
         if matches!(self.kind, Kind::Signature) {
@@ -252,7 +254,9 @@ impl Query {
             pointed,
         };
         let value = match &self.kind {
-            Kind::Definition => self.definition(snapshot, client, text, pointed, &proceed)?,
+            Kind::Definition => {
+                self.definition(snapshot, client, text, (program, offset), pointed, &proceed)?
+            }
             Kind::Hover => hover(snapshot, client, text, pointed),
             Kind::Highlight => return into_answer(search(pointed).highlights()),
             Kind::References {
@@ -274,9 +278,20 @@ impl Query {
         snapshot: &Snapshot,
         client: Client,
         text: &str,
+        (program, offset): (&Program, u32),
         pointed: Option<Pointed>,
         proceed: &dyn Fn() -> Option<()>,
     ) -> Option<Value> {
+        let is_unknown = |pointed: &Pointed| {
+            pointed.symbol.is_none()
+                && pointed.documented.is_none()
+                && pointed.r#type == Type::Missing
+        };
+        if pointed.as_ref().is_none_or(is_unknown)
+            && let Some(answer) = self.key_definition(snapshot, client, text, program, offset)
+        {
+            return Some(answer);
+        }
         let Some(pointed) = pointed else {
             return Some(json!([]));
         };
@@ -305,18 +320,47 @@ impl Query {
                 found.extend(declared_in(snapshot, &path, symbol, client.encoding));
             }
         }
-        if !client.links {
-            return Some(json!(found));
-        }
-        let origin = client.encoding.range(text.as_bytes(), pointed.name);
-        let links = found.into_iter().map(|location| LocationLink {
-            origin_selection_range: Some(origin),
-            target_uri: location.uri,
-            target_range: location.range,
-            target_selection_range: location.range,
-        });
-        Some(json!(links.collect::<Vec<_>>()))
+        Some(linked(client, text, pointed.name, found))
     }
+
+    /// 文字列に書かれた、設定やビューの名前の定義。
+    fn key_definition(
+        &self,
+        snapshot: &Snapshot,
+        client: Client,
+        text: &str,
+        program: &Program,
+        offset: u32,
+    ) -> Option<Value> {
+        let written = keys::at(program, &snapshot.index, offset)?;
+        let read = |path: &Path| snapshot.source(path).map(Cow::into_owned);
+        let app = App::of(&self.path, &snapshot.index, &read)?;
+        let found = app.find(written.kind, &written.name).into_iter();
+        let found = found.filter_map(|key| {
+            Some(Location {
+                uri: snapshot.uri(&key.path)?,
+                range: client
+                    .encoding
+                    .range(&snapshot.source(&key.path)?, key.range),
+            })
+        });
+        Some(linked(client, text, written.range, found.collect()))
+    }
+}
+
+/// 名前 `name` の行き先 `found`。
+fn linked(client: Client, text: &str, name: TextRange, found: Vec<Location>) -> Value {
+    if !client.links {
+        return json!(found);
+    }
+    let origin = client.encoding.range(text.as_bytes(), name);
+    let links = found.into_iter().map(|location| LocationLink {
+        origin_selection_range: Some(origin),
+        target_uri: location.uri,
+        target_range: location.range,
+        target_selection_range: location.range,
+    });
+    json!(links.collect::<Vec<_>>())
 }
 
 fn into_answer(

@@ -6,12 +6,16 @@ use lsp_types::{
     SignatureInformation, TextEdit,
 };
 use serde_json::{Value, json};
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::path::Path;
 
 use super::documentation;
 use super::query::{Client, Snapshot, describe, method_parameters, parameters};
 use crate::completion::{Edit, Item, ItemKind, complete, signature};
 use crate::index::Index;
-use crate::infer::Symbol;
+use crate::infer::{KeyKind, Symbol};
+use crate::keys::App;
 use crate::parse::Syntax;
 use crate::types::Type;
 
@@ -21,13 +25,14 @@ use crate::types::Type;
 ///
 /// `typed` は、打って補完を始めた文字。
 pub fn items(
-    index: &Index,
-    syntax: Syntax,
+    snapshot: &Snapshot,
+    path: &Path,
     text: &str,
     offset: usize,
     typed: Option<char>,
     client: Client,
 ) -> Value {
+    let index = &*snapshot.index;
     // `$a >` や `case 1:` を打っても、候補を開かない。
     let before = &text[..offset];
     let starts_nothing = match typed {
@@ -38,7 +43,14 @@ pub fn items(
     if starts_nothing {
         return json!(CompletionList::default());
     }
-    let found = complete(index, syntax, text, offset);
+    let mut found = complete(index, Syntax::of(path), text, offset);
+    if let Some(kind) = found.key {
+        let prefix = &text[found.range.start as usize..found.range.end as usize];
+        found.items = keys(snapshot, path, kind, prefix);
+    } else if matches!(typed, Some('\'' | '"' | '.' | '-')) {
+        // 文字列かタグの中でだけ、候補を開く。
+        return json!(CompletionList::default());
+    }
     let range = |range| client.encoding.range(text.as_bytes(), range);
     // 行と列は先頭から数えるので、候補ごとに求めない。
     let replaced = range(found.range);
@@ -79,6 +91,26 @@ pub fn items(
     })
 }
 
+/// 設定やビューの名前の候補。
+fn keys(snapshot: &Snapshot, path: &Path, kind: KeyKind, prefix: &str) -> Vec<Item> {
+    let read = |path: &Path| snapshot.source(path).map(Cow::into_owned);
+    let Some(app) = App::of(path, &snapshot.index, &read) else {
+        return Vec::new();
+    };
+    // テンプレートのタグは `x-` から書く。
+    let mark = if kind == KeyKind::Component { "x-" } else { "" };
+    let prefix = prefix.strip_prefix(mark).unwrap_or_default();
+    let mut seen = HashSet::new();
+    let found = app.starting_with(kind, prefix).into_iter();
+    let mut names: Vec<String> = found.map(|key| key.name).collect();
+    names.retain(|name| seen.insert(name.clone()));
+    names.sort();
+    let items = names
+        .into_iter()
+        .map(|name| Item::new(&format!("{mark}{name}"), ItemKind::Key));
+    items.collect()
+}
+
 fn kind(kind: ItemKind) -> CompletionItemKind {
     match kind {
         ItemKind::Keyword | ItemKind::Tag => CompletionItemKind::KEYWORD,
@@ -91,6 +123,7 @@ fn kind(kind: ItemKind) -> CompletionItemKind {
         ItemKind::Class | ItemKind::Trait => CompletionItemKind::CLASS,
         ItemKind::Interface => CompletionItemKind::INTERFACE,
         ItemKind::Enum => CompletionItemKind::ENUM,
+        ItemKind::Key => CompletionItemKind::VALUE,
         ItemKind::Namespace => CompletionItemKind::MODULE,
     }
 }

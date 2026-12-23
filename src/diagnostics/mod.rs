@@ -18,7 +18,8 @@ use foldhash::HashSet;
 use mago_syntax::cst::Program;
 
 use crate::index::{Index, MemberKind};
-use crate::infer::{Absent, Observer, Received, Symbol, analyze, analyze_checked};
+use crate::infer::{Absent, KeyKind, Observer, Received, Symbol, analyze, analyze_checked};
+use crate::keys::App;
 use crate::names::text;
 use crate::parse::TextRange;
 use crate::stubs;
@@ -52,6 +53,7 @@ pub enum Kind {
     UnknownArgument,
     ArgumentType,
     ReturnType,
+    UndefinedView,
     UnusedImport,
 }
 
@@ -62,6 +64,7 @@ pub enum Kind {
 #[must_use]
 pub fn diagnose(
     program: &Program,
+    path: &Path,
     index: &Index,
     read: &Read,
     knows_every_name: &dyn Fn() -> bool,
@@ -82,6 +85,7 @@ pub fn diagnose(
             message: format!("変数 `{name}` に値を入れている所がありません"),
         }
     }));
+    found.extend(missing.views(path, index, read));
     found.extend(imports::unused(program));
     found.sort_by_key(|diagnostic| diagnostic.range);
     found
@@ -98,6 +102,8 @@ struct Missing<'a> {
     values: HashSet<u32>,
     references: HashSet<u32>,
     mismatches: Mismatches<'a>,
+    /// ビューの名前と、なければ必ず例外になるか。
+    views: Vec<(TextRange, String, bool)>,
 }
 
 struct Call {
@@ -135,6 +141,12 @@ impl Observer for Missing<'_> {
     fn reference(&mut self, range: TextRange, symbol: Option<&Symbol>) {
         if !matches!(symbol, None | Some(Symbol::Variable(_))) {
             self.known.push(range.start);
+        }
+    }
+
+    fn key(&mut self, range: TextRange, kind: KeyKind, name: &str, is_required: bool) {
+        if kind == KeyKind::View {
+            self.views.push((range, name.to_owned(), is_required));
         }
     }
 
@@ -197,7 +209,28 @@ impl<'a> Missing<'a> {
             values: HashSet::default(),
             references: HashSet::default(),
             mismatches: Mismatches::new(program, index),
+            views: Vec::new(),
         }
+    }
+
+    /// 使うと必ず例外になる、ないビュー。
+    fn views(&self, path: &Path, index: &Index, read: &Read) -> Vec<Diagnostic> {
+        let Some(app) = App::of(path, index, read) else {
+            return Vec::new();
+        };
+        let missing = self.views.iter().filter(|(range, name, is_required)| {
+            // `view()->exists('a')` などで、あるかを確かめていることがある。
+            let mut others = self.views.iter();
+            let is_tested =
+                others.any(|(at, other, required)| at != range && other == name && !required);
+            *is_required && !is_tested && app.lacks_view(name)
+        });
+        let found = missing.map(|(range, name, _)| Diagnostic {
+            range: *range,
+            kind: Kind::UndefinedView,
+            message: format!("ビュー `{name}` がありません"),
+        });
+        found.collect()
     }
 
     fn by_value(&self) -> HashSet<u32> {

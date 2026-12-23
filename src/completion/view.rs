@@ -12,6 +12,7 @@ use crate::framework::Framework;
 use crate::header::Header;
 use crate::index::Index;
 use crate::infer::{Observer, Symbol, analyze};
+use crate::keys;
 use crate::names::NameScope;
 use crate::parse::{Syntax, TextRange};
 use crate::types::Type;
@@ -71,6 +72,21 @@ impl Marked {
             seen.r#type.map(Type::named_class)
         });
         owner.unwrap_or_default()
+    }
+
+    /// 印のある文字列に書く名前。
+    pub fn key(&self, index: &Index, frames: &Frames) -> Option<keys::Written> {
+        let offset = u32::try_from(self.offset).ok()?;
+        let look = |program: &Program| keys::at(program, index, offset);
+        self.find(frames, look).or_else(|| {
+            // 閉じていない引用符。
+            let written = &self.source[..self.offset + MARK.len()];
+            let closers = frames.closers()?;
+            ["'", "\""].iter().find_map(|quote| {
+                let source = format!("{written}{quote}{closers}");
+                look(self.syntax.parse(&LocalArena::new(), source.as_bytes()))
+            })
+        })
     }
 
     /// 印の場所で見える変数。後に宣言したものから順に並べる。

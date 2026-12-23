@@ -11,6 +11,7 @@ mod header;
 pub mod hint;
 pub mod index;
 pub mod infer;
+pub mod keys;
 pub mod names;
 pub mod parse;
 pub mod php_value;

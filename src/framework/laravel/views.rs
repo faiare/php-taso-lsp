@@ -92,6 +92,21 @@ pub(in crate::framework) fn included(name: &[u8]) -> Option<Renders> {
     }
 }
 
+/// `@props(['type' => 'info', 'message'])` の `type` と `message`。渡す値は、既定値と違う型のことがある。
+pub(in crate::framework) fn declared(name: &[u8], arguments: &[Type]) -> Vec<Arc<str>> {
+    let is_declaration = [&b"@props"[..], b"@aware"].contains(&name);
+    let [Type::ArrayLiteral(entries), ..] = arguments else {
+        return Vec::new();
+    };
+    let names = entries.iter().filter_map(|entry| match entry {
+        (ArrayKey::String(name), _) | (ArrayKey::Int(_), Type::StringLiteral(name)) => {
+            Some(name.clone())
+        }
+        _ => None,
+    });
+    names.filter(|_| is_declaration).collect()
+}
+
 impl Renders {
     /// 使うビュー。`object` はメソッドを呼んだもの、`arguments` は、宣言の順に並べた引数の型。
     pub(crate) fn rendered(

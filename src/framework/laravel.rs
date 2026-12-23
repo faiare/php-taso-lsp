@@ -3,6 +3,7 @@
 //! 仕組みは Laravel のソースのとおりにたどり、名前の対応はできるだけ、索引にあるソースから集めた
 //! [`super::facts`] を使う。
 
+mod keys;
 mod resource;
 mod strings;
 mod views;
@@ -15,17 +16,19 @@ use std::sync::Arc;
 use foldhash::HashMap;
 use mago_syntax::cst::{
     Access, ArrayElement, Call, ClassLikeConstantSelector, ClassLikeMemberSelector, Expression,
-    Literal, LiteralString, Node,
+    Literal, Node,
 };
 
 use super::facts::{Cast, Casts, ClassFacts, FileFacts};
 use super::{Method, Names, Property};
 use crate::index::{Class, ClassKind, Found, Function, Index, MemberKind, Visibility};
 use crate::infer::Symbol;
-use crate::names::{NameScope, text};
+use crate::names::{NameScope, string_content as content, text};
 use crate::parse::TextRange;
 use crate::types::Type;
-pub(super) use views::included;
+pub(crate) use keys::Keys;
+pub(super) use keys::directive_keys;
+pub(super) use views::{declared, included};
 
 const APPLICATION: &str = "Illuminate\\Foundation\\Application";
 const FACADE: &str = "Illuminate\\Support\\Facades\\Facade";
@@ -1208,13 +1211,6 @@ fn class_constant(value: &Expression, names: &NameScope) -> Option<String> {
         }
         _ => None,
     }
-}
-
-/// 文字列の中身と、その始まる位置。`\` などで綴りが値と違うものは除く。
-fn content(string: &LiteralString) -> Option<(String, usize)> {
-    let raw = string.raw.get(1..string.raw.len().checked_sub(1)?)?;
-    let start = TextRange::of(string).start as usize + 1;
-    (string.value? == raw).then(|| (text(raw), start))
 }
 
 /// 単語 `prefix` の後の部分。

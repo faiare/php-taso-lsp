@@ -75,6 +75,19 @@ pub struct Mention {
     pub class: Option<Arc<str>>,
 }
 
+/// 文字列に書かれる、PHP の宣言でないものの種類。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyKind {
+    View,
+    /// テンプレートの `<x-…>`。
+    Component,
+    Config,
+    Route,
+    Translation,
+    /// 環境変数。
+    Env,
+}
+
 /// 書かれた名前で探して、宣言がどこにも見つからなかったもの。
 #[derive(Clone, Copy, Debug)]
 pub enum Absent<'a> {
@@ -145,6 +158,9 @@ pub trait Observer {
 
     /// テンプレート `view` に、`variables` を渡して使う。`is_open` なら、ほかの変数も渡すことがある。
     fn rendered(&mut self, _view: &str, _variables: &[(Arc<str>, Type)], _is_open: bool) {}
+
+    /// `kind` の名前として読まれる文字列。`is_required` なら、なければ必ず例外になる。
+    fn key(&mut self, _range: TextRange, _kind: KeyKind, _name: &str, _is_required: bool) {}
 
     /// 関数の呼び出し。`name` は書かれたとおりの名前（先頭の `\` は除く）。
     fn call(&mut self, _range: TextRange, _name: &str, _arguments: &[Type]) {}

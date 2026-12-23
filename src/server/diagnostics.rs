@@ -26,7 +26,7 @@ pub fn report(snapshot: &Snapshot, path: &Path, encoding: Encoding) -> Value {
     let program = parse(&arena, &source);
     let read = |path: &Path| snapshot.source(path).map(Cow::into_owned);
     let knows_every_name = || root.is_some_and(|root| is_complete(root, path));
-    let found = diagnose(program, &snapshot.index, &read, &knows_every_name);
+    let found = diagnose(program, path, &snapshot.index, &read, &knows_every_name);
     let found = found.into_iter().map(|diagnostic| {
         let (severity, code) = described(diagnostic.kind);
         Diagnostic {
@@ -63,6 +63,7 @@ fn described(kind: Kind) -> (DiagnosticSeverity, &'static str) {
         Kind::UnknownArgument => (DiagnosticSeverity::ERROR, "unknown-argument"),
         Kind::ReturnType => (DiagnosticSeverity::ERROR, "return-type"),
         Kind::ArgumentType => (DiagnosticSeverity::ERROR, "argument-type"),
+        Kind::UndefinedView => (DiagnosticSeverity::ERROR, "undefined-view"),
         Kind::UnusedImport => (DiagnosticSeverity::HINT, "unused-import"),
     }
 }

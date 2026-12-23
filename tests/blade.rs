@@ -573,3 +573,13 @@ fn every_template_has_shared_variables() {
     );
     offers("{{ $err<> }}", &["$errors"]);
 }
+
+#[test]
+fn declared_properties_are_variables_of_any_type() {
+    let source = "@props(['type' => 'info', 'message']) {{ show($type, $message) }}";
+    types(source, &["<missing>", "<missing>"]);
+    offers(
+        "@props(['type' => 'info', 'message']) {{ $<> }}",
+        &["$type", "$message"],
+    );
+}

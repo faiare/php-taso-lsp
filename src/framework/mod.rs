@@ -20,6 +20,7 @@ use crate::infer::{Mention, Observer, Role, Symbol};
 use crate::names::NameScope;
 use crate::parse::TextRange;
 use crate::types::Type;
+pub(crate) use laravel::Keys;
 use laravel::Laravel;
 use symfony::{Doctrine, Symfony};
 
@@ -221,6 +222,23 @@ impl<'a> Framework<'a> {
     pub(crate) fn included(&self, name: &[u8]) -> Option<Renders> {
         self.laravel.as_ref()?;
         laravel::included(name)
+    }
+
+    /// `called` の引数に書く、設定やビューの名前。
+    pub(crate) fn keys(&self, called: &Symbol) -> Option<Keys> {
+        self.laravel.as_ref()?.keys(called)
+    }
+
+    /// Blade のディレクティブ `name`（`@` を含む）の引数に書く、ビューなどの名前。
+    pub(crate) fn directive_keys(&self, name: &[u8]) -> Option<Keys> {
+        self.laravel.as_ref()?;
+        laravel::directive_keys(name)
+    }
+
+    /// Blade のディレクティブ `name`（`@` を含む）が、テンプレートの受け取る変数として書いた名前。
+    pub(crate) fn declared(&self, name: &[u8], arguments: &[Type]) -> Vec<Arc<str>> {
+        let laravel = self.laravel.as_ref();
+        laravel.map_or_else(Vec::new, |_| laravel::declared(name, arguments))
     }
 
     /// どのテンプレートでも使える変数。

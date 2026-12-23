@@ -5,9 +5,11 @@ use foldhash::HashMap;
 use serde::{Deserialize, Serialize};
 
 use mago_syntax::cst::{
-    DirectVariable, Identifier, Namespace, NamespaceBody, Statement, Use, UseItem, UseItems,
-    UseType,
+    DirectVariable, Identifier, LiteralString, Namespace, NamespaceBody, Statement, Use, UseItem,
+    UseItems, UseType,
 };
+
+use crate::parse::TextRange;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NameScope {
@@ -209,6 +211,13 @@ pub(crate) fn namespace_body<'a>(namespace: &'a Namespace<'a>) -> &'a [Statement
 /// 変数の名前（`$` は付けない）。
 pub(crate) fn variable_name(variable: &DirectVariable) -> String {
     text(variable.name.strip_prefix(b"$").unwrap_or(variable.name))
+}
+
+/// 文字列の中身と、その始まる位置。`\` などで綴りが値と違うものは除く。
+pub(crate) fn string_content(string: &LiteralString) -> Option<(String, usize)> {
+    let raw = string.raw.get(1..string.raw.len().checked_sub(1)?)?;
+    let start = TextRange::of(string).start as usize + 1;
+    (string.value? == raw).then(|| (text(raw), start))
 }
 
 pub(crate) fn text(bytes: &[u8]) -> String {

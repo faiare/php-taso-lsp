@@ -63,7 +63,7 @@ const STACK: usize = 256 << 20;
 const RESPONDERS: usize = 2;
 
 /// 打つと補完を始める文字。名前の文字は、相手が自分で始める。
-const COMPLETION_TRIGGERS: [&str; 5] = [">", ":", "$", "\\", "@"];
+const COMPLETION_TRIGGERS: [&str; 9] = [">", ":", "$", "\\", "@", "'", "\"", ".", "-"];
 
 /// 診断を尋ね直すように頼む要求の番号。
 const REFRESHING: &str = "php-taso-lsp/refreshing";
