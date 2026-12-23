@@ -5,14 +5,44 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
-use mago_syntax::cst::{ArrayElement, Expression, Variable};
+use mago_syntax::cst::{ArrayElement, Expression, ForeachTarget, Variable};
 
 use super::Analyzer;
-use super::expression::known_union;
+use super::callable::referenced;
 use crate::names::variable_name;
 use crate::types::{ArrayKey, Type};
 
 impl Analyzer<'_> {
+    /// `foreach ($array as &$value)` の後の配列。要素は、`$value` に入れた値に変わっていることがある。
+    pub(super) fn finish_references(
+        &mut self,
+        array: &Expression,
+        target: &ForeachTarget,
+        before: &Type,
+    ) {
+        let value = match target {
+            ForeachTarget::Value(target) => target.value,
+            ForeachTarget::KeyValue(target) => target.value,
+        };
+        let Some(value) = referenced(value) else {
+            return;
+        };
+        let after = match value {
+            Expression::Variable(Variable::Direct(value)) => {
+                self.scope.value(&variable_name(value))
+            }
+            _ => Type::Missing,
+        };
+        if before.is_array() {
+            let values = [before.value_type(), after].map(|t| t.generalize());
+            let changed = Type::Array {
+                key: Some(Box::new(before.key_type().generalize())),
+                value: Box::new(Type::known_union(values)),
+            };
+            self.assign(array, changed);
+        }
+    }
+
     pub(super) fn assign_item(&mut self, target: &Expression, change: impl FnOnce(&Type) -> Type) {
         let array = match self.expression(target) {
             // 未定義の変数と null は、代入すると配列になる。
@@ -92,6 +122,9 @@ impl Analyzer<'_> {
                 }
                 ArrayElement::Value(element) => {
                     let value = self.expression(element.value);
+                    if let Some(source) = referenced(element.value) {
+                        self.share_reference(source);
+                    }
                     items.push(value);
                 }
                 ArrayElement::Variadic(element) => {
@@ -116,12 +149,12 @@ impl Analyzer<'_> {
             return literal;
         }
         if literal != Type::ArrayLiteral([].into()) {
-            unknown_keys.push(literal.key_type());
-            unknown_values.push(literal.value_type());
+            unknown_keys.push(literal.key_type().generalize());
+            unknown_values.push(literal.value_type().generalize());
         }
         Type::Array {
-            key: Some(Box::new(known_union(unknown_keys))),
-            value: Box::new(known_union(unknown_values)),
+            key: Some(Box::new(Type::known_union(unknown_keys))),
+            value: Box::new(Type::known_union(unknown_values)),
         }
     }
 }
