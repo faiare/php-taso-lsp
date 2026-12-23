@@ -23,6 +23,11 @@ if grep -qaF -e "$HOME/" -e "$PWD/" "$built"; then
   exit 1
 fi
 
+if [ "$target" = aarch64-apple-darwin ]; then
+  # arm64 の Mac は、署名（リンカーの付ける ad-hoc のもの）のない実行ファイルを動かさない。
+  codesign --verify --strict "$built"
+fi
+
 directory="target/bundle/$name"
 rm -rf "$directory"
 mkdir -p "$directory"
