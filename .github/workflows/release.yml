@@ -1,0 +1,57 @@
+name: Release
+
+# `v0.1.0` のようなタグで、リリースの下書きを作る。公開は、中身を確かめてから手で行う。
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the tag with Cargo.toml
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          test "$GITHUB_REF_NAME" = "v$version"
+
+  check:
+    needs: version
+    uses: ./.github/workflows/check.yml
+
+  draft:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      # どの workflow が作ったものかの証明を残す。
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bundle-*
+          merge-multiple: true
+          path: bundles
+      - name: Write checksums
+        working-directory: bundles
+        run: |
+          files=(*.tar.gz)
+          test "${#files[@]}" -eq 4
+          sha256sum -- "${files[@]}" | tee SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: bundles/*.tar.gz
+      - name: Create a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" bundles/* --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
