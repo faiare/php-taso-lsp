@@ -332,9 +332,10 @@ impl Index {
     ///
     /// PHP の標準の宣言はソースがないので、ファイルを `None` として最後に返す。
     pub fn classes(&self, name: &str) -> impl Iterator<Item = (Option<&Path>, &Class)> {
-        let key = name.to_ascii_lowercase();
-        let php = self.php.classes.get(key.as_str());
-        self.locate(&self.classes, &key)
+        let (php, found) = with_lowercase(name, |key| {
+            (self.php.classes.get(key), self.locate(&self.classes, key))
+        });
+        found
             .map(|(path, summary, at)| (Some(path), &summary.classes[at]))
             .chain(php.map(|at| (None, &self.php.summary.classes[*at])))
     }
@@ -369,6 +370,19 @@ impl Index {
             Some((&**path, &**summary, location.position))
         })
     }
+}
+
+/// 小文字にした `name` を渡す。検索のたびに呼ぶので、長くなければメモリを確保しない。
+fn with_lowercase<T>(name: &str, search: impl FnOnce(&str) -> T) -> T {
+    let mut buffer = [0; 128];
+    if let Some(key) = buffer.get_mut(..name.len()) {
+        key.copy_from_slice(name.as_bytes());
+        key.make_ascii_lowercase();
+        if let Ok(key) = str::from_utf8(key) {
+            return search(key);
+        }
+    }
+    search(&name.to_ascii_lowercase())
 }
 
 /// 名前空間だけ、大文字と小文字を区別しない。

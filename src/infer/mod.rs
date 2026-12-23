@@ -41,7 +41,7 @@ pub use observer::{Observer, Symbol};
 use outcome::Outcome;
 
 /// 変数の名前（`$` は付けない）から型。`$this` のプロパティの、分かっている型も入れる（[`narrow`]）。
-type Env = HashMap<String, Type>;
+type Env = HashMap<Arc<str>, Type>;
 
 /// 1 つの関数の中の変数。
 #[derive(Clone, Default)]
@@ -193,7 +193,9 @@ impl Analyzer<'_> {
                 let is_assigned =
                     target.is_some_and(|(target, assigned)| assigned && target == name);
                 if !is_assigned {
-                    self.scope.types.insert(name.clone(), r#type.clone());
+                    self.scope
+                        .types
+                        .insert(name.as_str().into(), r#type.clone());
                 }
                 documented.push((name, r#type));
             }
@@ -365,7 +367,7 @@ impl Analyzer<'_> {
                     let name = variable_name(variable);
                     // 前の呼び出しで変わっていることがあるので、初期値そのものとはみなさない。
                     let r#type = self.documented_or(&name, initial.generalize());
-                    self.scope.types.insert(name, r#type);
+                    self.scope.types.insert(name.into(), r#type);
                 }
             }
             Statement::Unset(unset) => {
@@ -825,7 +827,7 @@ impl Analyzer<'_> {
         if let Some(written) = self.scope.written.get_mut(&name) {
             written.push(r#type.clone());
         }
-        self.scope.types.insert(name, r#type);
+        self.scope.types.insert(name.into(), r#type);
     }
 }
 

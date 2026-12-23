@@ -223,7 +223,7 @@ impl Analyzer<'_> {
         // ループの中では、後ろで入れた値が残っていることがある。
         self.loops == 0
             && !scope.has_unknown_names
-            && !scope.types.contains_key(&name)
+            && !scope.types.contains_key(&*name)
             && !scope.shared.contains_key(&name)
             && !scope.written.contains_key(&name)
             && name != "this"
@@ -600,7 +600,7 @@ fn literal_type(literal: &Literal) -> Type {
                 .raw
                 .get(1..string.raw.len().saturating_sub(1))
                 .unwrap_or_default();
-            Type::string(&text(string.value.unwrap_or(raw)))
+            Type::string(&String::from_utf8_lossy(string.value.unwrap_or(raw)))
         }
         Literal::Integer(integer) => match integer.value.map(i64::try_from) {
             Some(Ok(value)) => {
