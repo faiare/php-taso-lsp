@@ -7,12 +7,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use mago_syntax::cst::{
-    Argument, ArgumentList, AssignmentOperator, Call, ClassLikeMemberSelector, Expression,
+    Access, Argument, ArgumentList, AssignmentOperator, Call, ClassLikeMemberSelector, Expression,
     ForeachTarget, FunctionLikeParameterList, Node, Program, Statement, Variable,
 };
 
 use crate::hint::parameter_type;
 use crate::names::{NameScope, namespace_body, text, variable_name};
+
+const USE_RESOURCE: &str = "Illuminate\\Database\\Eloquent\\Attributes\\UseResource";
 
 /// `new PostResource($post)`・`PostResource::make($post)`・`PostResource::collection($posts)`。
 #[derive(Debug, PartialEq)]
@@ -56,6 +58,29 @@ pub fn collect(program: &Program) -> Vec<Passed> {
             Node::Instantiation(new) => {
                 let first = new.argument_list.as_ref().and_then(first);
                 found.extend(scope.passed(new.class, false, first));
+            }
+            // `#[UseResource(PostResource::class)] class Post` は、`new PostResource($post)` と同じ。
+            Node::Class(class) => {
+                let attributes = class
+                    .attribute_lists
+                    .iter()
+                    .flat_map(|l| l.attributes.iter());
+                let mut named = attributes.filter(|a| scope.names.class(&a.name) == USE_RESOURCE);
+                found.extend(named.next().and_then(|attribute| {
+                    let list = attribute.argument_list.as_ref()?;
+                    let resource = list.arguments.iter().next()?.value()?;
+                    let Expression::Access(Access::ClassConstant(resource)) = resource else {
+                        return None;
+                    };
+                    Some(Passed {
+                        resource: scope.named(resource.class)?,
+                        many: false,
+                        value: Value {
+                            class: scope.class.clone()?,
+                            methods: Vec::new(),
+                        },
+                    })
+                }));
             }
             Node::StaticMethodCall(call) => {
                 if let ClassLikeMemberSelector::Identifier(name) = &call.method {

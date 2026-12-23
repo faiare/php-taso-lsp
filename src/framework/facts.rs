@@ -40,8 +40,6 @@ pub struct ClassFacts {
     pub builder: Option<Arc<str>>,
     /// `#[CollectedBy]` か `$collectionClass`。
     pub collection: Option<Arc<str>>,
-    /// `#[UseResource]`。
-    pub resource: Option<Arc<str>>,
     pub entity: Option<Entity>,
     /// `ServiceEntityRepository` のコンストラクターに渡す、扱うエンティティ。
     pub managed: Option<Arc<str>>,
@@ -138,7 +136,6 @@ pub fn of_class<'a>(
         match &*name {
             "UseEloquentBuilder" => reader.facts.builder = value,
             "CollectedBy" => reader.facts.collection = value,
-            "UseResource" => reader.facts.resource = value,
             _ => {}
         }
     }

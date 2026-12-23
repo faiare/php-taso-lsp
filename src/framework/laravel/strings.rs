@@ -255,6 +255,10 @@ impl Laravel<'_> {
             }
             return;
         }
+        // ほとんどの呼び出しは名前を受け取らないので、相手を調べる前に除く。
+        if !takes_names(name) {
+            return;
+        }
         let model = self.receiving(receiver);
         let is_model = is_in(ELOQUENT) || is_in(CONDITIONAL);
         let relations: &[(&str, At)] = match owner {
@@ -613,6 +617,17 @@ impl Laravel<'_> {
             }
         }
     }
+}
+
+fn takes_names(method: &str) -> bool {
+    let is_in = |table: &[(&str, At)]| table.iter().any(|(name, _)| *name == method);
+    is_in(&TAKES_RELATIONS)
+        || is_in(&FACTORY_RELATIONS)
+        || is_in(&READS)
+        || method == "setattribute"
+        || [&READS_ITEMS[..], &READS_ROWS, &WRITES]
+            .iter()
+            .any(|table| table.contains(&method))
 }
 
 fn symbol(method: &Found<Function>) -> Symbol {

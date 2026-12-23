@@ -51,7 +51,7 @@ impl<'a> Laravel<'a> {
 
     fn find_wrapped(&self, class: &str) -> Option<Arc<str>> {
         let documented = self.documented(class);
-        let mut passed = self.passed(class).into_iter();
+        let mut passed = self.index.passed_to(class).filter_map(|p| self.given(p));
         // 書いた人が決めたものを優先し、渡す値は、それに反しないかだけを見る。
         let (first, is_documented) = match documented.split_first() {
             Some((first, rest)) => {
@@ -98,27 +98,6 @@ impl<'a> Laravel<'a> {
             Some(self.index.class(r#type.class_name()?)?.name.clone())
         });
         classes.collect()
-    }
-
-    /// リソースを作る所に渡しているもの。型の分からない所は、数えない。
-    fn passed(&self, class: &str) -> Vec<Arc<str>> {
-        let short = class.rsplit('\\').next().unwrap_or(class);
-        let files = self.index.files_with(short);
-        let mut found = Vec::new();
-        for file in files.filter_map(|path| self.index.file(path)) {
-            if let Some(facts) = &file.framework {
-                let passed = facts.passed.iter();
-                let passed = passed.filter(|passed| passed.resource.eq_ignore_ascii_case(class));
-                found.extend(passed.filter_map(|passed| self.given(passed)));
-            }
-            let chosen = file.classes.iter().filter(|model| {
-                let facts = model.framework.as_ref();
-                let resource = facts.and_then(|facts| facts.resource.as_ref());
-                resource.is_some_and(|resource| resource.eq_ignore_ascii_case(class))
-            });
-            found.extend(chosen.map(|model| model.name.clone()));
-        }
-        found
     }
 
     /// 渡した値（並びなら、その要素）のクラス。
