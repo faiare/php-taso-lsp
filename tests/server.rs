@@ -942,6 +942,13 @@ fn arguments_given_by_the_framework_are_not_shown() {
         "App\\Models\\Draft::scopeTitled(string $words): void"
     );
     assert_eq!(shown["parameters"], json!([{"label": "string $words"}]));
+
+    let list = client.request("textDocument/completion", &at(&path, line, column - 1));
+    let items = list["items"].as_array().unwrap();
+    let scope = items.iter().find(|item| item["label"] == "titled").unwrap();
+    assert_eq!(scope["detail"], shown["label"]);
+    let resolved = client.request("completionItem/resolve", scope);
+    assert_eq!(resolved["detail"], shown["label"]);
 }
 
 #[test]

@@ -76,6 +76,8 @@ pub struct Item {
     pub import: Option<Edit>,
     /// 指すもの。
     pub symbol: Option<Symbol>,
+    /// [`Signature::supplied`] と同じ。
+    pub supplied: usize,
 }
 
 impl Item {
@@ -87,6 +89,7 @@ impl Item {
             text: label.to_owned(),
             import: None,
             symbol: None,
+            supplied: 0,
         }
     }
 }
