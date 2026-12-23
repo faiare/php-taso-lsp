@@ -56,6 +56,18 @@ pub(super) fn settle(
     narrow(declared, documented, fits).unwrap_or_else(|| declared.clone())
 }
 
+/// `documented` が、`declared` のすべての要素について、当てはまるものだけを書いているか。
+pub(super) fn covers(
+    declared: &Type,
+    documented: &Type,
+    fits: &impl Fn(&str, &str) -> bool,
+) -> bool {
+    let (declared, documented) = (members(declared), members(documented));
+    let is_written = |t: &&Type| documented.iter().any(|d| accepts(t, d, fits));
+    let is_allowed = |d: &&Type| declared.iter().any(|t| accepts(t, d, fits));
+    declared.iter().all(is_written) && documented.iter().all(is_allowed)
+}
+
 /// 合併の要素。合併でなければ、それ自身だけ。
 fn members(r#type: &Type) -> Vec<&Type> {
     match r#type {

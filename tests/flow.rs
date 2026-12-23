@@ -1262,6 +1262,28 @@ fn templates_only_refine_the_declared_types() {
     );
 }
 
+/// 枝が型宣言のすべての場合を書いていれば、決まった枝だけを答える。書き落としがあれば、型宣言を残す。
+#[test]
+fn decided_conditions_narrow_a_declared_union() {
+    check_collections(
+        "/** @return ($value is null ? Model : string) */
+        function whole($value = null): Model|string {}
+        /** @return ($value is null ? Model : string) */
+        function partial($value = null): Model|string|null {}
+        /** @return ($value is null ? Model : int) */
+        function other($value = null): Model|string {}
+        show(whole(), whole(1), whole($unknown));
+        show(partial(), other(1));",
+        &[
+            "Model",
+            "string",
+            "Model|string",
+            "Model|string|null",
+            "Model|string",
+        ],
+    );
+}
+
 /// Phpactor は、確かめられない条件を偽とする。どちらかに決まらなければ、両方を答える。
 #[test]
 fn conditional_types_follow_the_arguments() {

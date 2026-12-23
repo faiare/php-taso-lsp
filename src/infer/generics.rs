@@ -295,9 +295,12 @@ impl<'a> Analyzer<'a> {
         context.inferred = Some(evaluated.inferred);
         context.parameters = signature.parameters;
         context.passed = evaluated.passed.into();
-        let returned = self
-            .index
-            .settle(context.resolve(returned), declared.as_ref());
+        let declared = declared.as_ref().filter(|declared| {
+            let branches = branches(returned).into_iter().map(|t| context.resolve(t));
+            !matches!(returned, Type::Conditional(_))
+                || !self.index.covers(&Type::union(branches), declared)
+        });
+        let returned = self.index.settle(context.resolve(returned), declared);
         (evaluated.types, returned)
     }
 
@@ -768,6 +771,17 @@ fn members(r#type: &Type) -> Vec<&Type> {
     match r#type {
         Type::Union(types) => types.iter().flat_map(members).collect(),
         Type::Nullable(inner) => std::iter::once(&Type::Null).chain(members(inner)).collect(),
+        other => vec![other],
+    }
+}
+
+/// 条件つきの型の、すべての枝。
+fn branches(r#type: &Type) -> Vec<&Type> {
+    match r#type {
+        Type::Conditional(conditional) => {
+            let either = [&conditional.then, &conditional.otherwise];
+            either.into_iter().flat_map(branches).collect()
+        }
         other => vec![other],
     }
 }
