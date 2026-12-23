@@ -1596,6 +1596,42 @@ new Base;
     assert_eq!(client.hover(&path, place(text, "Mark $x")), "class N\\Mark");
 }
 
+#[test]
+fn names_in_attributes_are_answered() {
+    let text = "<?php
+namespace N;
+class Requirement { const ID = '[0-9]+'; }
+#[\\Attribute]
+class Route { function __construct(string $path, array $requirements = []) {} }
+class Page {
+    const HOME = '/';
+    #[Route(self::HOME . '{id}', requirements: ['id' => Requirement::ID])]
+    function show() { return Requirement::ID; }
+}
+";
+    let root = project("attributes", &[("a.php", text)]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    for (needle, line) in [
+        ("HOME .", 6),
+        ("self::HOME", 5),
+        ("ID])", 2),
+        ("Requirement::ID]", 2),
+    ] {
+        let found = client.defined(&path, place(text, needle));
+        assert_eq!(found, [("a.php".to_owned(), line)], "{needle}");
+    }
+    let constant = place(text, "ID])");
+    assert_eq!(client.hover(&path, constant), "N\\Requirement::ID: string");
+    let used = client.references(&path, constant, false);
+    assert_eq!(used.len(), 2, "{used:?}");
+    let (line, column) = constant;
+    let highlights = client.request("textDocument/documentHighlight", &at(&path, line, column));
+    assert_eq!(highlights.as_array().unwrap().len(), 3);
+    let renamed = client.rename(&path, constant, "NUMBER");
+    assert_eq!(renamed.to_string().matches("NUMBER").count(), 3);
+}
+
 /// 検索に時間のかかるプロジェクト。どのファイルも `A::run` を 1 回使う。
 fn heavy(name: &str, files: usize) -> PathBuf {
     let body = "$a = [1, 2, 3]; foreach ($a as $b) { $c = $b + 1; if ($c) { $a[] = $c; } }\n";

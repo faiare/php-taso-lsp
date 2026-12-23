@@ -217,3 +217,30 @@ fn nothing_is_offered_for_an_unknown_owner() {
         checks.equal(source, complete_with(source, &others).1.items, []);
     }
 }
+
+#[test]
+fn members_of_expressions_in_attributes() {
+    let declared = "#[Attribute] class Mark { function __construct($m = 0) {} }
+        enum E: string { case One = 'one'; } class K { public $foo; }";
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "#[Mark(self::<>)] class A { private const X = 1; }",
+            &["X", "class"],
+        ),
+        (
+            "class A { private const X = 1; #[Mark(static::<>)] function f() {} }",
+            &["X", "class"],
+        ),
+        (
+            "class P { const X = 1; } #[Mark(parent::<>)] class A extends P {}",
+            &["X"],
+        ),
+        ("#[Mark(m: E::One->v<>)] class A {}", &["value"]),
+        ("function f(#[Mark((new K)-><>)] $a) {}", &["foo"]),
+    ];
+    let mut checks = Checks::default();
+    for (source, expected) in cases {
+        let source = format!("<?php {declared} {source}");
+        checks.equal(&source, labels(&source), *expected);
+    }
+}

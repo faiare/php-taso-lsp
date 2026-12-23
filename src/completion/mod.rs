@@ -232,7 +232,7 @@ impl Request<'_> {
 
     fn static_members(&self, left: &Left, prefix: &str) -> Vec<Item> {
         let from = self.frames.class();
-        // 名前だけで決まるものは、評価しない。属性の中の式は、評価しても分からない。
+        // 名前だけで決まるものは、評価しない。
         let owner = match (left, &from) {
             (Left::Named(name), _) => self.named(name),
             (Left::Own, Some(class)) => Type::class(class),
@@ -242,6 +242,11 @@ impl Request<'_> {
             Access::Parent
         } else {
             Access::Class
+        };
+        // クラスに付けた属性の中は、クラスの本体の外だが、`self` の非公開のメンバーも使える。
+        let from = match left {
+            Left::Own => owner.class_name().map(|class| class.to_string()),
+            _ => from,
         };
         members(self.index, &owner, access, from.as_deref(), prefix)
     }
