@@ -7,6 +7,7 @@ mod arguments;
 mod context;
 mod imports;
 mod members;
+mod mismatch;
 mod project;
 mod syntax;
 mod variables;
@@ -17,12 +18,13 @@ use foldhash::HashSet;
 use mago_syntax::cst::Program;
 
 use crate::index::{Index, MemberKind};
-use crate::infer::{Absent, Observer, Received, Symbol, analyze};
+use crate::infer::{Absent, Observer, Received, Symbol, analyze, analyze_checked};
 use crate::names::text;
 use crate::parse::TextRange;
 use crate::stubs;
 use crate::types::Type;
 use context::Context;
+use mismatch::Mismatches;
 pub use project::{is_checked, is_complete};
 
 /// ファイルの内容。読めなければ `None`。
@@ -47,6 +49,7 @@ pub enum Kind {
     UndefinedClassConstant,
     UndefinedVariable,
     MissingArgument,
+    ArgumentType,
     UnusedImport,
 }
 
@@ -65,7 +68,7 @@ pub fn diagnose(
         // 書きかけの所の後では、名前も使い方も読み違えていることがある。
         return syntax::first_error(program).into_iter().collect();
     }
-    let mut missing = Missing::default();
+    let mut missing = Missing::new(program, index);
     analyze(program, index, &mut missing);
     let mut found = missing.certain(program, index, read, knows_every_name);
     let undefined = variables::undefined(program, &missing.by_value()).into_iter();
@@ -83,8 +86,7 @@ pub fn diagnose(
 }
 
 /// 推論が、見つからないと知らせたもの。
-#[derive(Default)]
-struct Missing {
+struct Missing<'a> {
     names: Vec<(TextRange, Wanted)>,
     /// 指すものの分かった名前の始まり。同じ所を、違う型で 2 度評価することがある。
     known: Vec<u32>,
@@ -93,6 +95,7 @@ struct Missing {
     /// 値で渡す引数と、参照で渡す引数の始まり。
     values: HashSet<u32>,
     references: HashSet<u32>,
+    mismatches: Mismatches<'a>,
 }
 
 struct Call {
@@ -114,7 +117,7 @@ enum Wanted {
     },
 }
 
-impl Observer for Missing {
+impl Observer for Missing<'_> {
     fn reference(&mut self, range: TextRange, symbol: Option<&Symbol>) {
         if !matches!(symbol, None | Some(Symbol::Variable(_))) {
             self.known.push(range.start);
@@ -122,9 +125,10 @@ impl Observer for Missing {
     }
 
     fn received(&mut self, received: Received) {
-        for (argument, is_reference) in arguments::passed(&received) {
+        self.mismatches.received(received);
+        for (argument, parameter) in arguments::pairs(&received) {
             let start = TextRange::of(argument.value()).start;
-            if is_reference {
+            if parameter.is_some_and(|parameter| parameter.by_reference) {
                 self.references.insert(start);
             } else {
                 self.values.insert(start);
@@ -155,21 +159,50 @@ impl Observer for Missing {
     }
 }
 
-impl Missing {
+impl<'a> Missing<'a> {
+    fn new(program: &Program, index: &'a Index) -> Self {
+        Self {
+            names: Vec::new(),
+            known: Vec::new(),
+            calls: Vec::new(),
+            values: HashSet::default(),
+            references: HashSet::default(),
+            mismatches: Mismatches::new(program, index),
+        }
+    }
+
     fn by_value(&self) -> HashSet<u32> {
         self.values.difference(&self.references).copied().collect()
     }
 
-    /// 必ず引数が足りない呼び出し。
-    fn calls(&self, context: &Context, index: &Index) -> Vec<Diagnostic> {
+    /// 必ず引数が足りない呼び出しと、必ず拒まれる引数。
+    fn calls(&self, program: &Program, context: &Context, index: &Index) -> Vec<Diagnostic> {
         if context.checks_functions || context.checks_members || context.checks_version {
             // 入れた版に合わせて、渡す引数を変えていることがある。
             return Vec::new();
         }
         let certain = self.calls.iter().filter(|call| {
             !context.is_uncertain(call.range)
+                // 標準の宣言は、省ける引数を省けないと書いているものがある。
+                && !arguments::is_builtin(index, &call.called)
                 && arguments::is_certain(index, &call.called, call.is_exact)
         });
+        let suspects = self.mismatches.found.iter().filter(|found| {
+            !context.is_uncertain(found.call)
+                && !context.is_unstable(found.range)
+                // 入れた版に合わせて、渡すものを変えていることがある。
+                && !found.classes().any(|class| context.excuses(class))
+                && arguments::is_certain(index, &found.called, found.is_exact)
+        });
+        let suspects: HashSet<TextRange> = suspects.map(|found| found.range).collect();
+        let mut rejected = Vec::new();
+        if !suspects.is_empty() {
+            // docblock は、実際の値と違うことがある。使わずに推論しても拒まれるものだけを残す。
+            let mut proof = Mismatches::new(program, index);
+            analyze_checked(program, index, &mut proof);
+            rejected = proof.found;
+            rejected.retain(|found| suspects.contains(&found.range));
+        }
         let found = certain.map(|call| Diagnostic {
             range: call.range,
             kind: Kind::MissingArgument,
@@ -178,7 +211,9 @@ impl Missing {
                 call.called, call.argument
             ),
         });
-        found.collect()
+        found
+            .chain(rejected.iter().map(mismatch::Mismatch::diagnostic))
+            .collect()
     }
 
     /// 本当にないと言い切れるもの。
@@ -231,9 +266,9 @@ impl Missing {
                 message,
             });
         }
-        if !self.calls.is_empty() {
+        if !self.calls.is_empty() || !self.mismatches.found.is_empty() {
             let context = context.get_or_insert_with(|| Context::of(program));
-            found.extend(self.calls(context, index));
+            found.extend(self.calls(program, context, index));
         }
         found
     }

@@ -71,12 +71,13 @@ impl<'a> Analyzer<'a> {
                 self.refer_to_function(name, &member);
                 let list = &call.argument_list;
                 if let Some(made) = self.framework.returned(member.symbol.as_ref(), &arguments) {
-                    returned = made;
+                    returned = self.unchecked(made);
                 }
+                self.receive(TextRange::of(name), (list, &arguments), &member, true);
                 let mut assertions = self.asserted(&member, None, list, &arguments);
                 let arguments = self.argument_types(list, arguments);
                 let mut reference = None;
-                if let Some(name) = &builtin
+                if let Some(name) = builtin.as_ref().filter(|_| !self.checked)
                     && let Some(arguments) = Arguments::new(list, &arguments, member.parameters())
                 {
                     if let Some(known) = self.builtin_return(name, &arguments) {
@@ -85,7 +86,6 @@ impl<'a> Analyzer<'a> {
                     reference = self.builtin_reference(name, &arguments);
                     assertions.extend(self.builtin_assertion(name, &arguments));
                 }
-                self.receive(TextRange::of(name), list, &member, true);
                 self.pass_references(list, &member, reference.as_ref());
                 return (returned, assertions);
             }
@@ -110,14 +110,19 @@ impl<'a> Analyzer<'a> {
             .report(self.observer);
         let (arguments, returned) = self.apply(list, &member);
         let made = self.framework.returned(called, &arguments);
-        let returned = made.unwrap_or(returned);
+        let returned = made.map_or(returned, |made| self.unchecked(made));
         let (selector, is_exact) = match call {
             Call::StaticMethod(call) => (&call.method, is_named(call.class)),
             Call::Method(call) => (&call.method, false),
             Call::NullSafeMethod(call) => (&call.method, false),
             Call::Function(_) => return (returned, Vec::new()),
         };
-        self.receive(TextRange::of(selector), list, &member, is_exact);
+        self.receive(
+            TextRange::of(selector),
+            (list, &arguments),
+            &member,
+            is_exact,
+        );
         self.pass_references(list, &member, None);
         if let Some(object) = null_safe_object {
             // 呼ばれないことがあるので、何も確かめたことにならない。
@@ -131,11 +136,18 @@ impl<'a> Analyzer<'a> {
         (returned, assertions)
     }
 
-    fn receive(&mut self, range: TextRange, list: &ArgumentList, member: &Member, is_exact: bool) {
+    fn receive(
+        &mut self,
+        range: TextRange,
+        (list, types): (&ArgumentList, &[Type]),
+        member: &Member,
+        is_exact: bool,
+    ) {
         if let (Some(called), Some(signature)) = (&member.symbol, &member.signature) {
             self.observer.received(Received {
                 range,
                 arguments: list.arguments.as_slice(),
+                types,
                 called,
                 parameters: signature.parameters(),
                 is_exact,
@@ -200,9 +212,14 @@ impl<'a> Analyzer<'a> {
     pub(super) fn find_function(&self, name: &str) -> Option<Member<'a>> {
         let function = self.index.function(name)?;
         let symbol = Symbol::Function(function.name.clone());
-        let returned = self.returned(function, &self.index.returned(function), &symbol);
-        let declared = function.documented.as_ref();
-        let declared = declared.and_then(|docs| docs.declared.clone());
+        let (known, declared) = if self.checked {
+            (function.checked().unwrap_or_default(), None)
+        } else {
+            let docs = function.documented.as_ref();
+            let declared = docs.and_then(|docs| docs.declared.clone());
+            (self.index.returned(function), declared)
+        };
+        let returned = self.returned(function, &known, &symbol);
         let (r#type, signature) = self.signature(function, None, returned, declared);
         Some(Member {
             r#type,
@@ -285,10 +302,17 @@ impl<'a> Analyzer<'a> {
                 let declared = || self.found_type(&found, &receiver);
                 return Some(Member {
                     documented: Some(symbol),
-                    ..method.returned.unwrap_or_else(declared).into()
+                    ..self
+                        .unchecked(method.returned.unwrap_or_else(declared))
+                        .into()
                 });
             }
             let (returned, declared) = match method.returned {
+                Some(_) if self.checked => (Type::Missing, None),
+                None if self.checked => {
+                    let known = found.member.checked().unwrap_or_default();
+                    (self.returned(found.member, &known, &symbol), None)
+                }
                 Some(returned) => (returned, None),
                 None => (
                     self.returned(found.member, &found.r#type, &symbol),
@@ -333,10 +357,9 @@ impl<'a> Analyzer<'a> {
                 // `@property` は、書いた人が決めた型。
                 let documented =
                     found.map(|found| self.found_type(&found, &receiver(&found, object)));
+                let r#type = documented.filter(Type::is_defined);
                 return Some(Member {
-                    r#type: documented
-                        .filter(Type::is_defined)
-                        .unwrap_or(property.r#type),
+                    r#type: self.unchecked(r#type.unwrap_or(property.r#type)),
                     signature: None,
                     symbol: property.symbol,
                     documented: symbol,
@@ -345,6 +368,11 @@ impl<'a> Analyzer<'a> {
             let Some(found) = found else {
                 return implicit.map(Member::from);
             };
+            if self.checked {
+                let known = found.member.checked().unwrap_or_default();
+                let known = bound(&found, &known, &receiver(&found, object).object);
+                return Some(implicit.unwrap_or(known).into());
+            }
             let written = || match self.found_type(&found, &receiver(&found, object)) {
                 vague @ (Type::Missing | Type::Mixed) => {
                     self.framework.value(class, name).unwrap_or(vague)
@@ -373,6 +401,11 @@ impl<'a> Analyzer<'a> {
         member.r#type
     }
 
+    /// 実際の値と違うことのある型。確かめられる型だけを使うときは、分からないとする。
+    pub(super) fn unchecked(&self, r#type: Type) -> Type {
+        if self.checked { Type::Missing } else { r#type }
+    }
+
     /// 見つけたメンバーを `receiver` から使ったときの型。
     fn found_type<T>(&self, found: &Found<'a, T>, receiver: &Receiver<'a>) -> Type {
         let written = bound(found, &found.r#type, &receiver.object);
@@ -382,6 +415,9 @@ impl<'a> Analyzer<'a> {
     /// `object` のプロパティ `name` の、宣言された型。
     pub(super) fn declared_property(&self, object: &Type, name: &str) -> Option<Type> {
         let found = self.index.property(object.class_name()?, name)?;
+        if self.checked {
+            return found.member.checked();
+        }
         Some(self.found_type(&found, &receiver(&found, object)))
     }
 
@@ -478,7 +514,7 @@ impl<'a> Analyzer<'a> {
                     let r#type = if exact {
                         self.class_constant(found.member, found.user)
                     } else {
-                        found.member.r#type.clone()
+                        self.unchecked(found.member.r#type.clone())
                     };
                     Some(Member {
                         r#type: bound(&found, &r#type, &receiver(&found, object).object),

@@ -563,3 +563,115 @@ fn calls_that_may_have_enough_arguments_are_left_alone() {
     silent("function f($a) {} function g($a) {} if (function_exists('f')) { g(); }");
     silent("function f($a) {} if (version_compare('1', '2', '>=')) { f(1); } else { f(); }");
 }
+
+#[test]
+fn arguments_that_are_always_refused_are_reported() {
+    use Kind::ArgumentType as Refused;
+    check(
+        "interface I {} final class A {} class B {} class C extends B {} enum E { case X; }
+        function n(int $a, ?string $b = null, int|array ...$c) {}
+        function o(B $b, ?I $i = null) {}
+        n('a'); n([]); n(1, []); n(1, null, 2, [], new B); n(null); n(new A); n(b: 'x', a: 'y');
+        o(1); o(new A); o(new B, new A); o(E::X); o(new C, E::X); o('B');",
+        &[
+            (Refused, "'a'"),
+            (Refused, "[]"),
+            (Refused, "[]"),
+            (Refused, "new B"),
+            (Refused, "null"),
+            (Refused, "new A"),
+            (Refused, "'y'"),
+            (Refused, "1"),
+            (Refused, "new A"),
+            (Refused, "new A"),
+            (Refused, "E::X"),
+            (Refused, "E::X"),
+            (Refused, "'B'"),
+        ],
+    );
+    // 変数・プロパティ・戻り値・引数を通しても、型宣言と値だけから言える。
+    check(
+        "class A { private array $p = []; function __construct(private string $s) {}
+            private function l(): array { return []; }
+            /** @param list<int> $x */
+            function m(array $x, string $y): void {
+                $v = 'word'; $this->t($v); $this->t($x); $this->t($this->p); $this->t($this->l());
+                $this->l2($y); strlen($x); count($y); $this->t($y);
+            }
+            private function t(int $n): void {} private function l2(array $l): void {} }",
+        &[
+            (Refused, "$v"),
+            (Refused, "$x"),
+            (Refused, "$this->p"),
+            (Refused, "$this->l()"),
+            (Refused, "$y"),
+            (Refused, "$x"),
+            (Refused, "$y"),
+        ],
+    );
+    message(
+        "function f(int $a) {} f([1]);",
+        "`f` の引数 `$a` は `int` なので、`array<int,int>` は渡せません",
+    );
+}
+
+#[test]
+fn strict_files_refuse_other_scalars() {
+    let code = "function s(string $a) {} function i(int $a) {} function d(float $a) {}
+        s(1); i('1'); i(1.5); d(1); s('a'); i(true);";
+    silent(code);
+
+    check(
+        &format!("declare(strict_types=1); {code}"),
+        &[
+            (Kind::ArgumentType, "1"),
+            (Kind::ArgumentType, "'1'"),
+            (Kind::ArgumentType, "1.5"),
+            (Kind::ArgumentType, "true"),
+        ],
+    );
+}
+
+#[test]
+fn arguments_that_may_be_accepted_are_left_alone() {
+    // 変換される値と、一部だけが合う型。
+    silent(
+        "function i(int $a) {} function s(string $a) {} function f(int|string $x, ?int $y, $z) {
+        i('12'); i(' 1.5'); i(true); s(1); i($x); i($y); i($z); s(new Exception); }",
+    );
+    // docblock は、実際の値と違うことがある。
+    silent(
+        "/** @return string */ function r() { return g(); } /** @param string $a */
+        function f(int $n, $a) { i($a); i(r()); /** @var array $v */ $v = g(); i($v); }
+        function i(int $a) {} function g() { return $GLOBALS['x']; }
+        /** @param array $a */ function d($a) {} d(1); d('a');
+        /** @param string $a */ function m(mixed $a) {} m([]);",
+    );
+    // 子クラスが、インターフェースも実装しているかもしれない。
+    silent("interface I {} class A {} function f(I $i) {} function g(A $a) { f($a); }");
+    // 祖先が分からない。
+    check(
+        "class A extends Gone\\B {} class C {} function f(C $c) {} f(new A);",
+        &[(Kind::UndefinedClass, "B")],
+    );
+    // ループの前の回と、参照で入れた値。
+    silent(
+        "function i(int $a) {} function f(array $l) { $n = null;
+        foreach ($l as $x) { if ($n !== null) { i($n); } $n = 1; }
+        $r = 'a'; g($r); i($r); $h = null; $c = function () use (&$h) { $h = 1; }; $c(); i($h);
+        $k = []; foreach ($l as $x) { $k[] = 'a'; } i($k[0]); }
+        function g(&$a) { $a = 1; }",
+    );
+    // `$this` は、クロージャを結び付けた先のもの。
+    silent(
+        "class A { function m() { return function () { f($this); }; } } class B {} function f(B $b) {}",
+    );
+    // 子クラスは、ほかの型も受け取れる。
+    silent(
+        "class A { function m(int $a) {} } class B extends A { function m(int|array $a) {} }
+        function f(A $a) { $a->m([]); }",
+    );
+    // 標準の関数は、null を警告だけで受け取る。`strtr` は、配列も受け取る。
+    silent("strlen(null); strtr('a', ['a' => 'b']); random_int(PHP_INT_MIN, 0);");
+    silent("function f(?parent $a = null) {} f(new Exception);");
+}

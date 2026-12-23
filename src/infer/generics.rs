@@ -312,7 +312,7 @@ impl<'a> Analyzer<'a> {
         list: &ArgumentList,
         types: &[Type],
     ) -> Vec<Assert> {
-        let Some(signature) = &member.signature else {
+        let Some(signature) = member.signature.as_ref().filter(|_| !self.checked) else {
             return Vec::new();
         };
         let Some(docs) = &signature.function.documented else {
@@ -347,7 +347,7 @@ impl<'a> Analyzer<'a> {
     }
 
     /// `new` の引数を受け取るコンストラクターを知らせる。
-    pub(super) fn receive_new(&mut self, new: &Instantiation, class: &Type) {
+    pub(super) fn receive_new(&mut self, new: &Instantiation, class: &Type, types: &[Type]) {
         let Type::Class { name, .. } = class else {
             return;
         };
@@ -356,6 +356,7 @@ impl<'a> Analyzer<'a> {
             self.observer.received(Received {
                 range: TextRange::of(new.class),
                 arguments: list.map_or(&[], |list| list.arguments.as_slice()),
+                types,
                 called: &Symbol::Method {
                     class: found.owner.name.clone(),
                     name: found.member.name.clone(),
@@ -367,7 +368,13 @@ impl<'a> Analyzer<'a> {
     }
 
     /// `new` で作ったもの。クラスの型引数を、コンストラクターの引数から決める。
-    pub(super) fn constructed(&mut self, class: Type, list: Option<&ArgumentList>) -> Type {
+    ///
+    /// 2 つ目は、引数の型。
+    pub(super) fn constructed(
+        &mut self,
+        class: Type,
+        list: Option<&ArgumentList>,
+    ) -> (Type, Vec<Type>) {
         let index = self.index;
         let declared = match &class {
             Type::Class { name, arguments } if arguments.is_empty() => index.class(name),
@@ -378,10 +385,8 @@ impl<'a> Analyzer<'a> {
             .filter(|_| !templates.is_empty() || list.is_some_and(has_closure))
             .and_then(|class| Some((class, index.method(&class.name, "__construct")?)));
         let Some((declared, constructor)) = constructor else {
-            if let Some(list) = list {
-                self.arguments(list);
-            }
-            return class;
+            let arguments = list.map(|list| self.arguments(list));
+            return (class, arguments.unwrap_or_default());
         };
         let accepted = index.constructor_types(declared, constructor.owner, constructor.member);
         let accepted = accepted.iter().map(|t| {
@@ -394,17 +399,17 @@ impl<'a> Analyzer<'a> {
         let own = index.function_templates(None, constructor.member);
         let all: Vec<_> = templates.iter().chain(own).collect();
         let parameters = &constructor.member.parameters;
-        let mut arguments = self
-            .evaluate_arguments(list, parameters, &accepted, &all)
-            .inferred;
+        let evaluated = self.evaluate_arguments(list, parameters, &accepted, &all);
+        let mut arguments = evaluated.inferred;
         arguments.truncate(templates.len());
         if !arguments.iter().any(Type::is_defined) {
-            return class;
+            return (class, evaluated.types);
         }
-        Type::Class {
+        let made = Type::Class {
             name: declared.name.clone(),
             arguments,
-        }
+        };
+        (made, evaluated.types)
     }
 
     /// 引数を評価し、`accepted`（`parameters` の型）と比べて `templates` の型を決める。
@@ -740,6 +745,8 @@ impl<'a> Analyzer<'a> {
 
     fn iterate(&self, r#type: &Type, depth: usize) -> (Type, Type) {
         match r#type {
+            // 要素は型宣言に書けず、ループで組み立てる配列では、入れたものを追いきれない。
+            _ if self.checked => Default::default(),
             Type::Class { name, arguments } => self.iterate_class(name, arguments, r#type, depth),
             Type::Nullable(inner) => self.iterate(inner, depth),
             Type::Union(types) if types.iter().any(|t| t.class_name().is_some()) => {

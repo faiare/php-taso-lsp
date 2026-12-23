@@ -35,7 +35,11 @@ pub fn hint_type(hint: &Hint, names: &NameScope) -> Type {
     match hint {
         Hint::Identifier(name) => Type::class(&names.class(name)),
         Hint::Parenthesized(inner) => of(inner.hint),
-        Hint::Nullable(inner) => Type::Nullable(Box::new(of(inner.hint))),
+        Hint::Nullable(inner) => match of(inner.hint) {
+            // `?parent`
+            Type::Missing => Type::Missing,
+            inner => Type::Nullable(Box::new(inner)),
+        },
         Hint::Union(_) => {
             // 右の 2 つを先にまとめると、`null` の順が変わる。
             let mut types = Vec::new();
@@ -45,6 +49,9 @@ pub fn hint_type(hint: &Hint, names: &NameScope) -> Type {
                 rest = union.right;
             }
             types.push(of(rest));
+            if !types.iter().all(Type::is_defined) {
+                return Type::Missing;
+            }
             Type::union(types).reduce()
         }
         Hint::Intersection(hint) => Type::intersection([of(hint.left), of(hint.right)]).reduce(),

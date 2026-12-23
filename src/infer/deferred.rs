@@ -180,6 +180,7 @@ impl Analyzer<'_> {
             let mut silent = Silent;
             let mut analyzer = Analyzer {
                 index: self.index,
+                checked: self.checked,
                 framework: self.framework,
                 observer: &mut silent,
                 trivia: self.trivia,
@@ -257,6 +258,7 @@ impl Analyzer<'_> {
         let mut silent = Silent;
         let mut analyzer = Analyzer {
             index: self.index,
+            checked: self.checked,
             framework: self.framework,
             observer: &mut silent,
             trivia: program.trivia.as_slice(),

@@ -594,6 +594,42 @@ impl Type {
         }
     }
 
+    /// PHP が動かすときに確かめる所までに広げた型。docblock でしか書けないことは落とす。
+    ///
+    /// 型宣言にどう書いたかが、これだけからは決まらなければ `None`。
+    #[must_use]
+    pub fn checked(&self) -> Option<Self> {
+        Some(match self {
+            Self::Null
+            | Self::Bool
+            | Self::Int
+            | Self::Float
+            | Self::String
+            | Self::Object
+            | Self::Callable
+            | Self::Iterable
+            | Self::SelfClass
+            | Self::Static => self.clone(),
+            Self::BoolLiteral(_)
+            | Self::IntLiteral { .. }
+            | Self::FloatLiteral(_)
+            | Self::StringLiteral(_) => self.generalize(),
+            Self::ClassString(_) | Self::TemplateClassString(_) => Self::String,
+            Self::Array { .. } | Self::ArrayLiteral(_) => Self::array_of(Self::Missing),
+            Self::Class { name, .. } => Self::class(name),
+            Self::Closure { .. } => Self::class("Closure"),
+            Self::StaticOf(_) => Self::Static,
+            Self::TypedIterable { .. } => Self::Iterable,
+            Self::TypedCallable { .. } => Self::Callable,
+            Self::Nullable(inner) => Self::union([Self::Null, inner.checked()?]),
+            Self::Union(types) => {
+                let types: Option<Vec<_>> = types.iter().map(Self::checked).collect();
+                Self::union(types?)
+            }
+            _ => return None,
+        })
+    }
+
     /// 反復したときの要素の型。
     #[must_use]
     pub fn value_type(&self) -> Self {

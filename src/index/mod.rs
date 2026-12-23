@@ -196,6 +196,8 @@ pub struct Function {
     pub range: TextRange,
     pub parameters: Vec<Parameter>,
     pub returned: Type,
+    /// 戻り値の型宣言が、[`Self::checked`] で分かるか。
+    pub enforced: bool,
     /// ないことが多いので、別に置く。
     pub documented: Option<Box<FunctionDocs>>,
     /// `private` のメソッドか。
@@ -218,8 +220,39 @@ pub struct Parameter {
     pub declared: Option<Box<Type>>,
     /// 既定値の型。リテラルでなければ [`Type::Missing`]。
     pub default: Option<Box<Type>>,
+    /// 型宣言が、[`Self::checked`] で分かるか。
+    pub enforced: bool,
     pub by_reference: bool,
     pub variadic: bool,
+}
+
+impl Function {
+    /// PHP が守らせる戻り値の型。docblock だけに書かれたものは含まない。
+    #[must_use]
+    pub fn checked(&self) -> Option<Type> {
+        let docs = self.documented.as_ref();
+        let declared = docs.and_then(|docs| docs.declared.as_ref());
+        self.enforced
+            .then(|| declared.unwrap_or(&self.returned).checked())?
+    }
+}
+
+impl Parameter {
+    /// PHP が確かめる型。docblock だけに書かれたものは含まない。
+    #[must_use]
+    pub fn checked(&self) -> Option<Type> {
+        let declared = self.declared.as_deref().unwrap_or(&self.r#type);
+        self.enforced.then(|| declared.checked())?
+    }
+}
+
+impl Property {
+    /// [`Parameter::checked`] と同じ。
+    #[must_use]
+    pub fn checked(&self) -> Option<Type> {
+        let declared = self.declared.as_deref().unwrap_or(&self.r#type);
+        self.enforced.then(|| declared.checked())?
+    }
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -231,6 +264,8 @@ pub struct Property {
     pub r#type: Type,
     /// [`Parameter::declared`] と同じ。
     pub declared: Option<Box<Type>>,
+    /// 型宣言が、[`Self::checked`] で分かるか。
+    pub enforced: bool,
     pub private: bool,
     pub protected: bool,
     pub r#static: bool,

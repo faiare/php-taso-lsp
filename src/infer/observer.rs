@@ -99,6 +99,8 @@ pub struct Received<'a> {
     /// 呼んだ名前。`new` では、クラスを書いた所。
     pub range: TextRange,
     pub arguments: &'a [Argument<'a>],
+    /// `arguments` のそれぞれの型。
+    pub types: &'a [Type],
     /// 関数かメソッド。
     pub called: &'a Symbol,
     /// 呼び出しに書く引数。

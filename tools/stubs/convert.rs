@@ -2,7 +2,7 @@
 //!
 //! 版による違いをソースの上で解いてから、プロジェクトのファイルと同じ `summarize` に渡す。
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
@@ -15,7 +15,7 @@ use mago_syntax::cst::{
     Program, Property, Statement, TriviaKind,
 };
 use miniz_oxide::deflate::compress_to_vec;
-use php_taso_lsp::index::{Constant, FileSummary, Index, summarize};
+use php_taso_lsp::index::{Constant, FileSummary, Function, Index, summarize};
 use php_taso_lsp::infer::{Observer, analyze};
 use php_taso_lsp::names::NameScope;
 use php_taso_lsp::parse::{TextRange, parse};
@@ -158,6 +158,7 @@ pub fn convert(root: &Path) -> Converted {
         .constants
         .retain(|constant| seen.insert(constant.name.to_string()));
     evaluate_constants(&mut merged);
+    distrust(&mut merged);
     let summary = postcard::to_allocvec(&merged).unwrap();
     Converted {
         elsewhere: elsewhere(root, &summary),
@@ -221,6 +222,35 @@ fn elsewhere(root: &Path, php: &[u8]) -> Vec<u8> {
     names.into_iter().flat_map(u32::to_le_bytes).collect()
 }
 
+/// 実際の PHP の型と確かめられなかったものを、守られる型としない。
+fn distrust(summary: &mut FileSummary) {
+    let listed = include_str!("unverified.txt").lines();
+    let listed: HashMap<&str, Vec<&str>> = listed
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            Some((fields.next()?, fields.collect()))
+        })
+        .collect();
+    let visit = |name: String, function: &mut Function| {
+        let Some(places) = listed.get(&*name.to_ascii_lowercase()) else {
+            return;
+        };
+        let is_listed = |place: &str| places.contains(&"*") || places.contains(&place);
+        function.enforced &= !is_listed("returned");
+        for (at, parameter) in function.parameters.iter_mut().enumerate() {
+            parameter.enforced &= !is_listed(&at.to_string());
+        }
+    };
+    for function in &mut summary.functions {
+        visit(function.name.to_string(), function);
+    }
+    for class in &mut summary.classes {
+        for method in &mut class.methods {
+            visit(format!("{}::{}", class.name, method.name), method);
+        }
+    }
+}
+
 /// 定数の値の式を、その型に置き換える。
 ///
 /// 書かれた値は、元のデータを作った環境のもの（`PHP_VERSION` など）なので使わない。
@@ -240,6 +270,10 @@ fn evaluate_constants(summary: &mut FileSummary) {
     for constant in &mut summary.constants {
         let expression = format!("\\{}", constant.name);
         evaluate(constant, expression);
+        if *constant.name == *"PHP_INT_MIN" {
+            // 書かれた値は、符号の前の数が整数に収まらないので、式としては小数になる。
+            constant.r#type = Type::Int;
+        }
     }
     for class in &mut summary.classes {
         for constant in &mut class.constants {

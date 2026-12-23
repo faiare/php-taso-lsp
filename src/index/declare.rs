@@ -280,11 +280,14 @@ impl<'a> Collector<'a> {
             range: TextRange::of(name),
             parameters: declared_parameters(parameters, names),
             returned: declared_type(hint.map(|hint| &hint.hint), names),
+            enforced: true,
             documented: None,
             private: false,
             protected: false,
             r#static: false,
         };
+        let hinted = checked(&function);
+        enforce(&mut function, &hinted);
         let Some(docblock) = self.docblock(node) else {
             return function;
         };
@@ -363,6 +366,7 @@ impl<'a> Collector<'a> {
             docs.asserts.shrink_to_fit();
             function.documented = Some(Box::new(docs));
         }
+        enforce(&mut function, &hinted);
         function
     }
 
@@ -475,18 +479,22 @@ impl<'a> Collector<'a> {
                             PropertyItem::Concrete(item) => &item.variable,
                         };
                         let name = variable_name(variable);
+                        let hinted = declared.checked();
                         let (r#type, declared) =
                             variable_type(&declared, docblock.as_ref(), &name, scope);
-                        Property {
+                        let mut property = Property {
                             r#type,
                             declared,
+                            enforced: true,
                             name: name.into(),
                             range: TextRange::of(variable),
                             hooked,
                             private,
                             protected,
                             r#static,
-                        }
+                        };
+                        property.enforced = is_same(property.checked(), hinted.as_ref());
+                        property
                     }));
                 }
                 ClassLikeMember::Method(method) => {
@@ -539,16 +547,19 @@ impl<'a> Collector<'a> {
                 }
                 documented => documented,
             };
-            properties.push(Property {
+            let mut property = Property {
                 r#type,
                 declared: hint,
+                enforced: true,
                 name: declared.name.clone(),
                 range: TextRange::of(&parameter.variable),
                 hooked: parameter.hooks.is_some(),
                 private: parameter.modifiers.iter().any(Modifier::is_private),
                 protected: parameter.modifiers.iter().any(Modifier::is_protected),
                 r#static: false,
-            });
+            };
+            property.enforced = is_same(property.checked(), declared.checked().as_ref());
+            properties.push(property);
         }
     }
 }
@@ -622,6 +633,7 @@ fn declared_parameters(list: &FunctionLikeParameterList, names: &NameScope) -> V
                 .default_value
                 .as_ref()
                 .map(|default| Box::new(literal_type(default.value))),
+            enforced: true,
             by_reference: parameter.is_reference(),
             variadic: parameter.is_variadic(),
         })
@@ -697,6 +709,31 @@ fn declared_narrow(declared: &Type, documented: &Type) -> Option<(Type, Option<T
     let same = narrow(declared, documented, &|_, _| false);
     let is_settled = same.as_ref() == Some(&narrowed);
     Some((narrowed, (!is_settled).then(|| declared.clone())))
+}
+
+/// 引数と戻り値の、PHP が確かめる型。
+fn checked(function: &Function) -> (Vec<Option<Type>>, Option<Type>) {
+    let parameters = function.parameters.iter().map(Parameter::checked);
+    (parameters.collect(), function.checked())
+}
+
+/// docblock で詳しくした後の型から、型宣言の型 `hinted` が分かるかを決める。
+fn enforce(function: &mut Function, hinted: &(Vec<Option<Type>>, Option<Type>)) {
+    for (parameter, hinted) in function.parameters.iter_mut().zip(&hinted.0) {
+        parameter.enforced = is_same(parameter.checked(), hinted.as_ref());
+    }
+    function.enforced = is_same(function.checked(), hinted.1.as_ref());
+}
+
+/// どちらも分かっていて、順を除いて同じ型か。
+fn is_same(left: Option<Type>, right: Option<&Type>) -> bool {
+    match (left, right) {
+        (Some(Type::Union(left)), Some(Type::Union(right))) => {
+            left.len() == right.len() && left.iter().all(|t| right.contains(t))
+        }
+        (Some(left), Some(right)) => left == *right,
+        _ => false,
+    }
 }
 
 /// 使う場所で決まる型の代わりに使うための、型宣言の型。
@@ -836,6 +873,7 @@ fn class_docs(docblock: &Docblock, names: &NameScope) -> ClassDocs {
                 // `@method` は数万件あることがあるので、引数は見せるときに読む。
                 parameters: Vec::new(),
                 returned: known(returned.as_ref(), scope),
+                enforced: false,
                 documented: None,
                 private: false,
                 protected: false,
@@ -849,6 +887,7 @@ fn class_docs(docblock: &Docblock, names: &NameScope) -> ClassDocs {
                 range: docblock.range(name),
                 r#type: known(r#type.as_ref(), scope),
                 declared: None,
+                enforced: false,
                 // 読み書きは `__get` と `__set` を通る。
                 hooked: true,
                 private: false,
@@ -886,6 +925,7 @@ fn declare_documented(class: &mut Class, docs: &mut ClassDocs) {
         let Some(declared) = declared else {
             return true;
         };
+        let hinted = declared.checked();
         if documented.returned.is_open() {
             let documented = std::mem::take(&mut documented.returned);
             let hint = std::mem::replace(&mut declared.returned, documented);
@@ -900,6 +940,7 @@ fn declare_documented(class: &mut Class, docs: &mut ClassDocs) {
             docs.declared = docs.declared.take().or(hint);
             docs.returns = true;
         }
+        declared.enforced = is_same(declared.checked(), hinted.as_ref());
         false
     });
     docs.properties.retain_mut(|documented| {
@@ -910,6 +951,7 @@ fn declare_documented(class: &mut Class, docs: &mut ClassDocs) {
         let Some(declared) = declared else {
             return true;
         };
+        let hinted = declared.checked();
         if documented.r#type.is_open() {
             let documented = std::mem::take(&mut documented.r#type);
             declared.declared = kept(std::mem::replace(&mut declared.r#type, documented));
@@ -917,6 +959,7 @@ fn declare_documented(class: &mut Class, docs: &mut ClassDocs) {
             declared.r#type = r#type;
             declared.declared = declared.declared.take().or(hint.map(Box::new));
         }
+        declared.enforced = is_same(declared.checked(), hinted.as_ref());
         false
     });
 }

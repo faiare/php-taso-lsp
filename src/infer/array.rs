@@ -78,6 +78,7 @@ impl Analyzer<'_> {
                 ArrayElement::Variadic(_) | ArrayElement::Missing(_) => continue,
             };
             let item = key.map_or_else(|| r#type.value_type(), |key| r#type.at(&key));
+            let item = self.unchecked(item);
             self.assign(target, item);
         }
     }

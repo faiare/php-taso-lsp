@@ -115,11 +115,23 @@ impl Scope {
 ///
 /// `index` には、このファイルの宣言も入れておく。
 pub fn analyze(program: &Program, index: &Index, observer: &mut dyn Observer) {
+    evaluate(program, index, observer, false);
+}
+
+/// [`analyze`] と同じ。型は、値の書き方と、PHP が守らせる型宣言だけから決める。
+///
+/// docblock とフレームワークの規則は、実際の値と違うことがあるので使わない。
+pub fn analyze_checked(program: &Program, index: &Index, observer: &mut dyn Observer) {
+    evaluate(program, index, observer, true);
+}
+
+fn evaluate(program: &Program, index: &Index, observer: &mut dyn Observer, checked: bool) {
     let framework = Framework::of(index);
     class_names::visit(program, index, &framework, observer);
     let deferred = Deferred::new(program);
     let mut analyzer = Analyzer {
         index,
+        checked,
         framework: &framework,
         observer,
         trivia: program.trivia.as_slice(),
@@ -139,6 +151,8 @@ pub fn analyze(program: &Program, index: &Index, observer: &mut dyn Observer) {
 
 struct Analyzer<'a> {
     index: &'a Index,
+    /// [`analyze_checked`] か。
+    checked: bool,
     framework: &'a Framework<'a>,
     observer: &'a mut dyn Observer,
     trivia: &'a [Trivia<'a>],
@@ -192,6 +206,9 @@ impl Analyzer<'_> {
     /// 文の前の `@var` を読む。変数の型をすぐに変え、値を入れる変数の型を返す。
     fn documented_variables(&mut self, statement: &Statement) -> Vec<(String, Type)> {
         let mut documented = Vec::new();
+        if self.checked {
+            return documented;
+        }
         let start = statement.span().start.offset;
         for docblock in PrecedingDocblocks::new(self.trivia, start) {
             let text = String::from_utf8_lossy(docblock.value);
@@ -674,7 +691,9 @@ impl Analyzer<'_> {
                 if parameter.variadic {
                     r#type = Type::array_of(r#type);
                 }
-                self.documented.push((parameter.name.to_string(), r#type));
+                if !self.checked {
+                    self.documented.push((parameter.name.to_string(), r#type));
+                }
             }
         }
         self.parameters(list, &[]);
@@ -860,6 +879,7 @@ impl Analyzer<'_> {
             let class = self.this_class();
             let mut r#type = parameter_type(parameter, &self.names).bind(&class, &class);
             if let Some(expected) = expected.get(position)
+                && !self.checked
                 && !parameter.is_variadic()
             {
                 r#type = self.index.refine(r#type, expected);

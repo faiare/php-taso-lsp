@@ -83,6 +83,7 @@ impl Analyzer<'_> {
                         .map_or(Type::Missing, |method| method.r#type);
                 }
                 match ArrayKey::from_type(&index) {
+                    _ if self.checked => Type::Missing,
                     Some(key) => array.at(&key),
                     None if matches!(array, Type::String | Type::StringLiteral(_)) => Type::String,
                     None => array.value_type(),
@@ -90,8 +91,9 @@ impl Analyzer<'_> {
             }
             Expression::Instantiation(new) => {
                 let class = self.instantiated(new.class);
-                self.receive_new(new, &class);
-                self.constructed(class, new.argument_list.as_ref())
+                let (made, types) = self.constructed(class, new.argument_list.as_ref());
+                self.receive_new(new, &made, &types);
+                made
             }
             Expression::AnonymousClass(class) => {
                 if let Some(arguments) = &class.argument_list {

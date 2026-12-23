@@ -54,6 +54,8 @@ pub(super) struct Context {
     attributes: Vec<TextRange>,
     /// 持ち主の型が、推論したものとは違うことのあるメンバーの名前の始まり。
     uncertain: HashSet<u32>,
+    /// 推論したものとは違う値のことのある引数の始まり。
+    unstable: HashSet<u32>,
     /// 代入されるプロパティの名前。宣言がなくても、代入で作られる。
     written_properties: HashSet<String>,
     /// `$this->$name = 1` のように、名前の分からないプロパティに代入する。
@@ -67,6 +69,7 @@ impl Context {
             closures: 0,
             functions: 0,
             loops: Vec::new(),
+            carried: Vec::new(),
             shared: Vec::new(),
         };
         reader.visit(Node::Program(program));
@@ -104,6 +107,10 @@ impl Context {
         self.written_properties.contains(name)
     }
 
+    pub(super) fn is_unstable(&self, argument: TextRange) -> bool {
+        self.unstable.contains(&argument.start)
+    }
+
     pub(super) fn is_uncertain(&self, member: TextRange) -> bool {
         self.uncertain.contains(&member.start)
     }
@@ -126,6 +133,8 @@ struct Reader {
     functions: usize,
     /// 囲んでいるループごとの、中で代入する変数と、最初の代入の終わり。
     loops: Vec<Vec<(String, u32)>>,
+    /// 囲んでいるループごとの、回るたびに入れ直すとは限らない変数。
+    carried: Vec<HashSet<String>>,
     /// `static` と `global` の変数。ほかの呼び出しやほかの関数が入れた値のことがある。
     shared: Vec<(String, u32)>,
 }
@@ -160,8 +169,12 @@ impl Reader {
             Node::For(_) | Node::Foreach(_) | Node::While(_) | Node::DoWhile(_) => {
                 let mut assigned = Vec::new();
                 node.visit_children(|child| assignments(child, &mut assigned));
+                let mut carried = HashSet::default();
+                node.visit_children(|child| carry(child, &mut carried));
                 self.loops.push(assigned);
+                self.carried.push(carried);
                 node.visit_children(|child| self.visit(child));
+                self.carried.pop();
                 self.loops.pop();
                 return;
             }
@@ -193,7 +206,13 @@ impl Reader {
             }
             Node::Assignment(assignment) => self.written(assignment.lhs),
             // 参照で受け取る引数なら、代入になる。
-            Node::Argument(argument) => self.written(argument.value()),
+            Node::Argument(argument) => {
+                self.written(argument.value());
+                if self.varies(Node::Expression(argument.value())) {
+                    let start = TextRange::of(argument.value()).start;
+                    self.context.unstable.insert(start);
+                }
+            }
             Node::UnaryPrefix(unary)
                 if matches!(unary.operator, UnaryPrefixOperator::Reference(_)) =>
             {
@@ -220,8 +239,9 @@ impl Reader {
     fn function(&mut self, node: Node) {
         self.functions += 1;
         let loops = std::mem::take(&mut self.loops);
+        let carried = std::mem::take(&mut self.carried);
         node.visit_children(|child| self.visit(child));
-        self.loops = loops;
+        (self.loops, self.carried) = (loops, carried);
         self.functions -= 1;
     }
 
@@ -359,6 +379,37 @@ impl Reader {
         }
     }
 
+    /// 前から 1 回評価しただけでは決まらない値を、`node` の中で使うか。
+    fn varies(&self, node: Node) -> bool {
+        match node {
+            Node::DirectVariable(variable) => {
+                let name = variable_name(variable);
+                let start = TextRange::of(variable).start;
+                if name == "this" {
+                    return self.closures > 0;
+                }
+                if self.carried.iter().any(|carried| carried.contains(&name)) {
+                    return true;
+                }
+                self.shared.iter().any(|(shared, _)| *shared == name)
+                    || self
+                        .loops
+                        .iter()
+                        .flatten()
+                        .any(|(assigned, end)| *assigned == name && start < *end)
+            }
+            // ループの前の回で、入れ直していることがある。
+            Node::Access(
+                Access::Property(_) | Access::NullSafeProperty(_) | Access::StaticProperty(_),
+            ) if !self.loops.is_empty() => true,
+            _ => {
+                let mut varies = false;
+                node.visit_children(|child| varies = varies || self.varies(child));
+                varies
+            }
+        }
+    }
+
     /// `object` のメンバーの名前が `start` にある。
     fn member(&mut self, object: &Expression, start: u32) {
         if self.closures == 0 && self.shared.is_empty() && self.loops.iter().all(Vec::is_empty) {
@@ -414,6 +465,20 @@ fn assignments(node: Node, found: &mut Vec<(String, u32)>) {
         _ => {}
     }
     node.visit_children(|child| assignments(child, found));
+}
+
+/// `foreach` の受け取る変数のほかに、代入する変数。
+fn carry(node: Node, found: &mut HashSet<String>) {
+    match node {
+        Node::Closure(_) | Node::Function(_) | Node::AnonymousClass(_) => return,
+        Node::Assignment(assignment) => {
+            let mut assigned = Vec::new();
+            targets(Node::Expression(assignment.lhs), 0, &mut assigned);
+            found.extend(assigned.into_iter().map(|(name, _)| name));
+        }
+        _ => {}
+    }
+    node.visit_children(|child| carry(child, found));
 }
 
 /// 代入の左辺の変数。

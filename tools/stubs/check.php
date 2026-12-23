@@ -81,7 +81,9 @@ $report = [];
 $excluded = $compared = 0;
 while (($line = fgets(STDIN)) !== false) {
     $parameters = explode("\t", rtrim($line, "\n"));
-    [$file, $name] = array_splice($parameters, 0, 2);
+    [$file, $name] = array_splice($parameters, 0, 3);
+    // 型は `types.php` が調べる。
+    $parameters = preg_replace('/:.*/', '', $parameters);
     if (isset($stubs[strtolower($name)])) {
         $report['1 つのクラスに 2 つある'][] = "$file $name";
         continue;

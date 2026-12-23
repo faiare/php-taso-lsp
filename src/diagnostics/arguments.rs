@@ -25,10 +25,10 @@ pub(super) fn missing(received: &Received) -> Option<String> {
     Some(missing.name.to_string())
 }
 
-/// 引数のそれぞれと、参照で渡すか。展開（`...$list`）からは、位置が分からないので含まない。
-pub(super) fn passed<'a>(
+/// 引数のそれぞれと、受け取る宣言。展開（`...$list`）からは、位置が分からないので含まない。
+pub(super) fn pairs<'a>(
     received: &Received<'a>,
-) -> impl Iterator<Item = (&'a Argument<'a>, bool)> {
+) -> impl Iterator<Item = (&'a Argument<'a>, Option<&'a Parameter>)> {
     let parameters = received.parameters;
     let variadic = parameters.last().filter(|last| last.variadic);
     let arguments = received.arguments.iter().enumerate();
@@ -41,8 +41,7 @@ pub(super) fn passed<'a>(
                 parameters.iter().find(|p| *p.name == *name)
             }
         };
-        let parameter = parameter.or(variadic);
-        Some((argument, parameter.is_some_and(|p| p.by_reference)))
+        Some((argument, parameter.or(variadic)))
     })
 }
 
@@ -52,25 +51,31 @@ fn is_required(parameter: &Parameter) -> bool {
 
 /// 呼び出しが、必ずこの宣言に届くか。
 ///
-/// 標準の宣言は、省ける引数を省けないと書いているものがあるので、届くとしない。
+/// 子クラスは、引数を省けるようにも、ほかの型を受け取るようにも変えられる。
 pub(super) fn is_certain(index: &Index, called: &Symbol, is_exact: bool) -> bool {
     match called {
-        Symbol::Function(name) => {
-            let mut declared = index.functions(name);
-            declared.next().is_some_and(|(path, _)| path.is_some()) && declared.next().is_none()
-        }
+        Symbol::Function(name) => index.functions(name).count() == 1,
         Symbol::Method { class, name } => {
-            let mut declared = index.classes(class);
-            let is_own = declared.next().is_some_and(|(path, _)| path.is_some());
             let overrides = |class: &Class| {
                 let mut methods = class.methods.iter();
                 methods.any(|method| method.name.eq_ignore_ascii_case(name))
             };
-            is_own
-                && declared.next().is_none()
-                // 子クラスは、引数を省けるように変えられる。
-                && (is_exact || !index.descendants(class).iter().any(|(_, class)| overrides(class)))
+            index.classes(class).count() == 1
+                && (is_exact
+                    || !index
+                        .descendants(class)
+                        .iter()
+                        .any(|(_, class)| overrides(class)))
         }
+        _ => false,
+    }
+}
+
+/// PHP の標準の関数かメソッドか。
+pub(super) fn is_builtin(index: &Index, called: &Symbol) -> bool {
+    match called {
+        Symbol::Function(name) => index.functions(name).any(|(path, _)| path.is_none()),
+        Symbol::Method { class, .. } => index.classes(class).any(|(path, _)| path.is_none()),
         _ => false,
     }
 }

@@ -227,6 +227,8 @@ impl Analyzer<'_> {
             {
                 let known = known.filter(|(at, _)| Some(*at) == position);
                 let r#type = match known {
+                    // 中で、型宣言と違うものを入れることもできる。
+                    _ if self.checked => Type::Missing,
                     Some((_, known)) => known.clone(),
                     // 中で入れる値は、渡した値の型とは限らないので、型引数は決めない。
                     None => r#type.replaced(&|_| Some(Type::Missing)),
