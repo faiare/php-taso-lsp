@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::Path;
 
-use php_taso_lsp::docblock::{ShapeItem, Tag, TagKind, TypeSyntax, Typed, tags};
+use php_taso_lsp::docblock::{AssertWhen, ShapeItem, Tag, TagKind, TypeSyntax, Typed, tags};
 
 /// 上流の形式で木を書き出す。説明の文は、タグとタグの間のソースから取る。
 struct Printer {
@@ -246,11 +246,14 @@ impl Printer {
                 this.optional(r#type.as_ref());
             }),
             TagKind::Assert {
-                operator,
+                negated,
+                equality,
                 r#type,
                 name,
+                ..
             } => write("AssertTag", &mut |this| {
-                this.out.extend(*operator);
+                this.out.extend(negated.then_some('!'));
+                this.out.extend(equality.then_some('='));
                 this.optional(r#type.as_ref());
                 this.variable(*name);
             }),
@@ -423,4 +426,38 @@ fn methods_may_omit_the_type() {
         method("/** @method $this foo() */"),
         (Some(TypeSyntax::This), Some("foo"))
     );
+}
+
+#[test]
+fn assertions_name_what_they_check() {
+    let assertion = |source: &'static str| match tags(source).next().unwrap().kind {
+        TagKind::Assert {
+            when,
+            negated,
+            equality,
+            name,
+            ..
+        } => (when, negated, equality, name),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        assertion("/** @phpstan-assert !=null $a */"),
+        (AssertWhen::Returned, true, true, Some("a"))
+    );
+    assert_eq!(
+        assertion("/** @psalm-assert-if-true =Foo $this->foo */"),
+        (AssertWhen::True, false, true, Some("this->foo"))
+    );
+    // 変数とプロパティのほかは、`$this` や `$a` と取り違えない。
+    for source in [
+        "/** @phpstan-assert-if-false Foo $this->foo() */",
+        "/** @phpstan-assert-if-false Foo $a->foo */",
+        "/** @phpstan-assert-if-false Foo $this->foo->bar */",
+    ] {
+        assert_eq!(
+            assertion(source),
+            (AssertWhen::False, false, false, None),
+            "{source}"
+        );
+    }
 }

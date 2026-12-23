@@ -6,7 +6,7 @@
 //! 読めない型は、一部だけを答えずに [`TypeSyntax::Unsupported`] にする。
 
 use super::lexer::{Lexer, Token, is_word};
-use super::{Conditional, Name, ShapeItem, Tag, TagKind, TypeSyntax, Typed};
+use super::{AssertWhen, Conditional, Name, ShapeItem, Tag, TagKind, TypeSyntax, Typed};
 
 /// 型の入れ子の上限。壊れた docblock でスタックを使い切らないようにする。
 const MAX_DEPTH: usize = 64;
@@ -68,7 +68,9 @@ impl<'a> Parser<'a> {
             // `@type` と `@assert` は、別の意味でも使われる。
             "type" if is_specific => self.type_alias(),
             "import-type" if is_specific => self.import_type(),
-            "assert" if is_specific => self.assert(),
+            "assert" if is_specific => self.assert(AssertWhen::Returned),
+            "assert-if-true" if is_specific => self.assert(AssertWhen::True),
+            "assert-if-false" if is_specific => self.assert(AssertWhen::False),
             "param" => TagKind::Param(self.typed()),
             "var" => TagKind::Var(self.typed()),
             "return" => {
@@ -240,20 +242,37 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn assert(&mut self) -> TagKind<'a> {
+    fn assert(&mut self, when: AssertWhen) -> TagKind<'a> {
         self.skip_spaces();
-        let operator = match self.lexer.peek() {
-            Token::Symbol(operator @ ('!' | '=')) => {
+        let mut operator = |symbol| {
+            let found = self.lexer.peek() == Token::Symbol(symbol);
+            if found {
                 self.lexer.next();
-                Some(operator)
             }
-            _ => None,
+            found
         };
         TagKind::Assert {
-            operator,
+            when,
+            negated: operator('!'),
+            equality: operator('='),
             r#type: self.leading_type(),
-            name: self.variable().map(|name| name.text),
+            name: self.asserted(),
         }
+    }
+
+    /// 変数か `$this->プロパティ`。メソッドの戻り値などは読まない。
+    fn asserted(&mut self) -> Option<&'a str> {
+        let name = self.variable()?;
+        let Some(member) = self.lexer.rest().strip_prefix("->") else {
+            return Some(name.text);
+        };
+        let length = member.find(|c| !is_word(c)).unwrap_or(member.len());
+        let after = &member[length..];
+        if name.text != "this" || length == 0 || after.starts_with(['(', '[', '-']) {
+            return None;
+        }
+        self.lexer.position += "->".len() + length;
+        Some(&self.lexer.source[name.start..self.lexer.position])
     }
 
     /// タグと同じ行から始まる型。
