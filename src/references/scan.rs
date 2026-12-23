@@ -1,0 +1,728 @@
+//! 1 つのファイルから、記号の参照を集める。
+//!
+//! 推論が評価しない場所の名前も漏らさないように、同じ名前の場所は構文木から集め、指すものを推論の結果で
+//! 確かめる。
+
+use std::collections::{HashMap, HashSet};
+
+use mago_span::HasSpan;
+use mago_syntax::cst::{
+    AnonymousClass, Argument, ArgumentList, ClassLikeConstantSelector, ClassLikeMember,
+    ClassLikeMemberSelector, Expression, FullyQualifiedIdentifier, Identifier, LiteralString,
+    LocalIdentifier, Method, Node, PartialArgument, PartialArgumentList, Program, Property,
+    TraitUse, TraitUseAdaptation, TraitUseMethodReference, TraitUseSpecification, TriviaKind, Use,
+    UseItem, UseItems, UseType, Variable,
+};
+
+use super::target::{Member, MemberKind, Reach, Target, receivers, short};
+use super::variables::string_content;
+use crate::index::{Index, is_word_byte};
+use crate::infer::{Observer, Symbol, analyze};
+use crate::names::{NameScope, text, variable_name, written};
+use crate::parse::TextRange;
+use crate::types::Type;
+
+/// 推論が無名クラスに付ける名前。
+const ANONYMOUS: &str = "class@anonymous";
+const CONSTRUCTOR: &str = "__construct";
+
+#[derive(Debug, Default)]
+pub(crate) struct Hits {
+    /// 確かな参照の、名前だけの範囲。
+    pub references: Vec<TextRange>,
+    /// 参照のうち、`use ... as 別名` の別名で書いたもの。
+    pub aliased: Vec<TextRange>,
+    /// 無名クラスでの、上書きの宣言。
+    pub overrides: Vec<TextRange>,
+    /// 同じ名前だが、持ち主が分からないもの。
+    pub maybe: Vec<TextRange>,
+    /// 改名した後の名前を、別の意味で使っている場所。
+    pub taken: Vec<TextRange>,
+}
+
+/// 推論の答え。
+#[derive(Default)]
+struct Answers {
+    types: HashMap<TextRange, Type>,
+    symbols: HashMap<TextRange, Symbol>,
+}
+
+impl Observer for Answers {
+    fn expression(&mut self, range: TextRange, r#type: &Type) {
+        self.types.insert(range, r#type.clone());
+    }
+
+    fn reference(&mut self, range: TextRange, symbol: Option<&Symbol>) {
+        if let Some(symbol) = symbol {
+            self.symbols.insert(range, symbol.clone());
+        }
+    }
+}
+
+/// `new_name` は、改名した後の名前。クラスと関数の名前の重なりを調べる。
+pub(crate) fn scan(
+    program: &Program,
+    index: &Index,
+    target: &Target,
+    new_name: Option<&str>,
+) -> Hits {
+    let mut answers = Answers::default();
+    analyze(program, index, &mut answers);
+    let mut scanner = Scanner {
+        index,
+        answers: &answers,
+        target,
+        new_name,
+        block: Block::default(),
+        blocks: Vec::new(),
+        anonymous: Vec::new(),
+        hits: Hits::default(),
+    };
+    Node::Program(program).visit_children(|child| scanner.visit(child));
+    scanner.close_block();
+    if let Target::Class(name) = target {
+        scanner.documented(program, name);
+    }
+    scanner.hits
+}
+
+/// 名前空間 1 つの中の、名前の解決。
+#[derive(Default)]
+struct Block {
+    start: u32,
+    names: NameScope,
+    /// `as` で付けた別名。小文字。
+    aliases: HashSet<String>,
+}
+
+struct Scanner<'a> {
+    index: &'a Index,
+    answers: &'a Answers,
+    target: &'a Target,
+    new_name: Option<&'a str>,
+    block: Block,
+    /// 読み終えた名前空間。
+    blocks: Vec<Block>,
+    /// 囲んでいる無名クラスの、直接の祖先の名前。
+    anonymous: Vec<Vec<String>>,
+    hits: Hits,
+}
+
+/// メンバーの使い方。
+struct Access<'a, 'b> {
+    kind: MemberKind,
+    /// `->` か `::` の左。
+    receiver: &'b Expression<'a>,
+    name: TextRange,
+    written: String,
+}
+
+impl Scanner<'_> {
+    fn visit(&mut self, node: Node) {
+        match node {
+            Node::Namespace(namespace) => {
+                let outer = std::mem::replace(
+                    &mut self.block,
+                    Block {
+                        start: TextRange::of(namespace).start,
+                        names: NameScope::of(namespace),
+                        aliases: HashSet::new(),
+                    },
+                );
+                Node::NamespaceBody(&namespace.body).visit_children(|child| self.visit(child));
+                self.close_block();
+                self.block = outer;
+                return;
+            }
+            Node::Use(r#use) => return self.imports(r#use),
+            Node::Class(class) => self.declares(&class.name),
+            Node::Interface(class) => self.declares(&class.name),
+            Node::Trait(class) => self.declares(&class.name),
+            Node::Enum(class) => self.declares(&class.name),
+            Node::AnonymousClass(class) => return self.anonymous_class(class),
+            Node::TraitUse(r#use) => self.trait_use(r#use),
+            Node::Identifier(name) => return self.class_name(name),
+            // 定数の名前は、クラスの名前ではない。
+            Node::ConstantAccess(_) => return,
+            Node::LiteralString(string) => self.string(string),
+            Node::Attribute(attribute) => {
+                let class = self.block.names.class(&attribute.name);
+                let names = attribute.argument_list.iter().flat_map(partially_named);
+                self.passed(names, CONSTRUCTOR, |this, member| {
+                    this.reach(member, &class, MemberKind::Method)
+                });
+            }
+            Node::Instantiation(new) => {
+                let names = new.argument_list.iter().flat_map(named);
+                self.passed(names, CONSTRUCTOR, |this, member| match new.class {
+                    // 推論が評価しない場所でも、書かれたクラスの名前は分かる。
+                    Expression::Identifier(name) => {
+                        let class = this.block.names.class(name);
+                        this.reach(member, &class, MemberKind::Method)
+                    }
+                    _ => this.reach_type(member, TextRange::of(new), MemberKind::Method),
+                });
+            }
+            Node::FunctionCall(call) => {
+                self.function(call.function, named(&call.argument_list));
+                self.visit(Node::ArgumentList(&call.argument_list));
+                return;
+            }
+            Node::FunctionPartialApplication(call) => {
+                self.function(call.function, partially_named(&call.argument_list));
+                self.visit(Node::PartialArgumentList(&call.argument_list));
+                return;
+            }
+            _ => self.member_node(&node),
+        }
+        node.visit_children(|child| self.visit(child));
+    }
+
+    fn close_block(&mut self) {
+        self.blocks.push(std::mem::take(&mut self.block));
+    }
+
+    fn found(&mut self, range: TextRange, reach: Reach) {
+        match reach {
+            Reach::Certain => self.hits.references.push(range),
+            Reach::Maybe => self.hits.maybe.push(range),
+            Reach::Not => {}
+        }
+    }
+
+    /// `name` が、改名した後の名前と重なるなら覚える。
+    fn occupies(&mut self, name: &str, range: TextRange) {
+        if self
+            .new_name
+            .is_some_and(|new| new.eq_ignore_ascii_case(name))
+        {
+            self.hits.taken.push(range);
+        }
+    }
+
+    // クラスの名前。
+
+    fn declares(&mut self, name: &LocalIdentifier) {
+        let short = text(name.value);
+        if let Target::Class(class) = self.target
+            && !class.eq_ignore_ascii_case(&self.block.names.qualify(&short))
+        {
+            self.occupies(&short, TextRange::of(name));
+        }
+    }
+
+    fn class_name(&mut self, name: &Identifier) {
+        let Target::Class(_) = self.target else {
+            return;
+        };
+        let written = written(name);
+        let range = last(name, &written);
+        let found = self.answers.symbols.get(&range);
+        if found.is_some_and(|symbol| self.target.is(symbol)) {
+            let aliased = matches!(name, Identifier::Local(_))
+                && self.block.aliases.contains(&written.to_ascii_lowercase());
+            if aliased {
+                self.hits.aliased.push(range);
+            } else {
+                self.hits.references.push(range);
+            }
+        } else if !matches!(name, Identifier::FullyQualified(_)) {
+            let first = written.split('\\').next().unwrap_or(&written);
+            self.occupies(first, TextRange::of(name));
+        }
+    }
+
+    fn imports(&mut self, r#use: &Use) {
+        self.block.names.import(r#use);
+        match &r#use.items {
+            UseItems::Sequence(list) => {
+                list.items
+                    .iter()
+                    .for_each(|item| self.import(None, None, item));
+            }
+            UseItems::TypedSequence(list) => {
+                let kind = Some(&list.r#type);
+                list.items
+                    .iter()
+                    .for_each(|item| self.import(kind, None, item));
+            }
+            UseItems::TypedList(list) => {
+                let kind = Some(&list.r#type);
+                let prefix = Some(&list.namespace);
+                list.items
+                    .iter()
+                    .for_each(|item| self.import(kind, prefix, item));
+            }
+            UseItems::MixedList(list) => {
+                let prefix = Some(&list.namespace);
+                for item in &list.items {
+                    self.import(item.r#type.as_ref(), prefix, &item.item);
+                }
+            }
+        }
+    }
+
+    fn import(&mut self, kind: Option<&UseType>, prefix: Option<&Identifier>, item: &UseItem) {
+        let name = written(&item.name);
+        let range = last(&item.name, &name);
+        let full = prefix.map_or(name.clone(), |p| format!("{}\\{name}", written(p)));
+        let same = match (self.target, kind) {
+            // 別名のクラス（`use DB;`）は、推論の答えで分かる。
+            (Target::Class(class), None) => {
+                class.eq_ignore_ascii_case(&full)
+                    || self
+                        .answers
+                        .symbols
+                        .get(&range)
+                        .is_some_and(|symbol| self.target.is(symbol))
+            }
+            (Target::Function(function), Some(UseType::Function(_))) => {
+                function.eq_ignore_ascii_case(&full)
+            }
+            _ => return,
+        };
+        if same {
+            self.hits.references.push(range);
+            if let Some(alias) = &item.alias {
+                let alias = text(alias.identifier.value).to_ascii_lowercase();
+                self.block.aliases.insert(alias);
+            }
+        } else {
+            match &item.alias {
+                Some(alias) => {
+                    let name = text(alias.identifier.value);
+                    self.occupies(&name, TextRange::of(&alias.identifier));
+                }
+                None => self.occupies(short(&name), range),
+            }
+        }
+    }
+
+    /// docblock の中の、同じクラスを指すように読める名前。
+    fn documented(&mut self, program: &Program, class: &str) {
+        for trivia in &program.trivia {
+            if trivia.kind != TriviaKind::DocBlockComment {
+                continue;
+            }
+            let start = TextRange::of(trivia).start;
+            let around = self.blocks.iter().filter(|block| block.start <= start);
+            let Some(block) = around.max_by_key(|block| block.start) else {
+                continue;
+            };
+            let mut at = start as usize;
+            let mut found = Vec::new();
+            for word in trivia.value.split(|b| !is_word_byte(*b) && *b != b'\\') {
+                let end = at + word.len();
+                let span = trivia.span;
+                let name = if word.starts_with(b"\\") {
+                    Identifier::FullyQualified(FullyQualifiedIdentifier { span, value: word })
+                } else {
+                    Identifier::Local(LocalIdentifier { span, value: word })
+                };
+                let last = name.last_segment();
+                // 文章の中の、小文字の単語は除く。
+                if last == short(class).as_bytes()
+                    && !block.aliases.contains(&text(word).to_ascii_lowercase())
+                    && block.names.class(&name).eq_ignore_ascii_case(class)
+                {
+                    found.push(TextRange::at(end - last.len(), last.len()));
+                }
+                at = end + 1;
+            }
+            self.hits.maybe.extend(found);
+        }
+    }
+
+    // 関数の呼び出し。
+
+    fn function<'b>(
+        &mut self,
+        function: &Expression,
+        arguments: impl Iterator<Item = &'b LocalIdentifier<'b>>,
+    ) {
+        let Expression::Identifier(name) = function else {
+            return self.visit(Node::Expression(function));
+        };
+        let candidates = self.block.names.function(name);
+        let called = candidates.iter().find_map(|name| self.index.function(name));
+        let is = |target: &str| called.is_some_and(|f| f.name.eq_ignore_ascii_case(target));
+        match self.target {
+            Target::Function(target) => {
+                let written = written(name);
+                let range = last(name, &written);
+                let local = matches!(name, Identifier::Local(_));
+                if is(target) {
+                    if local && self.block.aliases.contains(&written.to_ascii_lowercase()) {
+                        self.hits.aliased.push(range);
+                        return;
+                    }
+                    self.hits.references.push(range);
+                    // `foo()` は、名前空間の中に同じ名前の関数があれば、そちらを指す。
+                    if let Some(new) = self.new_name
+                        && local
+                        && !target.contains('\\')
+                        && self.block.names.qualify(new) != new
+                        && self
+                            .index
+                            .function(&self.block.names.qualify(new))
+                            .is_some()
+                    {
+                        self.hits.taken.push(range);
+                    }
+                } else if local {
+                    self.occupies(&written, range);
+                }
+            }
+            Target::Argument { function, name } => {
+                let Target::Function(target) = &**function else {
+                    return;
+                };
+                if is(target) {
+                    let same = arguments.filter(|written| written.value == name.as_bytes());
+                    self.hits.references.extend(same.map(TextRange::of));
+                }
+            }
+            Target::Class(_) | Target::Member(_) => {}
+        }
+    }
+
+    // クラスのメンバー。
+
+    fn member_node(&mut self, node: &Node) {
+        use MemberKind::{Constant, Property};
+        match node {
+            Node::MethodCall(call) => {
+                self.method_call(call.object, &call.method, named(&call.argument_list));
+            }
+            Node::NullSafeMethodCall(call) => {
+                self.method_call(call.object, &call.method, named(&call.argument_list));
+            }
+            Node::StaticMethodCall(call) => {
+                self.method_call(call.class, &call.method, named(&call.argument_list));
+            }
+            Node::MethodPartialApplication(call) => {
+                self.method_call(
+                    call.object,
+                    &call.method,
+                    partially_named(&call.argument_list),
+                );
+            }
+            Node::StaticMethodPartialApplication(call) => {
+                self.method_call(
+                    call.class,
+                    &call.method,
+                    partially_named(&call.argument_list),
+                );
+            }
+            Node::PropertyAccess(access) => {
+                self.selected(Property, access.object, &access.property);
+            }
+            Node::NullSafePropertyAccess(access) => {
+                self.selected(Property, access.object, &access.property);
+            }
+            Node::StaticPropertyAccess(access) => {
+                if let Variable::Direct(variable) = &access.property {
+                    let written = variable_name(variable);
+                    self.access(&Access {
+                        kind: Property,
+                        receiver: access.class,
+                        name: TextRange::of(variable).last(written.len()),
+                        written,
+                    });
+                }
+            }
+            Node::ClassConstantAccess(access) => {
+                if let ClassLikeConstantSelector::Identifier(name) = &access.constant {
+                    self.access(&Access {
+                        kind: Constant,
+                        receiver: access.class,
+                        name: TextRange::of(name),
+                        written: text(name.value),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn selected(
+        &mut self,
+        kind: MemberKind,
+        receiver: &Expression,
+        selector: &ClassLikeMemberSelector,
+    ) {
+        if let ClassLikeMemberSelector::Identifier(name) = selector {
+            self.access(&Access {
+                kind,
+                receiver,
+                name: TextRange::of(name),
+                written: text(name.value),
+            });
+        }
+    }
+
+    fn method_call<'b>(
+        &mut self,
+        receiver: &Expression,
+        selector: &ClassLikeMemberSelector,
+        arguments: impl Iterator<Item = &'b LocalIdentifier<'b>>,
+    ) {
+        if let ClassLikeMemberSelector::Identifier(name) = selector {
+            let access = Access {
+                kind: MemberKind::Method,
+                receiver,
+                name: TextRange::of(name),
+                written: text(name.value),
+            };
+            self.access(&access);
+            self.passed(arguments, &access.written, |this, member| {
+                this.judge(member, &access)
+            });
+        }
+    }
+
+    fn access(&mut self, access: &Access) {
+        if let Target::Member(member) = self.target
+            && member.kind.same_name(&member.name, &access.written)
+            // メソッドをプロパティのように読む仕組み（`__get`）があるので、持ち主しだいで含める。
+            && (member.kind == access.kind
+                || (member.kind, access.kind) == (MemberKind::Method, MemberKind::Property))
+        {
+            self.found(access.name, self.judge(member, access));
+        }
+    }
+
+    fn judge(&self, member: &Member, access: &Access) -> Reach {
+        if let Some(symbol) = self.answers.symbols.get(&access.name) {
+            return if member.is(symbol) {
+                Reach::Certain
+            } else {
+                Reach::Not
+            };
+        }
+        // 推論が評価しない場所でも、書かれたクラスの名前は分かる。
+        match access.receiver {
+            Expression::Identifier(name) => {
+                self.reach(member, &self.block.names.class(name), access.kind)
+            }
+            receiver => self.reach_type(member, TextRange::of(receiver), access.kind),
+        }
+    }
+
+    fn reach_type(&self, member: &Member, value: TextRange, kind: MemberKind) -> Reach {
+        let classes = self.answers.types.get(&value).and_then(receivers);
+        classes.map_or(Reach::Maybe, |classes| {
+            Reach::any(classes.iter().map(|class| self.reach(member, class, kind)))
+        })
+    }
+
+    fn reach(&self, member: &Member, class: &str, kind: MemberKind) -> Reach {
+        match self.anonymous.last() {
+            Some(ancestors) if class == ANONYMOUS => {
+                let each = ancestors
+                    .iter()
+                    .map(|class| self.reach(member, class, kind));
+                strongest(each)
+            }
+            _ => member.reach(self.index, class, kind),
+        }
+    }
+
+    fn anonymous_class(&mut self, class: &AnonymousClass) {
+        let extended = class.extends.iter().flat_map(|e| e.types.iter());
+        let implemented = class.implements.iter().flat_map(|i| i.types.iter());
+        let used = class.members.iter().filter_map(|member| match member {
+            ClassLikeMember::TraitUse(r#use) => Some(r#use.trait_names.iter()),
+            _ => None,
+        });
+        let ancestors: Vec<String> = extended
+            .chain(implemented)
+            .chain(used.flatten())
+            .map(|name| self.block.names.class(name))
+            .collect();
+        self.anonymous.push(ancestors);
+        let arguments = class.argument_list.iter().flat_map(partially_named);
+        self.passed(arguments, CONSTRUCTOR, |this, member| {
+            this.reach(member, ANONYMOUS, MemberKind::Method)
+        });
+        if let Target::Member(member) = self.target {
+            let mut declared = Vec::new();
+            class
+                .members
+                .iter()
+                .for_each(|item| declarations(item, member.kind, &mut declared));
+            for (name, range) in declared {
+                if member.kind.same_name(&member.name, &name) {
+                    match self.reach(member, ANONYMOUS, member.kind) {
+                        Reach::Certain => self.hits.overrides.push(range),
+                        Reach::Maybe => self.hits.maybe.push(range),
+                        Reach::Not => {}
+                    }
+                }
+            }
+        }
+        Node::AnonymousClass(class).visit_children(|child| self.visit(child));
+        self.anonymous.pop();
+    }
+
+    /// `use A, B { A::foo insteadof B; foo as bar; }` のメソッドの名前。
+    fn trait_use(&mut self, r#use: &TraitUse) {
+        let (Target::Member(member), TraitUseSpecification::Concrete(body)) =
+            (self.target, &r#use.specification)
+        else {
+            return;
+        };
+        let matches = |name: &LocalIdentifier| {
+            member.kind == MemberKind::Method && member.name.eq_ignore_ascii_case(&text(name.value))
+        };
+        for adaptation in &body.adaptations {
+            let (absolute, local, alias) = match adaptation {
+                TraitUseAdaptation::Precedence(rule) => (Some(&rule.method_reference), None, None),
+                TraitUseAdaptation::Alias(rule) => match &rule.method_reference {
+                    TraitUseMethodReference::Absolute(name) => {
+                        (Some(name), None, rule.alias.as_ref())
+                    }
+                    TraitUseMethodReference::Identifier(name) => {
+                        (None, Some(name), rule.alias.as_ref())
+                    }
+                },
+            };
+            if let Some(name) = absolute.filter(|name| matches(&name.method_name)) {
+                let class = self.block.names.class(&name.trait_name);
+                let reach = self.reach(member, &class, MemberKind::Method);
+                self.found(TextRange::of(&name.method_name), reach);
+            }
+            if let Some(name) = local.filter(|name| matches(name)) {
+                let traits = r#use.trait_names.iter();
+                let classes = traits.map(|name| self.block.names.class(name));
+                let reach = strongest(classes.map(|c| self.reach(member, &c, MemberKind::Method)));
+                self.found(TextRange::of(name), reach);
+            }
+            // 別名のメソッドは、索引にない。
+            if let Some(name) = alias.filter(|name| matches(name)) {
+                self.hits.maybe.push(TextRange::of(name));
+            }
+        }
+    }
+
+    // 名前付き引数。
+
+    /// `called` を呼ぶときに書いた、引数の名前。
+    fn passed<'b>(
+        &mut self,
+        arguments: impl Iterator<Item = &'b LocalIdentifier<'b>>,
+        called: &str,
+        reach: impl Fn(&Self, &Member) -> Reach,
+    ) {
+        if let Target::Argument { function, name } = self.target
+            && let Target::Member(member) = &**function
+            && member.name.eq_ignore_ascii_case(called)
+        {
+            for argument in arguments.filter(|written| written.value == name.as_bytes()) {
+                self.found(TextRange::of(argument), reach(self, member));
+            }
+        }
+    }
+
+    // 文字列。
+
+    /// 文字列は、名前として使われるか分からないので、確かな参照とはしない。
+    fn string(&mut self, string: &LiteralString) {
+        let Some((content, range)) = string_content(string) else {
+            return;
+        };
+        let value = text(string.value.unwrap_or(content));
+        // `Foo::bar` と `Foo@bar`。
+        let split = value.split_once("::").or_else(|| value.split_once('@'));
+        let class = split.map_or(&*value, |(class, _)| class);
+        let class = class.trim_start_matches('\\');
+        let name = self.target.name();
+        let end = match self.target {
+            Target::Class(full) if full.eq_ignore_ascii_case(class) => {
+                let member = split.map_or(0, |(class, _)| value.len() - class.len());
+                content.len().checked_sub(member)
+            }
+            Target::Function(full) if full.eq_ignore_ascii_case(class) && split.is_none() => {
+                Some(content.len())
+            }
+            Target::Member(member) if member.kind == MemberKind::Method => {
+                let method = split.map_or(&*value, |(_, method)| method);
+                let unrelated = split
+                    .is_some_and(|_| self.reach(member, class, MemberKind::Method) == Reach::Not);
+                (member.name.eq_ignore_ascii_case(method) && !unrelated).then_some(content.len())
+            }
+            _ => None,
+        };
+        if let Some(start) = end.and_then(|end| end.checked_sub(name.len())) {
+            let start = range.start as usize + start;
+            self.hits.maybe.push(TextRange::at(start, name.len()));
+        }
+    }
+}
+
+/// 祖先のどれかから受け継ぐもの。1 つでも確かなら確か。
+fn strongest(each: impl Iterator<Item = Reach>) -> Reach {
+    let each: Vec<Reach> = each.collect();
+    [Reach::Certain, Reach::Maybe]
+        .into_iter()
+        .find(|reach| each.contains(reach))
+        .unwrap_or(Reach::Not)
+}
+
+/// 名前空間を除いた、最後の部分の範囲。
+fn last(name: &impl HasSpan, written: &str) -> TextRange {
+    TextRange::of(name).last(short(written).len())
+}
+
+/// 名前付き引数の名前。
+fn named<'a>(list: &'a ArgumentList<'a>) -> impl Iterator<Item = &'a LocalIdentifier<'a>> {
+    list.arguments.iter().filter_map(|argument| match argument {
+        Argument::Named(argument) => Some(&argument.name),
+        Argument::Positional(_) => None,
+    })
+}
+
+fn partially_named<'a>(
+    list: &'a PartialArgumentList<'a>,
+) -> impl Iterator<Item = &'a LocalIdentifier<'a>> {
+    list.arguments.iter().filter_map(|argument| match argument {
+        PartialArgument::Named(argument) => Some(&argument.name),
+        PartialArgument::NamedPlaceholder(argument) => Some(&argument.name),
+        _ => None,
+    })
+}
+
+/// 無名クラスのメンバー 1 つが宣言する名前。
+fn declarations(member: &ClassLikeMember, kind: MemberKind, found: &mut Vec<(String, TextRange)>) {
+    let mut add = |name: &LocalIdentifier| found.push((text(name.value), TextRange::of(name)));
+    match (member, kind) {
+        (ClassLikeMember::Method(method), MemberKind::Method) => add(&method.name),
+        (ClassLikeMember::Constant(constant), MemberKind::Constant) => {
+            constant.items.iter().for_each(|item| add(&item.name));
+        }
+        (ClassLikeMember::Property(property), MemberKind::Property) => {
+            let items = match property {
+                Property::Plain(property) => property.items.as_slice(),
+                Property::Hooked(property) => std::slice::from_ref(&property.item),
+            };
+            for item in items {
+                let variable = item.variable();
+                let name = variable_name(variable);
+                let range = TextRange::of(variable).last(name.len());
+                found.push((name, range));
+            }
+        }
+        (ClassLikeMember::Method(method), MemberKind::Property) => promoted(method, found),
+        _ => {}
+    }
+}
+
+fn promoted(method: &Method, found: &mut Vec<(String, TextRange)>) {
+    for parameter in &method.parameter_list.parameters {
+        if parameter.is_promoted_property() {
+            let name = variable_name(&parameter.variable);
+            let range = TextRange::of(&parameter.variable).last(name.len());
+            found.push((name, range));
+        }
+    }
+}
