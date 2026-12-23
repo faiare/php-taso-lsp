@@ -133,6 +133,9 @@ pub trait Observer {
     /// 関数・メソッド・クロージャの中身から分かる、戻り値の型。値を返さなければ `void`。
     fn returned(&mut self, _body: TextRange, _type: &Type) {}
 
+    /// 型宣言のある関数かメソッドの `return`。`value` は返す式の範囲、`declared` は PHP が確かめる型。
+    fn returning(&mut self, _value: TextRange, _type: &Type, _declared: &Type) {}
+
     /// 変数の名前の場所で、その変数を読むか入れる前に見える変数。`visible` は、名前（`$` は付けない）と型を、
     /// 後に宣言したものから順に作る。名前の分からない変数は含まない。
     fn scope(&mut self, _variable: TextRange, _visible: &dyn Fn() -> Vec<(String, Type)>) {}

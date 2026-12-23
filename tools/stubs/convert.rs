@@ -222,7 +222,7 @@ fn elsewhere(root: &Path, php: &[u8]) -> Vec<u8> {
     names.into_iter().flat_map(u32::to_le_bytes).collect()
 }
 
-/// 実際の PHP の型と確かめられなかったものを、守られる型としない。
+/// 実際の PHP の型と確かめられなかったものを、守られる型とせず、省ける引数を省けるとする。
 fn distrust(summary: &mut FileSummary) {
     let listed = include_str!("unverified.txt").lines();
     let listed: HashMap<&str, Vec<&str>> = listed
@@ -239,6 +239,9 @@ fn distrust(summary: &mut FileSummary) {
         function.enforced &= !is_listed("returned");
         for (at, parameter) in function.parameters.iter_mut().enumerate() {
             parameter.enforced &= !is_listed(&at.to_string());
+            if places.contains(&&*format!("{at}=")) {
+                parameter.default = Some(Box::new(Type::Missing));
+            }
         }
     };
     for function in &mut summary.functions {

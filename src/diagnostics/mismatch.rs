@@ -10,24 +10,35 @@ use crate::infer::{Observer, Received, Symbol};
 use crate::parse::TextRange;
 use crate::types::Type;
 
-/// 必ず拒まれる引数。
+/// 必ず拒まれる値。
 pub(super) struct Mismatch {
-    /// 引数の値の範囲。
+    /// 値の範囲。
     pub range: TextRange,
-    /// 呼んだ名前の範囲。
-    pub call: TextRange,
-    called: Symbol,
-    is_exact: bool,
-    parameter: String,
+    place: Place,
     accepted: Type,
     given: Type,
+}
+
+/// 値を受け取る所。
+enum Place {
+    Argument {
+        /// 呼んだ名前の範囲。
+        call: TextRange,
+        called: Symbol,
+        is_exact: bool,
+        parameter: String,
+    },
+    Return,
 }
 
 impl Mismatch {
     /// 型違いに関わるクラス。
     pub(super) fn classes(&self) -> impl Iterator<Item = &str> {
-        let owner = match &self.called {
-            Symbol::Method { class, .. } => Some(&**class),
+        let owner = match &self.place {
+            Place::Argument {
+                called: Symbol::Method { class, .. },
+                ..
+            } => Some(&**class),
             _ => None,
         };
         let accepted = match &self.accepted {
@@ -39,21 +50,38 @@ impl Mismatch {
     }
 
     pub(super) fn diagnostic(&self) -> Diagnostic {
+        let (accepted, given) = (&self.accepted, self.given.generalize());
+        let (kind, message) = match &self.place {
+            Place::Argument {
+                called, parameter, ..
+            } => (
+                Kind::ArgumentType,
+                format!(
+                    "`{called}` の引数 `${parameter}` は `{accepted}` なので、`{given}` は渡せません"
+                ),
+            ),
+            Place::Return => (
+                Kind::ReturnType,
+                format!("戻り値の型は `{accepted}` なので、`{given}` は返せません"),
+            ),
+        };
         Diagnostic {
             range: self.range,
-            kind: Kind::ArgumentType,
-            message: format!(
-                "`{}` の引数 `${}` は `{}` なので、`{}` は渡せません",
-                self.called,
-                self.parameter,
-                self.accepted,
-                self.given.generalize()
-            ),
+            kind,
+            message,
+        }
+    }
+
+    /// 呼んだ名前の範囲。
+    pub(super) fn call(&self) -> Option<TextRange> {
+        match &self.place {
+            Place::Argument { call, .. } => Some(*call),
+            Place::Return => None,
         }
     }
 }
 
-/// 呼び出しから、必ず拒まれる引数を集める。
+/// 必ず拒まれる引数と戻り値を集める。
 pub(super) struct Mismatches<'a> {
     index: &'a Index,
     /// 呼ぶ側のファイルに `strict_types=1` がある。
@@ -85,34 +113,68 @@ impl Observer for Mismatches<'_> {
             if let Some(accepted) = self.rejects(parameter, &owner, given) {
                 self.found.push(Mismatch {
                     range: TextRange::of(argument.value()),
-                    call: received.range,
-                    called: received.called.clone(),
-                    is_exact: received.is_exact,
-                    parameter: parameter.name.to_string(),
+                    place: Place::Argument {
+                        call: received.range,
+                        called: received.called.clone(),
+                        is_exact: received.is_exact,
+                        parameter: parameter.name.to_string(),
+                    },
                     accepted: accepted.reduce(),
                     given: given.clone(),
                 });
             }
         }
     }
+
+    fn returning(&mut self, value: TextRange, given: &Type, declared: &Type) {
+        // 値を返せない関数の誤りと、`yield` のある関数の戻り値は、型では決まらない。
+        if matches!(declared, Type::Void | Type::Never) || may_be_generator(declared) {
+            return;
+        }
+        if self.judge().rejects(declared, given) {
+            self.found.push(Mismatch {
+                range: value,
+                place: Place::Return,
+                accepted: declared.clone().reduce(),
+                given: given.clone(),
+            });
+        }
+    }
+}
+
+/// `yield` のある関数に書ける型か。
+fn may_be_generator(declared: &Type) -> bool {
+    match declared {
+        Type::Union(types) => types.iter().any(may_be_generator),
+        Type::Nullable(inner) => may_be_generator(inner),
+        Type::Iterable | Type::Object | Type::Mixed => true,
+        other => other.class_name().is_some_and(|name| {
+            let mut generators = ["Generator", "Iterator", "Traversable"].iter();
+            generators.any(|generator| generator.eq_ignore_ascii_case(name))
+        }),
+    }
 }
 
 impl Mismatches<'_> {
     /// 上書きしたメソッドが呼ばれても、拒まれるか。
     pub(super) fn is_certain(&self, found: &Mismatch) -> bool {
-        arguments::is_certain(
-            self.index,
-            &found.called,
-            found.is_exact,
-            |class, method| {
-                let mut parameters = method.parameters.iter();
-                let parameter = parameters.find(|parameter| *parameter.name == *found.parameter);
-                parameter.is_some_and(|parameter| {
-                    self.rejects(parameter, &bound(class), &found.given)
-                        .is_some()
-                })
-            },
-        )
+        let Place::Argument {
+            called,
+            is_exact,
+            parameter: name,
+            ..
+        } = &found.place
+        else {
+            return true;
+        };
+        arguments::is_certain(self.index, called, *is_exact, |class, method| {
+            let mut parameters = method.parameters.iter();
+            let parameter = parameters.find(|parameter| *parameter.name == **name);
+            parameter.is_some_and(|parameter| {
+                self.rejects(parameter, &bound(class), &found.given)
+                    .is_some()
+            })
+        })
     }
 
     /// `given` を必ず拒むなら、受け取る型。`owner` は、宣言の中の `self` の指すクラス。
@@ -120,12 +182,15 @@ impl Mismatches<'_> {
         if !given.is_defined() {
             return None;
         }
-        let judge = Judge {
+        let accepted = parameter.checked()?.bind(owner, owner);
+        self.judge().rejects(&accepted, given).then_some(accepted)
+    }
+
+    fn judge(&self) -> Judge<'_> {
+        Judge {
             index: self.index,
             is_strict: self.is_strict,
-        };
-        let accepted = parameter.checked()?.bind(owner, owner);
-        judge.rejects(&accepted, given).then_some(accepted)
+        }
     }
 
     fn owner(&self, called: &Symbol) -> Type {

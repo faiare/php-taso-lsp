@@ -337,7 +337,14 @@ impl Analyzer<'_> {
                 }
             }
             Statement::Return(r#return) => {
-                let value = r#return.value.map(|value| self.expression(value));
+                let value = r#return.value.map(|value| {
+                    let r#type = self.expression(value);
+                    if let Some(declared) = &self.outcome.declared {
+                        let range = TextRange::of(value);
+                        self.observer.returning(range, &r#type, declared);
+                    }
+                    r#type
+                });
                 self.outcome.returned(value.unwrap_or(Type::Void));
                 return Flow::Leaves;
             }
@@ -719,6 +726,13 @@ impl Analyzer<'_> {
         if let Some((class, function)) = declared {
             let index = self.index;
             self.add_templates(index.function_templates(class, function));
+            let bound = match class.map(|class| class.kind) {
+                // 使うクラスを指すので、分からない。
+                Some(index::ClassKind::Trait) => Type::Missing,
+                _ => self.this_class(),
+            };
+            let returned = function.checked().map(|t| t.bind(&bound, &bound));
+            self.outcome.declared = returned.filter(Type::is_defined);
             let types = index.accepted(class, function);
             for (parameter, accepted) in function.parameters.iter().zip(types) {
                 let mut r#type = self.in_body(&accepted.r#type);

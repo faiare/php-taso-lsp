@@ -49,7 +49,9 @@ pub enum Kind {
     UndefinedClassConstant,
     UndefinedVariable,
     MissingArgument,
+    UnknownArgument,
     ArgumentType,
+    ReturnType,
     UnusedImport,
 }
 
@@ -90,7 +92,7 @@ struct Missing<'a> {
     names: Vec<(TextRange, Wanted)>,
     /// 指すものの分かった名前の始まり。同じ所を、違う型で 2 度評価することがある。
     known: Vec<u32>,
-    /// 引数の足りない呼び出し。
+    /// 引数の足りない呼び出しと、宣言にない名前の引数。
     calls: Vec<Call>,
     /// 値で渡す引数と、参照で渡す引数の始まり。
     values: HashSet<u32>,
@@ -99,11 +101,23 @@ struct Missing<'a> {
 }
 
 struct Call {
+    /// 知らせる範囲。
     range: TextRange,
     called: Symbol,
     is_exact: bool,
-    /// 足りない引数の名前。
+    /// 呼んだ名前。
+    name: TextRange,
+    /// 引数の名前。
     argument: String,
+    fault: Fault,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// 足りない。`is_verified` は、宣言の型を PHP で確かめてあるか。
+    Missing { is_verified: bool },
+    /// 宣言にない名前。
+    Unknown,
 }
 
 enum Wanted {
@@ -134,14 +148,29 @@ impl Observer for Missing<'_> {
                 self.values.insert(start);
             }
         }
-        if let Some(argument) = arguments::missing(&received) {
+        let mut add = |range, argument, fault| {
             self.calls.push(Call {
-                range: received.range,
+                range,
+                name: received.range,
                 called: received.called.clone(),
                 is_exact: received.is_exact,
                 argument,
+                fault,
             });
+        };
+        if let Some(parameter) = arguments::missing(&received) {
+            let is_verified = parameter.enforced;
+            let fault = Fault::Missing { is_verified };
+            add(received.range, parameter.name.to_string(), fault);
         }
+        if let Some(argument) = arguments::unknown(&received) {
+            let name = &argument.name;
+            add(TextRange::of(name), text(name.value), Fault::Unknown);
+        }
+    }
+
+    fn returning(&mut self, value: TextRange, r#type: &Type, declared: &Type) {
+        self.mismatches.returning(value, r#type, declared);
     }
 
     fn absent(&mut self, range: TextRange, absent: Absent) {
@@ -182,15 +211,22 @@ impl<'a> Missing<'a> {
             return Vec::new();
         }
         let certain = self.calls.iter().filter(|call| {
-            !context.is_uncertain(call.range)
-                // 標準の宣言は、省ける引数を省けないと書いているものがある。
-                && !arguments::is_builtin(index, &call.called)
-                && arguments::is_certain(index, &call.called, call.is_exact, |_, method| {
-                    arguments::requires(method, &call.argument)
+            // 標準の宣言は、省ける引数を省けないと書いているものや、名前の違うものがある。
+            let is_verified = match call.fault {
+                Fault::Missing { is_verified } => is_verified,
+                Fault::Unknown => false,
+            };
+            !context.is_uncertain(call.name)
+                && (is_verified || !arguments::is_builtin(index, &call.called))
+                && arguments::is_certain(index, &call.called, call.is_exact, |_, method| match call
+                    .fault
+                {
+                    Fault::Missing { .. } => arguments::requires(method, &call.argument),
+                    Fault::Unknown => !arguments::takes(&method.parameters, &call.argument),
                 })
         });
         let suspects = self.mismatches.found.iter().filter(|found| {
-            !context.is_uncertain(found.call)
+            !found.call().is_some_and(|call| context.is_uncertain(call))
                 && !context.is_unstable(found.range)
                 // 入れた版に合わせて、渡すものを変えていることがある。
                 && !found.classes().any(|class| context.excuses(class))
@@ -207,17 +243,35 @@ impl<'a> Missing<'a> {
                 suspects.contains(&found.range) && self.mismatches.is_certain(found)
             });
         }
-        let found = certain.map(|call| Diagnostic {
-            range: call.range,
-            kind: Kind::MissingArgument,
-            message: format!(
-                "`{}` に渡す引数 `${}` がありません",
-                call.called, call.argument
-            ),
+        let found = certain.map(|call| {
+            let (called, argument) = (&call.called, &call.argument);
+            let (kind, message) = match call.fault {
+                Fault::Missing { .. } => (
+                    Kind::MissingArgument,
+                    format!("`{called}` に渡す引数 `${argument}` がありません"),
+                ),
+                Fault::Unknown => (
+                    Kind::UnknownArgument,
+                    format!("`{called}` に引数 `${argument}` はありません"),
+                ),
+            };
+            Diagnostic {
+                range: call.range,
+                kind,
+                message,
+            }
         });
         found
             .chain(rejected.iter().map(mismatch::Mismatch::diagnostic))
             .collect()
+    }
+
+    /// phar の中のクラスを使うか。その phar の中で動き、中のほかのクラスも使える。
+    fn uses_archive(&self, index: &Index) -> bool {
+        self.names.iter().any(|(_, wanted)| match wanted {
+            Wanted::Class(name) => index.class(name).is_none() && is_in_archive(index, name),
+            _ => false,
+        })
     }
 
     /// 本当にないと言い切れるもの。
@@ -230,6 +284,7 @@ impl<'a> Missing<'a> {
     ) -> Vec<Diagnostic> {
         let mut context = None;
         let mut complete = None;
+        let mut in_archive = None;
         let mut found: Vec<Diagnostic> = Vec::new();
         for (range, wanted) in &self.names {
             if found.iter().any(|other| other.range == *range) || self.known.contains(&range.start)
@@ -253,9 +308,14 @@ impl<'a> Missing<'a> {
             if is_name && !*complete.get_or_insert_with(knows_every_name) {
                 continue;
             }
-            let Some((kind, message)) = wanted.judge(index) else {
+            let Some((kind, message)) = wanted.judge(index, context.is_made(*range)) else {
                 continue;
             };
+            if kind == Kind::UndefinedClass
+                && *in_archive.get_or_insert_with(|| self.uses_archive(index))
+            {
+                continue;
+            }
             if let Wanted::Member { object, name, .. } = wanted
                 && kind == Kind::UndefinedProperty
                 && (context.writes_unknown
@@ -288,7 +348,7 @@ impl Wanted {
     }
 
     /// 索引から分かる限りで、どこにもなければ、誤りの種類と文。
-    fn judge(&self, index: &Index) -> Option<(Kind, String)> {
+    fn judge(&self, index: &Index, is_exact: bool) -> Option<(Kind, String)> {
         let is_elsewhere = |name: &String| stubs::is_known_elsewhere(name);
         match self {
             Self::Class(name) => {
@@ -321,7 +381,7 @@ impl Wanted {
                 Some((Kind::UndefinedConstant, message))
             }
             Self::Member { object, kind, name } => {
-                let class = members::certain_owner(index, object, *kind, name)?;
+                let class = members::certain_owner(index, object, *kind, name, is_exact)?;
                 let class = &class.name;
                 Some(match kind {
                     MemberKind::Method => (

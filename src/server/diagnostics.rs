@@ -60,6 +60,8 @@ fn described(kind: Kind) -> (DiagnosticSeverity, &'static str) {
         // PHP は警告だけを出して、`null` として動き続ける。
         Kind::UndefinedVariable => (DiagnosticSeverity::WARNING, "undefined-variable"),
         Kind::MissingArgument => (DiagnosticSeverity::ERROR, "missing-argument"),
+        Kind::UnknownArgument => (DiagnosticSeverity::ERROR, "unknown-argument"),
+        Kind::ReturnType => (DiagnosticSeverity::ERROR, "return-type"),
         Kind::ArgumentType => (DiagnosticSeverity::ERROR, "argument-type"),
         Kind::UnusedImport => (DiagnosticSeverity::HINT, "unused-import"),
     }

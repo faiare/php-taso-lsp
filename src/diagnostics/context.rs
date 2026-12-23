@@ -56,6 +56,8 @@ pub(super) struct Context {
     uncertain: HashSet<u32>,
     /// 推論したものとは違う値のことのある引数の始まり。
     unstable: HashSet<u32>,
+    /// `(new A)->name` のように、ちょうどそのクラスのオブジェクトから読むメンバーの名前の始まり。
+    made: HashSet<u32>,
     /// 代入されるプロパティの名前。宣言がなくても、代入で作られる。
     written_properties: HashSet<String>,
     /// `$this->$name = 1` のように、名前の分からないプロパティに代入する。
@@ -109,6 +111,10 @@ impl Context {
 
     pub(super) fn is_unstable(&self, argument: TextRange) -> bool {
         self.unstable.contains(&argument.start)
+    }
+
+    pub(super) fn is_made(&self, member: TextRange) -> bool {
+        self.made.contains(&member.start)
     }
 
     pub(super) fn is_uncertain(&self, member: TextRange) -> bool {
@@ -211,6 +217,13 @@ impl Reader {
                 if self.varies(Node::Expression(argument.value())) {
                     let start = TextRange::of(argument.value()).start;
                     self.context.unstable.insert(start);
+                }
+            }
+            Node::Return(r#return) => {
+                if let Some(value) = r#return.value
+                    && self.varies(Node::Expression(value))
+                {
+                    self.context.unstable.insert(TextRange::of(value).start);
                 }
             }
             Node::UnaryPrefix(unary)
@@ -375,7 +388,11 @@ impl Reader {
 
     fn selected(&mut self, object: &Expression, selector: &ClassLikeMemberSelector) {
         if let ClassLikeMemberSelector::Identifier(name) = selector {
-            self.member(object, TextRange::of(name).start);
+            let start = TextRange::of(name).start;
+            self.member(object, start);
+            if is_made(object) {
+                self.context.made.insert(start);
+            }
         }
     }
 
@@ -465,6 +482,15 @@ fn assignments(node: Node, found: &mut Vec<(String, u32)>) {
         _ => {}
     }
     node.visit_children(|child| assignments(child, found));
+}
+
+/// `new A` か。
+fn is_made(object: &Expression) -> bool {
+    match object {
+        Expression::Parenthesized(inner) => is_made(inner.expression),
+        Expression::Instantiation(new) => matches!(new.class, Expression::Identifier(_)),
+        _ => false,
+    }
 }
 
 /// `foreach` の受け取る変数のほかに、代入する変数。

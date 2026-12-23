@@ -178,7 +178,7 @@ fn parameters_are_those_of_the_latest_php() {
         // 型は、版ごとの属性にしか書かれていない。
         (
             "pg_query",
-            &["PgSql\\Connection connection", "string query"],
+            &["PgSql\\Connection connection", "string query ="],
         ),
     ] {
         let found = written(&index.function(name).unwrap().parameters);

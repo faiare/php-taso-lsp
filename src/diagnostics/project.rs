@@ -60,7 +60,10 @@ fn leaves(autoload: &Value) -> bool {
             parts.any(|part| matches!(part, Component::ParentDir | Component::RootDir))
         }
         Value::Array(paths) => paths.iter().any(leaves),
-        Value::Object(paths) => paths.values().any(leaves),
+        Value::Object(paths) => paths
+            .iter()
+            // 除く場所は、パッケージからの相対のパスを `/` で始めて書く。
+            .any(|(key, paths)| key != "exclude-from-classmap" && leaves(paths)),
         _ => false,
     }
 }

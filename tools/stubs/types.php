@@ -5,7 +5,7 @@
  * （`check.sh` が使う）。
  *
  * 標準入力から `examples/signatures.rs` の出力を読む。1 行に、小文字の名前と、引数の位置（戻り値は `returned`）を
- * タブで区切る。この PHP にない関数とメソッドは、位置の代わりに `*` とする。
+ * タブで区切る。位置の後ろの `=` は、この PHP では省けるのに、省けないと宣言しているもの。この PHP にない関数とメソッドは、位置の代わりに `*` とする。
  */
 
 declare(strict_types=1);
@@ -70,7 +70,12 @@ while (($line = fgets(STDIN)) !== false) {
     foreach ($written as $position => $parameter) {
         [, $type] = [...explode(':', $parameter, 2), null];
         $actual = $function->getParameters()[$position] ?? null;
-        if ($type !== null && ! covers($type, $actual?->getType())) {
+        if (! str_ends_with(explode(':', $parameter, 2)[0], '=') && $actual?->isOptional() && ! $actual->isVariadic()) {
+            $found[$name][] = "$position=";
+        }
+        // 名前の違う引数は、名前を付けて渡したときに、足りないと誤る。
+        $name_differs = $actual !== null && rtrim(explode(':', $parameter, 2)[0], '=.') !== $actual->getName();
+        if ($name_differs || $type !== null && ! covers($type, $actual?->getType())) {
             $found[$name][] = $position;
         }
     }

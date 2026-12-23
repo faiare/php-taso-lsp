@@ -1,13 +1,13 @@
 //! 呼び出しに足りない引数。
 
-use mago_syntax::cst::Argument;
+use mago_syntax::cst::{Argument, NamedArgument};
 
 use crate::index::{Class, Function, Index, Parameter};
 use crate::infer::{Received, Symbol};
 use crate::names::text;
 
-/// 渡していない、省けない引数の名前。展開（`...$list`）があれば、何を渡すか分からないので `None`。
-pub(super) fn missing(received: &Received) -> Option<String> {
+/// 渡していない、省けない引数。展開（`...$list`）があれば、何を渡すか分からないので `None`。
+pub(super) fn missing<'a>(received: &Received<'a>) -> Option<&'a Parameter> {
     let arguments = received.arguments.iter();
     let mut names = Vec::new();
     let mut count = 0;
@@ -19,10 +19,9 @@ pub(super) fn missing(received: &Received) -> Option<String> {
         }
     }
     let mut rest = received.parameters.iter().skip(count);
-    let missing = rest.find(|parameter| {
+    rest.find(|parameter| {
         is_required(parameter) && !names.iter().any(|name| **name == *parameter.name)
-    })?;
-    Some(missing.name.to_string())
+    })
 }
 
 /// 引数のそれぞれと、受け取る宣言。展開（`...$list`）からは、位置が分からないので含まない。
@@ -43,6 +42,24 @@ pub(super) fn pairs<'a>(
         };
         Some((argument, parameter.or(variadic)))
     })
+}
+
+/// 宣言にない名前を付けた引数。
+pub(super) fn unknown<'a>(received: &Received<'a>) -> Option<&'a NamedArgument<'a>> {
+    let mut arguments = received.arguments.iter();
+    arguments.find_map(|argument| match argument {
+        Argument::Named(argument) => {
+            let is_unknown = !takes(received.parameters, &text(argument.name.value));
+            is_unknown.then_some(argument)
+        }
+        Argument::Positional(_) => None,
+    })
+}
+
+/// `name` という名前を付けて渡せるか。
+pub(super) fn takes(parameters: &[Parameter], name: &str) -> bool {
+    let mut parameters = parameters.iter();
+    parameters.any(|parameter| parameter.variadic || *parameter.name == *name)
 }
 
 /// `function` も、引数 `name` を省けないか。

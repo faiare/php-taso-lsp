@@ -42,15 +42,28 @@ const DOUBLES: [&str; 5] = [
     "Prophecy\\Prophecy\\ObjectProphecy",
 ];
 
+/// [`DOUBLES`] が索引にないときに、代わりのもののメソッドとみなす名前。
+const UNINDEXED_DOUBLES: [&str; 6] = [
+    "expects",
+    "method",
+    "shouldReceive",
+    "shouldHaveReceived",
+    "willReturn",
+    "reveal",
+];
+
 /// [`may_be_created`] で読むファイルの数の上限。超えれば、作るかもしれないとする。
 const MAX_FILES: usize = 50;
 
 /// `object` のクラスにも、その子孫にも、メンバー `name` がないと言い切れれば、そのクラス。
+///
+/// `is_exact` なら、子孫のオブジェクトではない。
 pub(super) fn certain_owner<'a>(
     index: &'a Index,
     object: &Type,
     kind: MemberKind,
     name: &str,
+    is_exact: bool,
 ) -> Option<&'a Class> {
     // `__construct` などは、宣言がなくても呼べるものがある。
     if name.starts_with("__") {
@@ -59,11 +72,12 @@ pub(super) fn certain_owner<'a>(
     let (path, class) = index.classes(class_name(object)?).next()?;
     let is_foreign = path.is_none_or(|path| path.iter().any(|part| part == "vendor"));
     // 値はいつも子クラスのもので、その子クラスが索引にないことがある。トレイトは、使う側のメンバーも使える。
-    let is_open = match class.kind {
-        ClassKind::Trait => true,
-        ClassKind::Interface => is_foreign,
-        ClassKind::Class | ClassKind::Enum => class.r#abstract,
-    };
+    let is_open = !is_exact
+        && match class.kind {
+            ClassKind::Trait => true,
+            ClassKind::Interface => is_foreign,
+            ClassKind::Class | ClassKind::Enum => class.r#abstract,
+        };
     let mut files = HashSet::default();
     if is_open && !matches!(kind, MemberKind::Constant | MemberKind::Case)
         || class.kind == ClassKind::Trait
@@ -81,12 +95,18 @@ pub(super) fn certain_owner<'a>(
         MemberKind::Property => index.property(class, name).is_some(),
         MemberKind::Constant | MemberKind::Case => index.constant(class, name).is_some(),
     };
-    if DOUBLES.iter().any(|double| has_member(double)) {
+    let has_doubles = DOUBLES.iter().any(|double| index.class(double).is_some());
+    if DOUBLES.iter().any(|double| has_member(double))
+        // PHPUnit を、別に入れて動かすことがある。
+        || !has_doubles && UNINDEXED_DOUBLES.iter().any(|n| n.eq_ignore_ascii_case(name))
+    {
         return None;
     }
     let descendants = index.descendants(&class.name);
     let mut descendants: Vec<&Class> = descendants.iter().map(|(_, class)| *class).collect();
-    if path.is_none() {
+    if is_exact {
+        descendants.clear();
+    } else if path.is_none() {
         // `descendants` は、標準のクラスを含まない。
         let all = index.all_classes();
         descendants.extend(all.filter(|other| index.is_subclass(&other.name, &class.name)));

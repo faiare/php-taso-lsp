@@ -14,6 +14,8 @@ pub(super) struct Outcome {
     /// キーは、書かれていなければ `None`。
     yielded: Vec<(Option<Type>, Type)>,
     is_generator: bool,
+    /// PHP が確かめる戻り値の型。
+    pub declared: Option<Type>,
 }
 
 impl Outcome {

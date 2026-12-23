@@ -316,7 +316,7 @@ fn members_of_classes_with_unknown_parents_are_left_alone() {
     let found = check_kinds(
         &PHP,
         "class A extends Gone {} (new A)->gone(); A::GONE;
-         class B {} class C extends B { use Lost; } (new B)->gone();",
+         class B {} class C extends B { use Lost; } function f(B $b) { $b->gone(); }",
     );
     assert_eq!(found, []);
 }
@@ -443,6 +443,9 @@ fn projects_are_complete_only_with_their_dependencies() {
     assert!(!is_complete(installed), "vendor/autoload.php がない");
     fs::write(root.join("vendor/autoload.php"), "").unwrap();
     assert!(is_complete(installed));
+    assert!(is_complete(
+        r#"{"autoload": {"psr-4": {"A\\": "src/"}, "exclude-from-classmap": ["/tests/"]}}"#
+    ));
     assert!(!is_complete(r#"{"type": "wordpress-plugin"}"#));
     assert!(!is_complete(r#"{"autoload": {"files": ["../lib/a.php"]}}"#));
     assert!(!is_complete("{"));
@@ -558,8 +561,6 @@ fn calls_that_may_have_enough_arguments_are_left_alone() {
     );
     // どちらの宣言が使われるか分からない。
     silent("if (PHP_VERSION_ID > 80000) { function f() {} } else { function f($a) {} } f();");
-    // 標準の宣言には、省けるかの書き誤りがある。
-    silent("array_push(); new DateTimeZone;");
     silent("function f($a) {} function g($a) {} if (function_exists('f')) { g(); }");
     silent("function f($a) {} if (version_compare('1', '2', '>=')) { f(1); } else { f(); }");
 }
@@ -693,5 +694,100 @@ fn overrides_that_refuse_too_are_reported() {
     silent(
         "interface I { function m($a); } class A implements I { function m($a = 1) {} }
         function f(I $i) { $i->m(); }",
+    );
+}
+
+#[test]
+fn values_that_the_return_type_always_refuses_are_reported() {
+    use Kind::ReturnType as Refused;
+    check(
+        "class A { function a(): int { return []; } function b(): ?string { return null; }
+            function c(): static { return $this; } function d(): self { return new B; }
+            function e(int $x): string { if ($x) { return $x; } return null; } }
+        class B {}
+        function f(): array { $v = 1; return $v; }
+        function g(): int { $f = function (): array { return []; }; return $f; }",
+        &[
+            (Refused, "[]"),
+            (Refused, "new B"),
+            (Refused, "null"),
+            (Refused, "$v"),
+            (Refused, "$f"),
+        ],
+    );
+    message(
+        "function f(): int { return []; }",
+        "戻り値の型は `int` なので、`array` は返せません",
+    );
+    silent(
+        "/** @return int */ function a() { return []; }
+        function b(): iterable { yield 1; return 2; }
+        function c(): Generator { yield 1; return 'a'; }
+        function d(): int { /** @var string $x */ $x = g(); return $x; }
+        function e(array $l): int { $n = null; foreach ($l as $i) { if ($n) { return $n; } $n = 1; } return 1; }
+        function g() { return $GLOBALS['a']; }
+        trait T { function t(): self { return new X; } } class X {}
+        interface I {} class C {} function h(C $c): I { return $c; }
+        function i(): string { return 1; }",
+    );
+}
+
+#[test]
+fn named_arguments_that_are_not_declared_are_reported() {
+    check(
+        "function f(int $a, $b = 1) {} class A { function m($x) {} } class B extends A { function m($y) {} }
+        final class C { function __construct(public int $id) {} }
+        function g(A $a) { $a->m(z: 1, x: 1); $a->m(x: 1, y: 2); }
+        f(a: 1, c: 2); new C(id: 1, name: 'a');",
+        &[
+            (Kind::UnknownArgument, "z"),
+            (Kind::UnknownArgument, "c"),
+            (Kind::UnknownArgument, "name"),
+        ],
+    );
+    silent("function f(...$all) {} f(a: 1);");
+}
+
+#[test]
+fn calls_to_php_itself_without_enough_arguments_are_reported() {
+    check(
+        "str_replace('a'); (new DateTime)->modify(); mt_rand(); strtr('a', []); get_class();
+        implode(['a']); array_walk($argv, 'trim'); new DateTimeZone;",
+        &[
+            (Kind::MissingArgument, "str_replace"),
+            (Kind::MissingArgument, "modify"),
+            (Kind::MissingArgument, "DateTimeZone"),
+        ],
+    );
+}
+
+#[test]
+fn members_absent_from_a_new_object_are_reported() {
+    let code = "class Mine extends DateTime { function __call($a, $b) {} }
+        (new DateTime)->nothing(); function f(DateTime $d) { $d->nothing(); }";
+    check(code, &[(Kind::UndefinedMethod, "nothing")]);
+}
+
+#[test]
+fn doubles_are_left_alone_without_phpunit() {
+    silent("class A {} function f(A $a) { $a->expects(1)->method('b'); }");
+}
+
+#[test]
+fn files_running_in_an_archive_use_its_other_classes() {
+    let loader =
+        "spl_autoload_register(fn ($c) => str_starts_with($c, 'Phar\\\\') && require 'phar://x');";
+    check_in(
+        &PHP,
+        &[
+            ("a.php", "new Phar\\Inside; new Bundled\\Node;"),
+            ("b.php", loader),
+        ],
+        &[],
+    );
+    check_in(
+        &PHP,
+        &[("a.php", "new Bundled\\Node;"), ("b.php", loader)],
+        &[(Kind::UndefinedClass, "Node")],
     );
 }
