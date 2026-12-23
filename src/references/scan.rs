@@ -78,10 +78,12 @@ pub(crate) fn scan(
         block: Block::default(),
         blocks: Vec::new(),
         anonymous: Vec::new(),
+        strings: Vec::new(),
         hits: Hits::default(),
     };
     Node::Program(program).visit_children(|child| scanner.visit(child));
     scanner.close_block();
+    scanner.known_strings();
     if let Target::Class(name) = target {
         scanner.documented(program, name);
     }
@@ -107,6 +109,8 @@ struct Scanner<'a> {
     blocks: Vec<Block>,
     /// 囲んでいる無名クラスの、直接の祖先の名前。
     anonymous: Vec<Vec<String>>,
+    /// 探す名前を含む文字列の、中身の範囲。ソースの順。
+    strings: Vec<TextRange>,
     hits: Hits,
 }
 
@@ -524,8 +528,9 @@ impl Scanner<'_> {
             if member.is(symbol) {
                 return Reach::Certain;
             }
+            // 探す宣言と同じ名前なら、別のクラスのもの。
             let aliased = matches!(symbol, Symbol::Method { name, .. }
-                if !name.eq_ignore_ascii_case(&access.written));
+                if !name.eq_ignore_ascii_case(&access.written) && !member.is_declared_as(name));
             if !aliased {
                 return Reach::Not;
             }
@@ -670,12 +675,37 @@ impl Scanner<'_> {
 
     // 文字列。
 
+    /// 推論がメソッドの名前と分かった文字列は、確かな参照か、別のもの。
+    fn known_strings(&mut self) {
+        let Target::Member(member) = self.target else {
+            return;
+        };
+        if self.strings.is_empty() {
+            return;
+        }
+        for (range, symbol) in &self.answers.symbols {
+            let after = self.strings.partition_point(|s| s.start <= range.start);
+            let string = after.checked_sub(1).map(|at| self.strings[at]);
+            let length = (range.end - range.start) as usize;
+            if length != member.name.len() || string.is_none_or(|s| range.end > s.end) {
+                continue;
+            }
+            self.hits.maybe.retain(|maybe| maybe != range);
+            if member.is(symbol) {
+                self.hits.references.push(*range);
+            }
+        }
+    }
+
     /// 文字列は、名前として使われるか分からないので、確かな参照とはしない。
     fn string(&mut self, string: &LiteralString) {
         let Some((content, range)) = string_content(string) else {
             return;
         };
         let value = text(string.value.unwrap_or(content));
+        if contains_word(&value, self.target.name()) {
+            self.strings.push(range);
+        }
         // `Foo::bar` と `Foo@bar`。
         let split = value.split_once("::").or_else(|| value.split_once('@'));
         let class = split.map_or(&*value, |(class, _)| class);
@@ -707,6 +737,12 @@ impl Scanner<'_> {
             self.hits.maybe.push(TextRange::at(start, name.len()));
         }
     }
+}
+
+/// 大文字と小文字を区別せずに、単語 `word` を含むか。
+fn contains_word(text: &str, word: &str) -> bool {
+    let mut words = text.as_bytes().split(|byte| !is_word_byte(*byte));
+    words.any(|found| found.eq_ignore_ascii_case(word.as_bytes()))
 }
 
 /// 祖先のどれかから受け継ぐもの。1 つでも確かなら確か。

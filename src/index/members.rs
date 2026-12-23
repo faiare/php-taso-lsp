@@ -284,7 +284,7 @@ impl Index {
         })
     }
 
-    fn is_subclass(&self, class: &str, parent: &str) -> bool {
+    pub(crate) fn is_subclass(&self, class: &str, parent: &str) -> bool {
         self.class(class).is_some_and(|class| {
             let mut ancestors = self.lineage(class);
             ancestors.any(|(ancestor, _)| ancestor.name.eq_ignore_ascii_case(parent))
@@ -292,7 +292,10 @@ impl Index {
     }
 
     /// 自身・トレイト・親・インターフェースの順の、クラスと、その中の `self` の指すクラス。
-    fn lineage<'a>(&'a self, class: &'a Class) -> impl Iterator<Item = (&'a Class, &'a Arc<str>)> {
+    pub(crate) fn lineage<'a>(
+        &'a self,
+        class: &'a Class,
+    ) -> impl Iterator<Item = (&'a Class, &'a Arc<str>)> {
         let mut pending: Vec<(&Class, &Arc<str>)> = vec![(class, &class.name)];
         // 自分自身を継承する書きかけのコードで止まらないように、見たクラスを覚える。
         let mut seen: Vec<&str> = Vec::new();

@@ -19,6 +19,7 @@ use mago_allocator::LocalArena;
 use mago_syntax::cst::Program;
 use rayon::prelude::*;
 
+use crate::framework;
 use crate::index::Index;
 use crate::infer::Symbol;
 use crate::parse::{TextRange, parse};
@@ -91,7 +92,7 @@ pub fn find(project: &Project, file: &Path, symbol: &Symbol) -> Result<Reference
     let declarations = project.declarations(symbol);
     let outside = project.reaches_outside(symbol);
     let mut found = References::default();
-    let mut aliases = BTreeSet::new();
+    let mut aliases = BTreeSet::from_iter(framework::other_names(project.index, symbol));
     let mut files = Vec::new();
     for (path, hits) in project.scan(&target, outside, None)? {
         aliases.extend(hits.aliases.iter().map(|name| name.to_ascii_lowercase()));

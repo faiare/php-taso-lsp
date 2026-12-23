@@ -5,13 +5,22 @@ app/Enums/PostStatus.php:14 label decl: App\Enums\PostStatus::label
 app/Enums/PostStatus.php:19 Published def: App\Enums\PostStatus::Published
 app/Enums/PostStatus.php:20 Published none: 
 app/Enums/PostStatus.php:6 PostStatus decl: App\Enums\PostStatus
+app/Http/Controllers/DraftController.php:12 latest decl: App\Http\Controllers\DraftController::latest
+app/Http/Controllers/DraftController.php:15 $desk type: App\Services\DraftDesk
+app/Http/Controllers/DraftController.php:18 waiting none: 
+app/Http/Controllers/DraftController.php:19 waiting def: App\Services\DraftDesk::waiting
+app/Http/Controllers/DraftController.php:20 waiting def: App\Services\DraftDesk::waiting
+app/Http/Controllers/DraftController.php:25 titled decl: App\Http\Controllers\DraftController::titled
 app/Http/Controllers/PostController.php:12 PostController decl: App\Http\Controllers\PostController
 app/Http/Controllers/PostController.php:15 index decl: App\Http\Controllers\PostController::index
 app/Http/Controllers/PostController.php:19 published def: App\Models\Post::published
+app/Http/Controllers/PostController.php:20 latest def: Illuminate\Database\Eloquent\Builder::latest
 app/Http/Controllers/PostController.php:23 response def: response
 app/Http/Controllers/PostController.php:28 show decl: App\Http\Controllers\PostController::show
 app/Http/Controllers/PostController.php:31 $post type: App\Models\Post
 app/Http/Controllers/PostController.php:32 load def: Illuminate\Database\Eloquent\Model::load
+app/Http/Controllers/PostController.php:33 author def: App\Models\Post::author
+app/Http/Controllers/PostController.php:34 comments def: App\Models\Post::comments
 app/Http/Controllers/PostController.php:44 $request type: App\Http\Requests\StorePostRequest
 app/Http/Controllers/PostController.php:45 validated def: Illuminate\Foundation\Http\FormRequest::validated
 app/Http/Controllers/PostController.php:55 publish decl: App\Http\Controllers\PostController::publish
@@ -34,6 +43,12 @@ app/Models/Concerns/HasSlug.php:13 makeSlug decl: App\Models\Concerns\HasSlug::m
 app/Models/Concerns/HasSlug.php:16 $source type: string
 app/Models/Concerns/HasSlug.php:17 slugSource def: App\Models\Concerns\HasSlug::slugSource
 app/Models/Concerns/HasSlug.php:20 slug def: Illuminate\Support\Str::slug
+app/Models/Draft.php:16 PostStatus def: App\Enums\PostStatus
+app/Models/Draft.php:26 Comment def: App\Models\Comment
+app/Models/Draft.php:30 scopeTitled decl: App\Models\Draft::scopeTitled
+app/Models/Draft.php:36 getShortTitleAttribute decl: App\Models\Draft::getShortTitleAttribute
+app/Models/Draft.php:43 bodyLength decl: App\Models\Draft::bodyLength
+app/Models/Draft.php:6 PostStatus def: App\Enums\PostStatus
 app/Models/Post.php:22 HasSlug def: App\Models\Concerns\HasSlug
 app/Models/Post.php:25 title none: 
 app/Models/Post.php:29 author decl: App\Models\Post::author
@@ -57,14 +72,47 @@ app/Models/Post.php:77 PostStatus def: App\Enums\PostStatus
 app/Models/User.php:11 Authenticatable def: Illuminate\Foundation\Auth\User
 app/Models/User.php:22 hasMany def: Illuminate\Database\Eloquent\Concerns\HasRelationships::hasMany
 app/Models/User.php:23 Post def: App\Models\Post
-app/Providers/AppServiceProvider.php:14 Newsletter def: App\Mail\Newsletter
 app/Providers/AppServiceProvider.php:15 Newsletter def: App\Mail\Newsletter
-app/Providers/AppServiceProvider.php:16 app def: Illuminate\Support\ServiceProvider::$app
-app/Providers/AppServiceProvider.php:17 singleton def: Illuminate\Contracts\Container\Container::singleton
-app/Providers/AppServiceProvider.php:18 make def: App\Mail\Message::make
+app/Providers/AppServiceProvider.php:16 Newsletter def: App\Mail\Newsletter
+app/Providers/AppServiceProvider.php:17 app def: Illuminate\Support\ServiceProvider::$app
+app/Providers/AppServiceProvider.php:18 singleton def: Illuminate\Contracts\Container\Container::singleton
+app/Providers/AppServiceProvider.php:19 make def: App\Mail\Message::make
 app/Providers/AppServiceProvider.php:6 Newsletter def: App\Mail\Newsletter
+app/Services/DraftDesk.php:16 waiting decl: App\Services\DraftDesk::waiting
+app/Services/DraftDesk.php:19 whereNotNull def: Illuminate\Database\Query\Builder::whereNotNull
+app/Services/DraftDesk.php:20 count def: Illuminate\Database\Query\Builder::count
+app/Services/DraftDesk.php:27 $user type: App\Models\User|null
+app/Services/DraftDesk.php:28 user def: Illuminate\Contracts\Auth\Guard::user
+app/Services/DraftDesk.php:30 $query type: Illuminate\Database\Eloquent\Builder<App\Models\Draft>
+app/Services/DraftDesk.php:31 titled def: App\Models\Draft::scopeTitled
+app/Services/DraftDesk.php:32 with def: Illuminate\Database\Eloquent\Builder::with
+app/Services/DraftDesk.php:33 notes def: App\Models\Draft::notes
+app/Services/DraftDesk.php:35 $found type: int
+app/Services/DraftDesk.php:36 whereHas def: Illuminate\Database\Eloquent\Concerns\QueriesRelationships::whereHas
+app/Services/DraftDesk.php:37 owner def: App\Models\Draft::owner
+app/Services/DraftDesk.php:38 titled def: App\Models\Draft::scopeTitled
+app/Services/DraftDesk.php:39 orderBy def: Illuminate\Database\Query\Builder::orderBy
+app/Services/DraftDesk.php:47 $owner type: App\Models\User
+app/Services/DraftDesk.php:48 owner def: App\Models\Draft::owner
+app/Services/DraftDesk.php:50 $notes type: Illuminate\Database\Eloquent\Collection<int, App\Models\Comment>
+app/Services/DraftDesk.php:51 notes def: App\Models\Draft::notes
+app/Services/DraftDesk.php:53 $short type: string
+app/Services/DraftDesk.php:54 short_title def: App\Models\Draft::getShortTitleAttribute
+app/Services/DraftDesk.php:56 $length type: int
+app/Services/DraftDesk.php:57 body_length def: App\Models\Draft::bodyLength
+app/Services/DraftDesk.php:59 $status type: App\Enums\PostStatus|null
+app/Services/DraftDesk.php:60 status none: 
+app/Services/DraftDesk.php:62 $checked type: Illuminate\Support\Carbon|null
+app/Services/DraftDesk.php:63 checked_at none: 
+app/Services/DraftDesk.php:65 $day type: string|null
+app/Services/DraftDesk.php:66 toDateString def: Carbon\Traits\Converter::toDateString
+app/Services/DraftDesk.php:68 label def: App\Enums\PostStatus::label
+app/Services/DraftDesk.php:7 Auth def: Illuminate\Support\Facades\Auth
+app/Services/PostPublisher.php:10 DB def: Illuminate\Support\Facades\DB
 app/Services/PostPublisher.php:15 Newsletter def: App\Mail\Newsletter
 app/Services/PostPublisher.php:16 $newsletter decl: App\Services\PostPublisher::$newsletter
+app/Services/PostPublisher.php:24 DB def: Illuminate\Support\Facades\DB
+app/Services/PostPublisher.php:25 transaction def: Illuminate\Database\Concerns\ManagesTransactions::transaction
 app/Services/PostPublisher.php:26 $item def: @item
 app/Services/PostPublisher.php:28 $item type: App\Contracts\Publishable
 app/Services/PostPublisher.php:29 publish def: App\Contracts\Publishable::publish
@@ -72,7 +120,9 @@ app/Services/PostPublisher.php:33 $item def: @item
 app/Services/PostPublisher.php:34 $item type: App\Contracts\Publishable
 app/Services/PostPublisher.php:39 newsletter def: App\Services\PostPublisher::$newsletter
 app/Services/PostPublisher.php:40 publish def: App\Mail\Newsletter::publish
+app/Services/PostPublisher.php:42 $author type: App\Models\User|null
 app/Services/PostPublisher.php:43 $item type: App\Models\Post
+app/Services/PostPublisher.php:44 author def: App\Models\Post::author
 app/Services/PostPublisher.php:47 newsletter def: App\Services\PostPublisher::$newsletter
 app/Services/PostPublisher.php:48 summary def: App\Mail\Newsletter::summary
 app/Services/PostPublisher.php:57 publish maybe: App\Contracts\Publishable::publish
@@ -86,9 +136,15 @@ app/Services/PostReport.php:103 $status type: App\Enums\PostStatus
 app/Services/PostReport.php:104 PostStatus def: App\Enums\PostStatus
 app/Services/PostReport.php:105 PostStatus def: App\Enums\PostStatus
 app/Services/PostReport.php:21 query def: Illuminate\Database\Eloquent\Model::query
+app/Services/PostReport.php:22 published def: App\Models\Post::published
+app/Services/PostReport.php:23 with def: Illuminate\Database\Eloquent\Builder::with
+app/Services/PostReport.php:24 comments def: App\Models\Post::comments
+app/Services/PostReport.php:25 get def: Illuminate\Database\Eloquent\Builder::get
 app/Services/PostReport.php:28 $posts def: @posts
 app/Services/PostReport.php:43 Comment def: App\Models\Comment
 app/Services/PostReport.php:48 $post def: @post
+app/Services/PostReport.php:49 comments def: App\Models\Post::comments
+app/Services/PostReport.php:50 filter def: Illuminate\Support\Collection::filter
 app/Services/PostReport.php:51 Comment def: App\Models\Comment
 app/Services/PostReport.php:53 $minimum def: @minimum
 app/Services/PostReport.php:55 $length type: int
@@ -96,8 +152,12 @@ app/Services/PostReport.php:56 $comment def: @comment
 app/Services/PostReport.php:57 $comment type: App\Models\Comment
 app/Services/PostReport.php:6 PostStatus def: App\Enums\PostStatus
 app/Services/PostReport.php:60 $minimum type: int
+app/Services/PostReport.php:64 $long type: Illuminate\Database\Eloquent\Collection<int, App\Models\Comment>
+app/Services/PostReport.php:65 sortByDesc def: Illuminate\Support\Collection::sortByDesc
 app/Services/PostReport.php:66 Comment def: App\Models\Comment
 app/Services/PostReport.php:67 $other type: App\Models\Comment
+app/Services/PostReport.php:68 first def: Illuminate\Support\Collection::first
+app/Services/PostReport.php:77 find def: Illuminate\Database\Eloquent\Builder::find
 app/Services/PostReport.php:8 Newsletter def: App\Mail\Newsletter
 app/Services/PostReport.php:80 Newsletter def: App\Mail\Newsletter
 app/Services/PostReport.php:81 $empty type: App\Mail\Newsletter
@@ -118,12 +178,18 @@ database/factories/PostFactory.php:33 Published def: App\Enums\PostStatus::Publi
 database/factories/PostFactory.php:6 PostStatus def: App\Enums\PostStatus
 database/migrations/2026_01_01_000000_create_tables.php:22 title none: 
 database/migrations/2026_01_01_000000_create_tables.php:29 comments none: 
-routes/api.php:10 PostController def: App\Http\Controllers\PostController
-routes/api.php:13 PostController def: App\Http\Controllers\PostController
-routes/api.php:15 PostController def: App\Http\Controllers\PostController
-routes/api.php:18 PostController def: App\Http\Controllers\PostController
-routes/api.php:4 PostController def: App\Http\Controllers\PostController
-routes/api.php:8 Route def: Illuminate\Support\Facades\Route
+routes/api.php:10 get def: Illuminate\Routing\Router::get
+routes/api.php:11 PostController def: App\Http\Controllers\PostController
+routes/api.php:12 index def: App\Http\Controllers\PostController::index
+routes/api.php:14 PostController def: App\Http\Controllers\PostController
+routes/api.php:16 PostController def: App\Http\Controllers\PostController
+routes/api.php:17 show def: App\Http\Controllers\PostController::show
+routes/api.php:19 PostController def: App\Http\Controllers\PostController
+routes/api.php:20 publish def: App\Http\Controllers\PostController::publish
+routes/api.php:23 latest def: App\Http\Controllers\DraftController::latest
+routes/api.php:25 titled def: App\Http\Controllers\DraftController::titled
+routes/api.php:5 PostController def: App\Http\Controllers\PostController
+routes/api.php:9 Route def: Illuminate\Support\Facades\Route
 src/Command/ExportBooksCommand.php:13 AsCommand def: Symfony\Component\Console\Attribute\AsCommand
 src/Command/ExportBooksCommand.php:23 $io type: Symfony\Component\Console\Style\SymfonyStyle
 src/Command/ExportBooksCommand.php:24 writeln def: Symfony\Component\Console\Style\SymfonyStyle::writeln

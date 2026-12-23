@@ -11,6 +11,7 @@ use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::framework;
 use crate::index::Index;
 use crate::infer::Symbol;
 use crate::parse::TextRange;
@@ -24,7 +25,7 @@ use crate::references::{
 pub struct Rename {
     /// 新しい名前に置き換える範囲。ファイルと位置の順。
     pub edits: Vec<Location>,
-    /// 同じ名前だが、その記号を指すか分からないので、変えないもの。
+    /// 同じ名前だが、その記号を指すか分からないので、変えないもの。別の綴りで使っているものも含む。
     pub maybe: Vec<Location>,
     /// クラスと同じ名前だったファイルと、新しい名前に合わせたパス（PSR-4）。
     pub files: Vec<(PathBuf, PathBuf)>,
@@ -320,8 +321,25 @@ impl<'a> Renaming<'a> {
             }
         }
 
-        let target = Target::Member(Member::new(kind, name, owners(), project.index));
-        for (path, hits) in project.scan(&target, false, None)? {
+        let member = Member::new(kind, name, owners(), project.index);
+        // フレームワークが別の綴りで呼ぶもの（スコープなど）は、新しい綴りが決まらないので知らせるだけ。
+        if kind == MemberKind::Method {
+            for owner in owners() {
+                let symbol = Symbol::Method {
+                    class: owner.into(),
+                    name: name.into(),
+                };
+                for other in framework::other_names(project.index, &symbol) {
+                    let target = Target::Member(member.renamed(other));
+                    for (path, hits) in project.scan(&target, false, None)? {
+                        let found = hits.references.into_iter().chain(hits.maybe);
+                        let found = found.map(|range| located(&path, range));
+                        self.result.maybe.extend(found);
+                    }
+                }
+            }
+        }
+        for (path, hits) in project.scan(&Target::Member(member), false, None)? {
             self.add(&path, hits);
         }
         for ((path, range), owner) in declared.iter().zip(owners()) {

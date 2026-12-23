@@ -48,7 +48,8 @@ impl<'a> Analyzer<'a> {
     }
 
     pub(super) fn call(&mut self, call: &Call) -> Type {
-        let (member, null_safe_object) = match call {
+        let mut null_safe_object = None;
+        let (receiver, mut member) = match call {
             Call::Function(call) => {
                 let Expression::Identifier(name) = call.function else {
                     let callee = self.expression(call.function);
@@ -63,20 +64,34 @@ impl<'a> Analyzer<'a> {
                 }
                 let member = self.named_function(name);
                 self.pass_references(&call.argument_list, &member);
-                return member.r#type;
+                let made = self.framework.returned(member.symbol.as_ref(), &arguments);
+                return made.unwrap_or(member.r#type);
             }
             Call::Method(call) => {
                 let object = self.expression(call.object);
-                (self.method(&object, None, &call.method), None)
+                let member = self.method(&object, None, &call.method);
+                (object, member)
             }
             Call::NullSafeMethod(call) => {
                 let object = self.expression(call.object);
-                (self.method(&object, None, &call.method), Some(object))
+                let member = self.method(&object, None, &call.method);
+                null_safe_object = Some(object.clone());
+                (object, member)
             }
-            Call::StaticMethod(call) => (self.static_method(call.class, &call.method), None),
+            Call::StaticMethod(call) => self.static_method(call.class, &call.method),
         };
         let list = call.get_argument_list();
-        self.arguments(list);
+        let arguments = self.arguments(list);
+        let called = member.symbol.as_ref();
+        let named = self
+            .framework
+            .names_in(call, called, &receiver, &self.names);
+        for (range, symbol) in named {
+            self.observer.reference(range, Some(&symbol));
+        }
+        if let Some(made) = self.framework.returned(called, &arguments) {
+            member.r#type = made;
+        }
         self.pass_references(list, &member);
         match null_safe_object {
             Some(object) => null_safe(&object, member.r#type),
@@ -113,16 +128,18 @@ impl<'a> Analyzer<'a> {
         })
     }
 
+    /// `::` の左のクラスと、そのメソッド。
     pub(super) fn static_method(
         &mut self,
         class: &Expression,
         selector: &ClassLikeMemberSelector,
-    ) -> Member<'a> {
+    ) -> (Type, Member<'a>) {
         let object = self.static_class(class);
         // `parent::` と `self::` は、いまのオブジェクトのまま呼ぶ。
         let forwards = matches!(class, Expression::Parent(_) | Expression::Self_(_));
         let r#static = forwards.then(|| self.this_class());
-        self.method(&object, r#static.as_ref(), selector)
+        let member = self.method(&object, r#static.as_ref(), selector);
+        (object, member)
     }
 
     /// `object` のメソッド。`static` は、メソッドの中の `static` の指す型（なければ `object`）。
@@ -156,20 +173,33 @@ impl<'a> Analyzer<'a> {
                 .index
                 .class(class)
                 .and_then(|class| enum_method(class, name));
-            let Some(found) = self.index.method(class, name) else {
+            let found = self.index.method(class, name);
+            let from = self.class.as_deref();
+            let method = self.framework.method((class, name), object, from, found);
+            let Some(method) = method else {
                 return implicit.map(Member::from);
             };
+            let (found, object) = (method.found, &method.object);
             if !found.is_declared {
-                return Some(bound(&found, &found.r#type, object).into());
+                let declared = || bound(&found, &found.r#type, object);
+                return Some(method.returned.unwrap_or_else(declared).into());
             }
             let symbol = Symbol::Method {
                 class: found.owner.name.clone(),
                 name: found.member.name.clone(),
             };
-            let returned = self.returned(found.member, &found.r#type, &symbol);
+            let returned = match method.returned {
+                Some(returned) => returned,
+                None => bound(
+                    &found,
+                    &self.returned(found.member, &found.r#type, &symbol),
+                    object,
+                ),
+            };
             let parameters = &found.member.parameters;
+            let parameters = parameters.get(method.supplied..).unwrap_or_default();
             Some(Member {
-                r#type: implicit.unwrap_or_else(|| bound(&found, &returned, object)),
+                r#type: implicit.unwrap_or(returned),
                 callable: Some(Callable {
                     types: parameters
                         .iter()
@@ -182,13 +212,35 @@ impl<'a> Analyzer<'a> {
         })
     }
 
-    fn property(&mut self, object: &Type, name: &str, range: TextRange) -> Type {
+    /// `through_instance` なら、`->` で読む。
+    fn property(
+        &mut self,
+        object: &Type,
+        name: &str,
+        range: TextRange,
+        through_instance: bool,
+    ) -> Type {
         let member = each_class(object, &|class, object| {
             let implicit = self
                 .index
                 .class(class)
                 .and_then(|class| enum_property(class, name));
-            let Some(found) = self.index.property(class, name) else {
+            let found = self.index.property(class, name);
+            if through_instance
+                && !found.as_ref().is_some_and(|found| found.is_declared)
+                && let Some(property) = self.framework.property(class, name, object)
+            {
+                // `@property` は、書いた人が決めた型。
+                let documented = found.map(|found| bound(&found, &found.r#type, object));
+                return Some(Member {
+                    r#type: documented
+                        .filter(Type::is_defined)
+                        .unwrap_or(property.r#type),
+                    callable: None,
+                    symbol: property.symbol,
+                });
+            }
+            let Some(found) = found else {
                 return implicit.map(Member::from);
             };
             Some(Member {
@@ -211,7 +263,7 @@ impl<'a> Analyzer<'a> {
             self.selector(selector);
             return Type::Missing;
         };
-        self.property(object, &text(name.value), TextRange::of(name))
+        self.property(object, &text(name.value), TextRange::of(name), true)
     }
 
     /// `$this` のプロパティに入れた値の型を覚える。`key` は [`super::narrow::property`] の名前。
@@ -273,7 +325,8 @@ impl<'a> Analyzer<'a> {
                     return Type::Missing;
                 };
                 let name = variable_name(variable);
-                self.property(&class, &name, TextRange::of(variable).last(name.len()))
+                let range = TextRange::of(variable).last(name.len());
+                self.property(&class, &name, range, false)
             }
             Access::ClassConstant(access) => {
                 let class = self.static_class(access.class);

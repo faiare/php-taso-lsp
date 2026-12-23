@@ -39,11 +39,11 @@ class PostPublisher
         //     ^^^^^^^^^^ def: App\Services\PostPublisher::$newsletter
         //                 ^^^^^^^ def: App\Mail\Newsletter::publish
         $author = $item->author;
-        // <- type(laravel): App\Models\User
+        // <- type(laravel): App\Models\User|null
         //        ^^^^^ type: App\Models\Post
         //               ^^^^^^ def(laravel): App\Models\Post::author
 
-        return $this->newsletter->summary().' by '.$author->name;
+        return $this->newsletter->summary().' by '.$author?->name;
         //            ^^^^^^^^^^ def: App\Services\PostPublisher::$newsletter
         //                        ^^^^^^^ def: App\Mail\Newsletter::summary
     }

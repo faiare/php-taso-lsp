@@ -15,6 +15,16 @@ abstract class Sample
     /** アプリを起動し、すべての注釈を通るように動かす。 */
     abstract public function run(string $root): void;
 
+    /**
+     * メソッド `$method` を使うときの、フレームワークが決めた別の綴り。
+     *
+     * @return list<string>
+     */
+    public function spellings(string $method): array
+    {
+        return [];
+    }
+
     /** 総称型の引数にあたる値。反復して確かめるものと、総称型でないものは null。 */
     public function argument(object $value): ?object
     {
