@@ -5,6 +5,7 @@
 
 mod completion;
 mod diagnostics;
+mod documentation;
 mod moved;
 mod php_files;
 mod pointed;

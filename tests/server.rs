@@ -1983,14 +1983,22 @@ function f(Later $a, Date|Other $b, Date|null $c) {
     let path = root.join("a.php");
     let mut client = Client::open(&root, &json!({}));
     for (needle, line, hover) in [
-        ("addMonth()->", 3, "Date::addMonth(int $value = 1): static"),
+        (
+            "addMonth()->",
+            3,
+            "Date::addMonth(int $value = 1): static\n\n1 か月足す",
+        ),
         ("year;", 7, "Date::$year: int"),
         (
             "tomorrow();",
             4,
             "Date::tomorrow(array $a = [1, (2)], $b = null): Date",
         ),
-        ("addMonth(2)", 3, "Date::addMonth(int $value = 1): static"),
+        (
+            "addMonth(2)",
+            3,
+            "Date::addMonth(int $value = 1): static\n\n1 か月足す",
+        ),
         ("real(); $b", 9, "Date::real(): int"),
     ] {
         let at = place(text, needle);
@@ -2686,5 +2694,46 @@ class A { const C = '
             matches!(lines[..], ["```php", line, "```"] if !line.starts_with("```")),
             "{column}: {hover}"
         );
+    }
+}
+
+#[test]
+fn hovers_show_descriptions() {
+    let source = "<?php
+/**
+ * 記事。
+ *
+ * @property int $views 見られた数
+ * @method static self make(int $a) 新しく作る
+ * @method void bare()
+ */
+class A {
+    /**
+     * 公開する。
+     * 戻せない。
+     *
+     * @return void
+     */
+    function publish() {}
+}
+$a = new A; $a->views; A::make(1); $a->publish(); $a->bare();
+";
+    let root = project("descriptions", &[("a.php", source)]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open(&path, source);
+    for (needle, hover) in [
+        ("new A", "class A\n\n記事。"),
+        ("$a->views", "A::$views: int\n\n見られた数"),
+        ("A::make", "A::make(int $a): A\n\n新しく作る"),
+        (
+            "$a->publish",
+            "A::publish(): void\n\n公開する。\n戻せない。",
+        ),
+        ("$a->bare", "A::bare(): void"),
+    ] {
+        let line = source.lines().last().unwrap();
+        let column = line.find(needle).unwrap() + needle.len() - 1;
+        assert_eq!(client.hover(&path, (17, column)), hover);
     }
 }

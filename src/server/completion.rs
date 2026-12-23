@@ -5,19 +5,13 @@ use lsp_types::{
     MarkupContent, MarkupKind, ParameterInformation, ParameterLabel, SignatureHelp,
     SignatureInformation, TextEdit,
 };
-use mago_allocator::LocalArena;
-use mago_syntax::comments::docblock::get_docblock_before_position;
-use mago_syntax::cst::{Node, Program};
 use serde_json::{Value, json};
 
-use super::pointed::declarations;
-use super::query::{
-    Client, Snapshot, declaring_files, describe, method_parameters, parameters, same,
-};
+use super::documentation;
+use super::query::{Client, Snapshot, describe, method_parameters, parameters};
 use crate::completion::{Edit, Item, ItemKind, complete, signature};
-use crate::index::{Index, summarize};
+use crate::index::Index;
 use crate::infer::Symbol;
-use crate::parse::{TextRange, parse};
 use crate::types::Type;
 
 /// `text` の `offset` の候補。説明は、選ばれたものだけを [`resolve`] で足す。
@@ -189,7 +183,7 @@ pub fn resolve(snapshot: &Snapshot, mut item: CompletionItem, markdown: bool) ->
         if item.detail.is_none() || !matches!(symbol, Symbol::Class(_)) {
             item.detail = line.or(item.detail);
         }
-        item.documentation = description(snapshot, &symbol).map(|value| {
+        item.documentation = documentation::description(snapshot, &symbol).map(|value| {
             let kind = if markdown {
                 MarkupKind::Markdown
             } else {
@@ -199,71 +193,6 @@ pub fn resolve(snapshot: &Snapshot, mut item: CompletionItem, markdown: bool) ->
         });
     }
     json!(item)
-}
-
-/// 宣言の docblock の、最初のタグより前の文章。
-fn description(snapshot: &Snapshot, symbol: &Symbol) -> Option<String> {
-    let mut files = declaring_files(&snapshot.index, symbol).into_iter();
-    files.find_map(|path| {
-        let source = snapshot.source(path)?;
-        let arena = LocalArena::new();
-        let program = parse(&arena, &source);
-        let declared = declarations(&summarize(program));
-        let (name, _) = declared
-            .into_iter()
-            .find(|(_, other)| same(other, symbol))?;
-        let docblock = docblock(program, Node::Program(program), name)?;
-        Some(prose(&String::from_utf8_lossy(docblock))).filter(|text| !text.is_empty())
-    })
-}
-
-/// `name` を宣言する節の、すぐ前の docblock。
-fn docblock<'a>(program: &'a Program<'a>, node: Node<'a, 'a>, name: TextRange) -> Option<&'a [u8]> {
-    let mut found = None;
-    let declares = matches!(
-        node,
-        Node::Class(_)
-            | Node::Interface(_)
-            | Node::Trait(_)
-            | Node::Enum(_)
-            | Node::Function(_)
-            | Node::Method(_)
-            | Node::Property(_)
-            | Node::ClassLikeConstant(_)
-            | Node::EnumCase(_)
-            | Node::Constant(_)
-            | Node::FunctionLikeParameter(_)
-    );
-    if declares {
-        let start = TextRange::of(&node).start;
-        let docblock = get_docblock_before_position(program.trivia.as_slice(), start);
-        found = docblock.map(|trivia| trivia.value);
-    }
-    node.visit_children(|child| {
-        let range = TextRange::of(&child);
-        if range.start <= name.start && name.end <= range.end {
-            found = self::docblock(program, child, name).or(found.filter(|_| !is_member(child)));
-        }
-    });
-    found
-}
-
-/// 外側の docblock が当てはまらない、別の宣言か。
-fn is_member(node: Node) -> bool {
-    matches!(
-        node,
-        Node::ClassLikeMember(_) | Node::FunctionLikeParameterList(_)
-    )
-}
-
-fn prose(docblock: &str) -> String {
-    let inner = docblock.trim_start_matches("/**").trim_end_matches("*/");
-    let lines = inner.lines().map(|line| {
-        let line = line.trim();
-        line.strip_prefix('*').unwrap_or(line).trim()
-    });
-    let lines = lines.take_while(|line| !line.starts_with('@'));
-    lines.collect::<Vec<_>>().join("\n").trim().to_owned()
 }
 
 /// 関数かメソッドを呼ぶ形と、書く引数。先頭の `supplied` 個は、フレームワークが渡すので除く。

@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::pointed::{Pointed, declarations, documented_members};
 use super::position::Encoding;
 use super::search::Search;
-use super::{completion, diagnostics, moved, php_files, uri};
+use super::{completion, diagnostics, documentation, moved, php_files, uri};
 use crate::index::{ClassKind, Found, Function, Index, summarize};
 use crate::infer::Symbol;
 use crate::parse::{TextRange, parse};
@@ -342,17 +342,26 @@ fn hover(snapshot: &Snapshot, client: Client, text: &str, pointed: Option<Pointe
     let Some(mut line) = describe(&snapshot.index, written, symbol, &evaluated) else {
         return Value::Null;
     };
-    if pointed.symbol.is_none()
-        && let Some(symbol @ Symbol::Method { .. }) = symbol
-        && let Some(parameters) = documented_parameters(snapshot, symbol)
-    {
-        line = line.replacen("()", &parameters, 1);
-    }
-    let (kind, value) = if client.markdown {
+    let description = if pointed.symbol.is_some() {
+        symbol.and_then(|symbol| documentation::description(snapshot, symbol))
+    } else {
+        let tag = symbol.and_then(|symbol| documentation::tag(snapshot, symbol));
+        tag.and_then(|tag| {
+            if let Some(parameters) = tag.parameters {
+                line = line.replacen("()", &parameters, 1);
+            }
+            tag.description
+        })
+    };
+    let (kind, mut value) = if client.markdown {
         (MarkupKind::Markdown, format!("```php\n{line}\n```"))
     } else {
         (MarkupKind::PlainText, line)
     };
+    if let Some(description) = description {
+        value.push_str("\n\n");
+        value.push_str(&description);
+    }
     json!(Hover {
         contents: HoverContents::Markup(MarkupContent { kind, value }),
         range: Some(client.encoding.range(text.as_bytes(), name)),
@@ -421,7 +430,7 @@ fn declared_in(
     locations.collect()
 }
 
-fn declared_ranges(source: &[u8], symbol: &Symbol) -> Vec<TextRange> {
+pub(super) fn declared_ranges(source: &[u8], symbol: &Symbol) -> Vec<TextRange> {
     let arena = LocalArena::new();
     let summary = summarize(parse(&arena, source));
     let declared = declarations(&summary).into_iter();
@@ -430,35 +439,6 @@ fn declared_ranges(source: &[u8], symbol: &Symbol) -> Vec<TextRange> {
         .filter(|(_, declared)| same(declared, symbol))
         .map(|(range, _)| range)
         .collect()
-}
-
-/// `@method` に書かれたままの引数。括弧を含む。索引は持たないので、書いてあるファイルから読む。
-fn documented_parameters(snapshot: &Snapshot, symbol: &Symbol) -> Option<String> {
-    let files = declaring_files(&snapshot.index, symbol);
-    files.into_iter().find_map(|path| {
-        let source = snapshot.source(path)?;
-        let name = *declared_ranges(&source, symbol).first()?;
-        let rest = source.get(name.end as usize..)?.trim_ascii_start();
-        let mut depth = 0_usize;
-        let end = rest.iter().position(|byte| {
-            match byte {
-                b'(' => depth += 1,
-                b')' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-            depth == 0
-        })?;
-        let written = String::from_utf8_lossy(&rest[..=end]);
-        // 括弧で始まらないか、docblock の終わりを越えたら、引数ではない。
-        if !written.starts_with('(') || written.contains("*/") {
-            return None;
-        }
-        let lines = written
-            .split(['\n', '\r'])
-            .map(|line| line.trim().trim_start_matches('*').trim_start());
-        let lines = lines.filter(|line| !line.is_empty());
-        Some(lines.collect::<Vec<_>>().join(" "))
-    })
 }
 
 /// ホバーに出す 1 行。伝えることがなければ `None`。
