@@ -4,6 +4,7 @@
 
 mod declare;
 mod members;
+mod narrow;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::documented::LocalNames;
 use crate::names::NameScope;
 use crate::parse::TextRange;
 use crate::types::Type;
@@ -58,6 +60,61 @@ pub struct Class {
     pub methods: Vec<Function>,
     pub properties: Vec<Property>,
     pub constants: Vec<Constant>,
+    /// ないことが多いので、別に置く。
+    pub documented: Option<Box<ClassDocs>>,
+}
+
+/// クラスの docblock だけに書かれたこと。型は、型引数を残した書かれたとおりのもの。
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClassDocs {
+    pub templates: Vec<Template>,
+    /// `@phpstan-type` の別名。`@phpstan-import-type` で取り込んだものは、型が分からない。
+    pub aliases: LocalNames,
+    /// `@extends`・`@implements`・`@use` に書かれた、型引数の付いたクラス。
+    pub ancestors: Vec<Type>,
+    pub mixins: Vec<Type>,
+    /// `@method`。このクラスに実際の宣言があるものは含まない。
+    pub methods: Vec<Function>,
+    /// `@property`。`methods` と同じ。
+    pub properties: Vec<Property>,
+}
+
+/// `@template`。
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct Template {
+    pub name: Arc<str>,
+    /// `of` の型。なければ [`Type::Missing`]。
+    pub bound: Type,
+}
+
+/// 関数の docblock だけに書かれたこと。
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FunctionDocs {
+    pub templates: Vec<Template>,
+    /// [`Function::returned`] が `@return` の型か。
+    pub returns: bool,
+    /// 型宣言の戻り値の型。`@return` と違う名前のクラスがあるときだけ持ち、どちらが詳しいかを、
+    /// 継承を調べて決める。
+    pub declared: Option<Type>,
+}
+
+impl ClassDocs {
+    /// クラスの中の docblock で通じる名前。
+    #[must_use]
+    pub fn local_names(&self) -> LocalNames {
+        let mut names = local_names(&self.templates);
+        names.extend(self.aliases.iter().cloned());
+        names
+    }
+}
+
+/// 型引数の名前と、それを指す型。
+#[must_use]
+pub fn local_names(templates: &[Template]) -> LocalNames {
+    let names = templates.iter().map(|template| &template.name);
+    names
+        .map(|name| (name.clone(), Type::Template(name.clone())))
+        .collect()
 }
 
 /// トレイトのメソッドに付けた別の名前（`as`）。
@@ -70,7 +127,7 @@ pub struct TraitAlias {
 }
 
 /// 関数かメソッド。
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Function {
     /// 関数は完全な名前、メソッドは書かれたとおりの名前。
     pub name: Arc<str>,
@@ -78,19 +135,23 @@ pub struct Function {
     pub range: TextRange,
     pub parameters: Vec<Parameter>,
     pub returned: Type,
+    /// ないことが多いので、別に置く。
+    pub documented: Option<Box<FunctionDocs>>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Parameter {
     /// `$` は付けない。
     pub name: Arc<str>,
-    /// 可変長の引数では、1 つずつの型。
+    /// 可変長の引数では、1 つずつの型。`@param` があれば、それで詳しくしたもの。
     pub r#type: Type,
+    /// [`Self::type`] が `@param` の型か。
+    pub documented: bool,
     pub by_reference: bool,
     pub variadic: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Property {
     /// `$` は付けない。
     pub name: Arc<str>,
@@ -357,6 +418,40 @@ mod tests {
     }
 
     #[test]
+    fn templates_are_kept_as_written() {
+        let summary = summary(
+            "<?php namespace N; class T {}
+            /** @template TKey of int
+              * @template T of T
+              * @extends Base<TKey, T[]>
+              * @implements I<self> */
+            class C extends Base implements I {
+                /** @use Helper<T> */
+                use Helper;
+                /** @template U of T */
+                function m() {}
+            }",
+        );
+        let class = &summary.classes[1];
+        let docs = class.documented.as_ref().unwrap();
+        let written = |templates: &[Template]| {
+            let templates = templates.iter();
+            templates
+                .map(|t| format!("{} of {}", t.name, t.bound))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(written(&docs.templates), ["TKey of int", "T of T"]);
+        assert_eq!(docs.templates[1].bound, Type::Template("T".into()));
+        let ancestors: Vec<_> = docs.ancestors.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            ancestors,
+            ["N\\Base<TKey,T[]>", "N\\I<self>", "N\\Helper<T>"]
+        );
+        let method = class.methods[0].documented.as_ref().unwrap();
+        assert_eq!(written(&method.templates), ["U of T"]);
+    }
+
+    #[test]
     fn members_come_from_the_nearest_declaration() {
         let mut index = Index::default();
         index.set(
@@ -365,20 +460,20 @@ mod tests {
                 "<?php
                 interface I extends J {} interface J { const X = 1; function j(): static; }
                 trait T { public $p; function t(): self {} function own() {} }
-                abstract class P implements I { function m() {} function own() {} }
+                abstract class P implements I { function m(): self {} function own() {} }
                 class C extends P { use T; function own() {} }
                 class Loop extends Loop {}",
             ),
         );
         let method = |class: &str, name: &str| {
             let found = index.method(class, name)?;
-            Some((found.owner.name.to_string(), found.user.to_string()))
+            Some((found.owner.name.to_string(), found.r#type.to_string()))
         };
-        let pair = |owner: &str, user: &str| Some((owner.to_owned(), user.to_owned()));
-        assert_eq!(method("C", "OWN"), pair("C", "C"));
+        let pair = |owner: &str, r#type: &str| Some((owner.to_owned(), r#type.to_owned()));
+        assert_eq!(method("C", "OWN"), pair("C", "<missing>"));
         assert_eq!(method("C", "t"), pair("T", "C"));
         assert_eq!(method("C", "m"), pair("P", "P"));
-        assert_eq!(method("C", "j"), pair("J", "J"));
+        assert_eq!(method("C", "j"), pair("J", "static"));
         assert_eq!(method("C", "none"), None);
         assert_eq!(method("Loop", "none"), None);
         assert_eq!(&*index.property("C", "p").unwrap().owner.name, "T");

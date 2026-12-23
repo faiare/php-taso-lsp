@@ -17,15 +17,19 @@ mod outcome;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use mago_span::HasSpan;
+use mago_syntax::comments::docblock::PrecedingDocblocks;
 use mago_syntax::cst::{
     Block, ClassLikeMember, DeclareBody, DirectVariable, EnumCaseItem, Expression, ForBody,
-    ForeachBody, ForeachTarget, Function, FunctionLikeParameterList, IfBody, MethodBody, Program,
-    Property, PropertyHookBody, PropertyHookConcreteBody, PropertyHookList, PropertyItem,
-    Statement, StaticItem, SwitchBody, SwitchCase, WhileBody,
+    ForeachBody, ForeachTarget, Function, FunctionLikeParameterList, IfBody, Method, MethodBody,
+    Program, Property, PropertyHookBody, PropertyHookConcreteBody, PropertyHookList, PropertyItem,
+    Statement, StaticItem, SwitchBody, SwitchCase, Trivia, Variable, WhileBody,
 };
 
+use crate::docblock::{TagKind, tags};
+use crate::documented::{DocScope, LocalNames};
 use crate::hint::{hint_type, parameter_type};
-use crate::index::Index;
+use crate::index::{self, Class, Index};
 use crate::names::{NameScope, namespace_body, text, variable_name};
 use crate::parse::TextRange;
 use crate::types::Type;
@@ -94,8 +98,11 @@ pub fn analyze(program: &Program, index: &Index, observer: &mut dyn Observer) {
     let mut analyzer = Analyzer {
         index,
         observer,
+        trivia: program.trivia.as_slice(),
         deferred: &deferred,
         names: Arc::default(),
+        local: LocalNames::new(),
+        documented: Vec::new(),
         class: None,
         scope: Scope::default(),
         loops: 0,
@@ -108,8 +115,13 @@ pub fn analyze(program: &Program, index: &Index, observer: &mut dyn Observer) {
 struct Analyzer<'a> {
     index: &'a Index,
     observer: &'a mut dyn Observer,
+    trivia: &'a [Trivia<'a>],
     deferred: &'a Deferred<'a>,
     names: Arc<NameScope>,
+    /// docblock で通じる名前。
+    local: LocalNames,
+    /// docblock が決めた、次に値を入れる変数の型。
+    documented: Vec<(String, Type)>,
     /// 評価しているクラス。
     class: Option<String>,
     scope: Scope,
@@ -141,6 +153,63 @@ impl Analyzer<'_> {
     }
 
     fn statement(&mut self, statement: &Statement) -> Flow {
+        let documented = self.documented_variables(statement);
+        // 中の文で値を入れる変数には使わない。
+        let outer = std::mem::replace(&mut self.documented, documented);
+        let flow = self.evaluate_statement(statement);
+        self.documented = outer;
+        flow
+    }
+
+    /// 文の前の `@var` を読む。変数の型をすぐに変え、値を入れる変数の型を返す。
+    fn documented_variables(&mut self, statement: &Statement) -> Vec<(String, Type)> {
+        let mut documented = Vec::new();
+        let start = statement.span().start.offset;
+        for docblock in PrecedingDocblocks::new(self.trivia, start) {
+            let text = String::from_utf8_lossy(docblock.value);
+            for tag in tags(&text) {
+                let TagKind::Var(var) = tag.kind else {
+                    continue;
+                };
+                let target = target(statement);
+                let name = match (var.name, &target) {
+                    (Some(name), _) => name.to_owned(),
+                    (None, Some((name, _))) => name.clone(),
+                    (None, None) => continue,
+                };
+                let scope = DocScope {
+                    names: &self.names,
+                    local: &self.local,
+                };
+                let r#type = match var.r#type.map_or(Type::Missing, |t| scope.known(&t)) {
+                    Type::Missing => continue,
+                    Type::Template(_) => Type::Missing,
+                    known => {
+                        let class = self.this_class();
+                        known.bind(&class, &class)
+                    }
+                };
+                // 代入の右辺にある同じ変数は、まだ前の値。
+                let is_assigned =
+                    target.is_some_and(|(target, assigned)| assigned && target == name);
+                if !is_assigned {
+                    self.scope.types.insert(name.clone(), r#type.clone());
+                }
+                documented.push((name, r#type));
+            }
+        }
+        documented
+    }
+
+    /// 変数に入れる値の型。docblock で決めてあれば、そちらを使う。
+    fn documented_or(&mut self, name: &str, r#type: Type) -> Type {
+        match self.documented.iter().position(|(n, _)| n == name) {
+            Some(at) => self.documented.swap_remove(at).1,
+            None => r#type,
+        }
+    }
+
+    fn evaluate_statement(&mut self, statement: &Statement) -> Flow {
         match statement {
             Statement::Namespace(namespace) => {
                 let outer = std::mem::replace(&mut self.names, NameScope::of(namespace).into());
@@ -292,10 +361,10 @@ impl Analyzer<'_> {
                         StaticItem::Abstract(item) => (&item.variable, Type::Null),
                         StaticItem::Concrete(item) => (&item.variable, self.expression(item.value)),
                     };
+                    let name = variable_name(variable);
                     // 前の呼び出しで変わっていることがあるので、初期値そのものとはみなさない。
-                    self.scope
-                        .types
-                        .insert(variable_name(variable), initial.generalize());
+                    let r#type = self.documented_or(&name, initial.generalize());
+                    self.scope.types.insert(name, r#type);
                 }
             }
             Statement::Unset(unset) => {
@@ -493,34 +562,92 @@ impl Analyzer<'_> {
     }
 
     fn function(&mut self, function: &Function) {
+        let range = TextRange::of(&function.name);
+        let declared = self
+            .index
+            .functions(&self.names.qualify(&text(function.name.value)))
+            .find(|(_, function)| function.range == range)
+            .map(|(_, function)| (None, function));
+        // クラスの中に書いても、クラスの型引数は通じない。
+        let outer = std::mem::take(&mut self.local);
         self.isolated(Scope::default(), |this| {
-            this.parameters(&function.parameter_list);
-            this.body(&function.body);
+            this.declared_body(declared, &function.parameter_list, Some(&function.body))
         });
+        self.local = outer;
+    }
+
+    fn method_body(&mut self, method: &Method) {
+        let is_static = method
+            .modifiers
+            .iter()
+            .any(mago_syntax::cst::Modifier::is_static);
+        let scope = if is_static {
+            Scope::default()
+        } else {
+            self.instance_scope()
+        };
+        let class = self.class.clone().unwrap_or_default();
+        let declared = self.index.method_at(&class, TextRange::of(&method.name));
+        let declared = declared.map(|(class, method)| (Some(class), method));
+        let block = match &method.body {
+            MethodBody::Concrete(block) => Some(block),
+            MethodBody::Abstract(_) => None,
+        };
+        self.isolated(scope, |this| {
+            this.declared_body(declared, &method.parameter_list, block)
+        });
+    }
+
+    /// 引数と中身を評価して、返すものの型を求める。`declared` は、索引にある同じ宣言と、そのクラス。
+    fn declared_body(
+        &mut self,
+        declared: Option<(Option<&Class>, &index::Function)>,
+        list: &FunctionLikeParameterList,
+        block: Option<&Block>,
+    ) -> Type {
+        let outer = self.local.len();
+        if let Some((class, function)) = declared {
+            if let Some(docs) = &function.documented {
+                self.local.extend(index::local_names(&docs.templates));
+            }
+            let types = match class {
+                Some(class) => self.index.parameter_types(class, function),
+                None => function
+                    .parameters
+                    .iter()
+                    .map(|p| p.r#type.clone())
+                    .collect(),
+            };
+            let this = self.this_class();
+            for (parameter, r#type) in function.parameters.iter().zip(types) {
+                let mut r#type = r#type.bind(&this, &this);
+                if parameter.variadic {
+                    r#type = Type::array_of(r#type);
+                }
+                self.documented.push((parameter.name.to_string(), r#type));
+            }
+        }
+        self.parameters(list);
+        let returned = block.map_or(Type::Missing, |block| self.body(block));
+        self.local.truncate(outer);
+        returned
+    }
+
+    /// クラスの docblock で通じる名前。
+    fn class_local(&self, class: Option<&str>) -> LocalNames {
+        let class = class.and_then(|class| self.index.class(class));
+        let docs = class.and_then(|class| class.documented.as_ref());
+        docs.map_or_else(LocalNames::new, |docs| docs.local_names())
     }
 
     fn class_like(&mut self, name: &str, members: &[ClassLikeMember]) {
         let name = self.names.qualify(name);
+        let local = self.class_local(Some(&name));
+        let outer_local = std::mem::replace(&mut self.local, local);
         let outer = self.class.replace(name);
         for member in members {
             match member {
-                ClassLikeMember::Method(method) => {
-                    let is_static = method
-                        .modifiers
-                        .iter()
-                        .any(mago_syntax::cst::Modifier::is_static);
-                    let scope = if is_static {
-                        Scope::default()
-                    } else {
-                        self.instance_scope()
-                    };
-                    self.isolated(scope, |this| {
-                        this.parameters(&method.parameter_list);
-                        if let MethodBody::Concrete(body) = &method.body {
-                            this.body(body);
-                        }
-                    });
-                }
+                ClassLikeMember::Method(method) => self.method_body(method),
                 ClassLikeMember::Property(Property::Plain(property)) => {
                     for item in &property.items {
                         self.property_default(item);
@@ -544,6 +671,7 @@ impl Analyzer<'_> {
             }
         }
         self.class = outer;
+        self.local = outer_local;
     }
 
     fn property_default(&mut self, item: &PropertyItem) {
@@ -585,9 +713,11 @@ impl Analyzer<'_> {
         let outer = std::mem::replace(&mut self.scope, scope);
         let loops = std::mem::take(&mut self.loops);
         let exits = std::mem::take(&mut self.exits);
+        let documented = std::mem::take(&mut self.documented);
         let outcome = std::mem::take(&mut self.outcome);
         let result = evaluate(self);
         self.outcome = outcome;
+        self.documented = documented;
         self.exits = exits;
         self.loops = loops;
         self.scope = outer;
@@ -633,6 +763,7 @@ impl Analyzer<'_> {
     /// 変数に値を入れる。
     fn declare(&mut self, variable: &DirectVariable, r#type: Type) {
         let name = variable_name(variable);
+        let r#type = self.documented_or(&name, r#type);
         let range = TextRange::of(variable);
         let declared = *self.scope.declared.entry(name.clone()).or_insert(range);
         self.observer.expression(range, &r#type);
@@ -642,5 +773,24 @@ impl Analyzer<'_> {
             written.push(r#type.clone());
         }
         self.scope.types.insert(name, r#type);
+    }
+}
+
+/// 名前を書かない `@var` の指す変数と、文がその変数に値を入れるか。
+fn target(statement: &Statement) -> Option<(String, bool)> {
+    let direct = |expression: &Expression| match expression {
+        Expression::Variable(Variable::Direct(variable)) => Some(variable_name(variable)),
+        _ => None,
+    };
+    match statement {
+        Statement::Expression(statement) => match statement.expression {
+            Expression::Assignment(assignment) => Some((direct(assignment.lhs)?, true)),
+            expression => Some((direct(expression)?, false)),
+        },
+        Statement::Static(r#static) => match r#static.items.first()? {
+            StaticItem::Abstract(item) => Some((variable_name(&item.variable), true)),
+            StaticItem::Concrete(item) => Some((variable_name(&item.variable), true)),
+        },
+        _ => None,
     }
 }

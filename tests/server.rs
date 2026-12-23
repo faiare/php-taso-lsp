@@ -708,6 +708,28 @@ function f($x) {}
 }
 
 #[test]
+fn hovers_show_types_written_in_docblocks() {
+    let source = "<?php
+interface I { /** @param B[] $list
+ * @return B */ function run(array $list); }
+class A implements I { function run(array $list) {} /** @var B[] */ public array $all; }
+trait T { /** @return self */ function own() {} }
+class B {}
+";
+    let root = project("docblocks", &[("a.php", source)]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open(&path, source);
+    for (needle, hover) in [
+        ("run(array $list) {}", "A::run(B[] $list): B"),
+        ("$all", "A::$all: B[]"),
+        ("own()", "T::own(): self"),
+    ] {
+        assert_eq!(client.hover(&path, place(source, needle)), hover);
+    }
+}
+
+#[test]
 fn comments_blanks_and_strings_have_no_answer() {
     let text = "<?php\nclass A {}\n// A\n/** @var A */\n$s = 'A' . \"A\";\n\n";
     let root = project("no_names", &[("a.php", text)]);

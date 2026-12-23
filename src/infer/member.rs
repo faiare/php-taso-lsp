@@ -100,7 +100,7 @@ impl<'a> Analyzer<'a> {
         let function = self.index.function(name)?;
         let symbol = Symbol::Function(function.name.clone());
         Some(Member {
-            r#type: self.returned(function, &symbol),
+            r#type: self.returned(function, &function.returned, &symbol),
             callable: Some(Callable {
                 types: function
                     .parameters
@@ -159,11 +159,14 @@ impl<'a> Analyzer<'a> {
             let Some(found) = self.index.method(class, name) else {
                 return implicit.map(Member::from);
             };
+            if !found.is_declared {
+                return Some(bound(&found, &found.r#type, object).into());
+            }
             let symbol = Symbol::Method {
                 class: found.owner.name.clone(),
                 name: found.member.name.clone(),
             };
-            let returned = self.returned(found.member, &symbol);
+            let returned = self.returned(found.member, &found.r#type, &symbol);
             let parameters = &found.member.parameters;
             Some(Member {
                 r#type: implicit.unwrap_or_else(|| bound(&found, &returned, object)),
@@ -189,9 +192,10 @@ impl<'a> Analyzer<'a> {
                 return implicit.map(Member::from);
             };
             Some(Member {
-                r#type: implicit.unwrap_or_else(|| bound(&found, &found.member.r#type, object)),
+                r#type: implicit.unwrap_or_else(|| bound(&found, &found.r#type, object)),
                 callable: None,
-                symbol: Some(Symbol::Property {
+                // `@property` の実際の宣言は、どこにあるか分からない。
+                symbol: found.is_declared.then(|| Symbol::Property {
                     class: found.owner.name.clone(),
                     name: found.member.name.clone(),
                 }),
@@ -220,7 +224,7 @@ impl<'a> Analyzer<'a> {
         // 宣言のないもの（`__set`）と、フックのあるものは、入れた値がそのまま残るとは限らない。
         let stored = match found {
             Some(found) if !found.member.hooked => {
-                let declared = bound(&found, &found.member.r#type, &this);
+                let declared = bound(&found, &found.r#type, &this);
                 Some(value.stored_as(&declared)).filter(|stored| *stored != declared)
             }
             Some(_) | None => {

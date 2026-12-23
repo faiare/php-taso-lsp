@@ -12,11 +12,16 @@ pub fn parameter_type(parameter: &FunctionLikeParameter, names: &NameScope) -> T
         return Type::Missing;
     };
     let r#type = hint_type(hint, names);
+    with_default(r#type, parameter)
+}
+
+/// 既定値を null と書いた引数は、`?` がなくても null を受け取る。
+#[must_use]
+pub fn with_default(r#type: Type, parameter: &FunctionLikeParameter) -> Type {
     let default = parameter
         .default_value
         .as_ref()
         .map(|default| default.value);
-    // 既定値を null と書いた引数は、`?` がなくても null を受け取る。
     if matches!(default, Some(Expression::Literal(Literal::Null(_)))) && r#type != Type::Mixed {
         return Type::known_union([r#type, Type::Null]);
     }

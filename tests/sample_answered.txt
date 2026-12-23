@@ -40,6 +40,7 @@ app/Models/Post.php:29 author decl: App\Models\Post::author
 app/Models/Post.php:36 comments decl: App\Models\Post::comments
 app/Models/Post.php:39 Comment def: App\Models\Comment
 app/Models/Post.php:45 published decl: App\Models\Post::published
+app/Models/Post.php:48 $query type: Illuminate\Database\Eloquent\Builder<App\Models\Post>
 app/Models/Post.php:49 where def: Illuminate\Database\Eloquent\Builder::where
 app/Models/Post.php:50 PostStatus def: App\Enums\PostStatus
 app/Models/Post.php:51 Published def: App\Enums\PostStatus::Published
@@ -59,6 +60,7 @@ app/Models/User.php:23 Post def: App\Models\Post
 app/Providers/AppServiceProvider.php:14 Newsletter def: App\Mail\Newsletter
 app/Providers/AppServiceProvider.php:15 Newsletter def: App\Mail\Newsletter
 app/Providers/AppServiceProvider.php:16 app def: Illuminate\Support\ServiceProvider::$app
+app/Providers/AppServiceProvider.php:17 singleton def: Illuminate\Contracts\Container\Container::singleton
 app/Providers/AppServiceProvider.php:18 make def: App\Mail\Message::make
 app/Providers/AppServiceProvider.php:6 Newsletter def: App\Mail\Newsletter
 app/Services/PostPublisher.php:15 Newsletter def: App\Mail\Newsletter
@@ -131,6 +133,7 @@ src/Command/ExportBooksCommand.php:29 SUCCESS def: Symfony\Component\Console\Com
 src/Contract/Describable.php:11 describe decl: App\Contract\Describable::describe
 src/Contract/Describable.php:8 $caption decl: App\Contract\Describable::$caption
 src/Controller/BookController.php:22 Route def: Symfony\Component\Routing\Attribute\Route
+src/Controller/BookController.php:29 $found type: array<int, App\Entity\Book>
 src/Controller/BookController.php:30 onShelf def: App\Repository\BookRepository::onShelf
 src/Controller/BookController.php:31 fromCode def: App\Enum\Genre::fromCode
 src/Controller/BookController.php:34 json def: Symfony\Bundle\FrameworkBundle\Controller\AbstractController::json
@@ -307,6 +310,7 @@ src/Security/BookVoter.php:29 getUser def: Symfony\Component\Security\Core\Authe
 src/Security/BookVoter.php:32 $user type: App\Entity\Member
 src/Security/BookVoter.php:33 currentLoan def: App\Entity\Member::currentLoan
 src/Security/BookVoter.php:6 Book def: App\Entity\Book
+src/Service/Catalog.php:100 $total type: int
 src/Service/Catalog.php:102 $total def: @sum
 src/Service/Catalog.php:109 $item type: App\Contract\Describable&Countable
 src/Service/Catalog.php:110 count def: Countable::count
@@ -344,6 +348,7 @@ src/Service/Catalog.php:78 $total def: @total
 src/Service/Catalog.php:83 $total def: @total
 src/Service/Catalog.php:92 getRepository def: Doctrine\ORM\EntityManagerInterface::getRepository
 src/Service/Catalog.php:93 Book def: App\Entity\Book
+src/Service/Catalog.php:96 $lines type: Generator<int, string, mixed, int>
 src/Service/Catalog.php:97 lines def: App\Service\Catalog::lines
 src/Service/Lending.php:10 BookBorrowed def: App\Event\BookBorrowed
 src/Service/Lending.php:24 borrow decl: App\Service\Lending::borrow

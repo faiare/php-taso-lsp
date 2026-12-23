@@ -16,24 +16,7 @@ use php_taso_lsp::project::{index_directory, php_files};
 use php_taso_lsp::types::Type;
 
 /// まだ直していない誤りと、その理由。直したら除く。
-const KNOWN_WRONG: [(&str, &str); 4] = [
-    (
-        "src/Entity/Member.php:36 $current type: App\\Entity\\Loan|null",
-        "docblock の総称型を読まず、宣言の mixed を答える",
-    ),
-    (
-        "src/Repository/BookRepository.php:49 $book type: App\\Entity\\Book|null",
-        "docblock の総称型を読まず、宣言の object を答える",
-    ),
-    (
-        "src/Service/Lending.php:37 $event type: App\\Event\\BookBorrowed",
-        "docblock の総称型を読まず、宣言の object を答える",
-    ),
-    (
-        "src/Service/Lending.php:48 $loan type: App\\Entity\\Loan",
-        "docblock の総称型を読まず、宣言の object を答える",
-    ),
-];
+const KNOWN_WRONG: [(&str, &str); 0] = [];
 
 /// サンプルの名前と、正解を読むディレクトリ。名前は、フレームワークの知識が要る印にも使う。
 const SAMPLES: [(&str, &[&str]); 2] = [

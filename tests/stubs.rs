@@ -13,6 +13,38 @@ use php_taso_lsp::types::Type;
 #[path = "../tools/stubs/convert.rs"]
 mod convert;
 
+/// 元のデータの docblock には、古い型の残るものがある。型宣言より悪い答えにしない。
+#[test]
+fn docblocks_only_refine_the_declared_types() {
+    let index = php();
+    for (name, expected) in [
+        // docblock は `resource` を含む。
+        ("curl_init", "CurlHandle|false"),
+        // docblock は `false` と、ほかの要素を書き落としている。
+        ("intlcal_field_difference", "int|false"),
+        ("imageloadfont", "GdFont|false"),
+        ("dom_import_simplexml", "DOMAttr|DOMElement"),
+        ("get_included_files", "string[]"),
+        // docblock は型引数。置き換えられるまで、`mixed` とも答えない。
+        ("array_find", "<missing>"),
+    ] {
+        assert_eq!(returned(&index, name).as_deref(), Some(expected), "{name}");
+    }
+    let method = |class, name| index.method(class, name).unwrap().r#type.to_string();
+    assert_eq!(method("DateTime", "modify"), "static");
+    // docblock は、宣言したクラスの親を書いている。
+    assert_eq!(
+        method("IntlCalendar", "getKeywordValuesForLocale"),
+        "IntlIterator|false"
+    );
+    assert_eq!(
+        method("ReflectionParameter", "getType"),
+        "ReflectionNamedType|ReflectionUnionType|ReflectionIntersectionType|null"
+    );
+    let owner = index.property("DOMDocument", "ownerDocument").unwrap();
+    assert_eq!(owner.r#type.to_string(), "?DOMDocument");
+}
+
 /// 元のデータから作り直して、埋め込んだものと同じになること。
 ///
 /// `UPDATE_STUBS=1` で書き直す（`tools/stubs/update.sh` が使う）。
@@ -59,7 +91,7 @@ fn functions_and_classes_of_php_are_known() {
     let method = |class: &str, name: &str| {
         let found = index.method(class, name)?;
         let owner = found.owner.name.to_string();
-        Some((owner, found.member.returned.to_string()))
+        Some((owner, found.r#type.to_string()))
     };
     let of = |owner: &str, returned: &str| Some((owner.to_owned(), returned.to_owned()));
     assert_eq!(
@@ -71,9 +103,9 @@ fn functions_and_classes_of_php_are_known() {
         of("ArrayObject", "bool")
     );
     assert_eq!(method("BackedEnum", "from"), of("BackedEnum", "static"));
-    assert_eq!(method("BackedEnum", "cases"), of("UnitEnum", "array"));
-    // 元のデータでは、予約語を避けた別の名前になっている。
-    assert_eq!(method("Generator", "throw"), of("Generator", "mixed"));
+    assert_eq!(method("BackedEnum", "cases"), of("UnitEnum", "static[]"));
+    // 元のデータでは、予約語を避けた別の名前になっている。戻り値の型は型引数。
+    assert_eq!(method("Generator", "throw"), of("Generator", "<missing>"));
 }
 
 #[test]
@@ -133,7 +165,7 @@ fn code_that_uses_php_is_inferred() {
             "float",
             "Closure(string): int",
             "string",
-            "?array",
+            "?string[]",
         ]
     );
 }

@@ -85,17 +85,31 @@ impl NameScope {
         if matches!(name, Identifier::FullyQualified(_)) {
             return written;
         }
-        if let Some(rest) = strip_relative(&written) {
+        self.imported(&written)
+    }
+
+    /// docblock に書かれたクラスの完全な名前。
+    #[must_use]
+    pub fn documented_class(&self, written: &str) -> String {
+        match written.strip_prefix('\\') {
+            Some(name) => name.to_owned(),
+            None => self.imported(written),
+        }
+    }
+
+    /// 先頭に `\` のない名前を解決する。
+    fn imported(&self, written: &str) -> String {
+        if let Some(rest) = strip_relative(written) {
             return self.qualify(rest);
         }
         let (first, rest) = match written.split_once('\\') {
             Some((first, rest)) => (first, Some(rest)),
-            None => (written.as_str(), None),
+            None => (written, None),
         };
         match (self.classes.get(&first.to_lowercase()), rest) {
             (Some(import), Some(rest)) => format!("{import}\\{rest}"),
             (Some(import), None) => import.clone(),
-            (None, _) => self.qualify(&written),
+            (None, _) => self.qualify(written),
         }
     }
 

@@ -777,3 +777,225 @@ fn conditions_do_not_narrow_what_changes_elsewhere() {
         &["1", "?int", "?int", "?int", "1|\"a\""],
     );
 }
+
+#[test]
+fn docblocks_refine_the_declared_types() {
+    check(
+        "/** @return A[] */ function f(): array {}
+        /** @return int */ function wrong(): string {}
+        /** @return A */ function lost(): ?A {}
+        class A {}
+        show(f(), wrong(), lost());",
+        &["A[]", "string", "?A"],
+    );
+    check(
+        "class A {
+            /** @var array<string, B> */ private array $all;
+            /** @var int */ public string $wrong;
+            /** @param B[] $list
+              * @param B ...$rest */
+            function __construct(public array $list, $rest) { show($list, $rest, $this->list, $this->all, $this->wrong); }
+        }
+        class B {}",
+        &["B[]", "B", "B[]", "array<string,B>", "string"],
+    );
+    check(
+        "/** @param int ...$rest */ function f(...$rest) { show($rest); }",
+        &["int[]"],
+    );
+}
+
+/// 静的解析のためのタグは、同じ宣言の普通のタグより詳しい。
+#[test]
+fn specific_tags_come_first() {
+    check(
+        "/** @return mixed
+          * @phpstan-return int */
+        function f() {}
+        show(f());",
+        &["int"],
+    );
+}
+
+#[test]
+fn docblocks_are_inherited() {
+    check(
+        "interface I {
+            /** @param B[] $list
+              * @return B */
+            function run(array $list);
+        }
+        class A implements I {
+            function run(array $list) { show($list); }
+        }
+        class B {}
+        show((new A)->run([]));",
+        &["B[]", "B"],
+    );
+    // 型宣言の方が詳しければ、継承した docblock は使わない。
+    check(
+        "class P { /** @return P */ function make() {} }
+        class C extends P { function make(): C {} }
+        show((new C)->make());",
+        &["C"],
+    );
+}
+
+/// 型引数は、置き換えるまで分からない。同じ名前のクラスとも、広い型宣言とも答えない。
+#[test]
+fn template_parameters_are_not_answered() {
+    check(
+        "class T {} class K {}
+        /** @template T */
+        class Box {
+            /** @var T */ public $value;
+            /** @return T|null */ function get(): mixed {}
+            /** @return T */ function item(): object {}
+            /** @return T[] */ function all(): array {}
+            /** @param T $value */
+            function set($value, K $key) { show($value, $key); /** @var T $x */ $x = 1; show($x); }
+        }
+        $box = new Box; show($box->value, $box->get(), $box->item(), $box->all(), new T);",
+        &[
+            "<missing>",
+            "K",
+            "<missing>",
+            "<missing>",
+            "<missing>",
+            "<missing>",
+            "array",
+            "T",
+        ],
+    );
+    check(
+        "class T {}
+        /** @template T
+          * @param T $value
+          * @return T */
+        function same($value) { show($value); }
+        /** @return T */ function other() {}
+        show(same(1), other());",
+        &["<missing>", "<missing>", "T"],
+    );
+}
+
+#[test]
+fn members_written_in_docblocks_are_known() {
+    check(
+        "/** @property int $count
+          * @property-read B $other
+          * @method static self make()
+          * @method B[] all(int $limit) */
+        class A {}
+        class B extends A {}
+        $b = new B; show($b->count, $b->other, B::make(), $b->all(1), $b->none);",
+        &["int", "B", "A", "B[]", "<missing>"],
+    );
+}
+
+#[test]
+fn mixins_are_searched_last() {
+    check(
+        "/** @mixin B */ class A { function own(): int {} }
+        /** @mixin A */ class B {
+            function own(): string {}
+            function other(): string {}
+            /** @return $this */ function chain() {}
+        }
+        $a = new A; show($a->own(), $a->other(), $a->chain(), $a->none());",
+        &["int", "string", "A", "<missing>"],
+    );
+}
+
+#[test]
+fn inline_var_tags_set_variables() {
+    check(
+        "class A {}
+        /** @var A $a */
+        show($a);
+        /** @var A[] $b */
+        $b = f();
+        show($b);
+        $b = 1;
+        show($b);
+        /** @var A */
+        $c = f();
+        show($c);
+        /** @var A $item */
+        foreach ($items as $item) { show($item); }
+        /** @var A $d */
+        $d = show($d);",
+        &["A", "A[]", "1", "A", "A", "<missing>"],
+    );
+    // 中の文の代入には使わない。
+    check(
+        "class A {}
+        /** @var A */
+        $f = function () { $f = 1; show($f); };
+        show($f);",
+        &["1", "A"],
+    );
+}
+
+#[test]
+fn callables_written_in_docblocks_are_known() {
+    check(
+        "class A {}
+        class B {
+            /** @var \\Closure(int, self): A */ public $make;
+            /** @param Closure(): A[] $all
+              * @param callable(int): A $call */
+            function run(\\Closure $all, callable $call) { show($all, $all(), $call, $call(1)); }
+        }
+        show((new B)->make, ((new B)->make)(1));",
+        &[
+            "Closure(): A[]",
+            "A[]",
+            "callable",
+            "<missing>",
+            "Closure(int,B): A",
+            "A",
+        ],
+    );
+}
+
+/// 書かれていない戻り値は、docblock、中身の順に決める。
+#[test]
+fn inferred_returns_use_docblocks() {
+    check(
+        "class A {} class T {}
+        final class B {
+            /** @return A */ function documented() { return 1; }
+            /** @return mixed */ function vague() { return new A; }
+            /** @param A[] $list */ function parameter($list) { return $list; }
+            /** @template T
+              * @param T $value */
+            function template($value) { return $value; }
+        }
+        $b = new B;
+        show($b->documented(), $b->vague(), $b->parameter([]), $b->template(1));",
+        &["A", "A", "A[]", "<missing>"],
+    );
+}
+
+#[test]
+fn parameters_that_default_to_null_accept_null() {
+    check(
+        "class A {}
+        /** @param A $a */ function f($a = null) { show($a); }",
+        &["?A"],
+    );
+}
+
+#[test]
+fn trait_rules_apply_to_documented_members() {
+    check(
+        "class A {} class B {}
+        trait One { /** @return A */ function get() {} }
+        trait Two { /** @return B */ function get() {} }
+        /** @method A second() */
+        class C { use One, Two { Two::get insteadof One; One::get as first; Two::get as second; } }
+        $c = new C; show($c->get(), $c->first(), $c->second());",
+        &["B", "A", "A"],
+    );
+}

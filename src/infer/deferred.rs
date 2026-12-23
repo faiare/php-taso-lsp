@@ -16,6 +16,7 @@ use mago_syntax::cst::{
 
 use super::outcome::Outcome;
 use super::{Analyzer, Observer, Scope, Symbol};
+use crate::documented::LocalNames;
 use crate::index::{Constant, ConstantValue, Function};
 use crate::names::{NameScope, namespace_body, text, written};
 use crate::parse::{TextRange, parse};
@@ -150,8 +151,13 @@ fn is_unknown(hint: &Option<FunctionLikeReturnTypeHint>) -> bool {
 
 impl Analyzer<'_> {
     /// 関数の戻り値の型。`self` と `static` は残っていることがある。
-    pub(super) fn returned(&self, function: &Function, symbol: &Symbol) -> Type {
-        let declared = &function.returned;
+    ///
+    /// `declared` は、型宣言と docblock から分かる型。
+    pub(super) fn returned(&self, function: &Function, declared: &Type, symbol: &Symbol) -> Type {
+        let is_vague = matches!(declared, Type::Missing | Type::Mixed);
+        if !is_vague && !declared.is_plain_generator() {
+            return declared.clone();
+        }
         let body = self.deferred.bodies.get(symbol);
         let Some(body) = body.filter(|body| body.range == function.range) else {
             return declared.clone();
@@ -161,8 +167,11 @@ impl Analyzer<'_> {
             let mut analyzer = Analyzer {
                 index: self.index,
                 observer: &mut silent,
+                trivia: self.trivia,
                 deferred: self.deferred,
                 names: body.names.clone(),
+                local: self.class_local(body.class.as_deref()),
+                documented: Vec::new(),
                 class: body.class.clone(),
                 scope: Scope::default(),
                 loops: 0,
@@ -172,8 +181,10 @@ impl Analyzer<'_> {
             if !body.is_static {
                 analyzer.scope = analyzer.instance_scope();
             }
-            analyzer.parameters(body.parameters);
-            analyzer.body(body.block)
+            let class = body.class.as_deref();
+            let class = class.and_then(|class| self.index.method_at(class, body.range));
+            let class = class.map(|(class, _)| class);
+            analyzer.declared_body(Some((class, function)), body.parameters, Some(body.block))
         });
         match returned {
             // 何も返さない関数の値を使うことはまれなので、型があるようには見せない。
@@ -228,8 +239,11 @@ impl Analyzer<'_> {
         let mut analyzer = Analyzer {
             index: self.index,
             observer: &mut silent,
+            trivia: program.trivia.as_slice(),
             deferred: self.deferred,
             names: value.names.clone(),
+            local: LocalNames::new(),
+            documented: Vec::new(),
             class: class.map(str::to_owned),
             scope: Scope::default(),
             loops: 0,
