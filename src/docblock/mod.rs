@@ -3,12 +3,19 @@
 //! 読めない型は [`TypeSyntax::Unsupported`] として残し、読めた所までを型とみなさない。
 
 mod lexer;
+mod mention;
 mod parser;
 
 use std::ops::Range;
 
+pub(crate) use mention::{Mention, mentions};
 pub(crate) use parser::is_callable;
 pub use parser::tags;
+
+/// [`tags`] などが返した `part` の、`docblock` の先頭からの位置。
+pub(crate) fn offset_of(docblock: &str, part: &str) -> usize {
+    part.as_ptr().addr() - docblock.as_ptr().addr()
+}
 
 /// タグ 1 つ。
 #[derive(Debug, PartialEq)]
