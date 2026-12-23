@@ -10,6 +10,7 @@ use App\Entity\Book;
 use App\Entity\Loan;
 use App\Entity\Member;
 use App\Enum\Genre;
+use App\EventListener\BorrowCounter;
 use App\EventSubscriber\BorrowSubscriber;
 use App\Kernel;
 use App\Service\Catalog;
@@ -57,10 +58,16 @@ $sample = new class('symfony', ['config', 'src']) extends Sample
         expect(['Optics'], array_column($this->send('GET', '/books?genre=Science'), 'title'));
         expect(['Kokoro'], array_column($this->send('GET', '/books?genre=unknown'), 'title'));
 
+        expect(['Kokoro', 'Optics'], array_column($this->send('GET', '/stock'), 'title'));
+        expect([2, 1], array_column($entityManager->getRepository(Book::class)->newest(), 'id'));
+
+        expect(['loan' => null], $this->send('GET', '/books/mine'));
         $this->send('POST', '/books/1/borrow', status: 401);
         expect(['id' => 1, 'borrower' => 'aiko@example.com'], $this->send('POST', '/books/1/borrow', user: 'aiko@example.com'));
         $this->send('POST', '/books/2/borrow', user: 'aiko@example.com', status: 403);
         expect(['aiko@example.com has New: Kokoro (Shelf A)'], $services->get(BorrowSubscriber::class)->messages);
+        expect(1, $services->get(BorrowCounter::class)->borrowed);
+        expect(['loan' => 1], $this->send('GET', '/books/mine', user: 'aiko@example.com'));
         $loan = $services->get(Lending::class)->giveBack(1);
         // 次の要求で EntityManager が空になる前に、借りた記録を使う。
         $other = new class implements Describable

@@ -181,7 +181,10 @@ app/Services/PostReport.php:93 label def: App\Enums\PostStatus::label
 app/Services/PostReport.php:96 title none: 
 config/packages/app.php:21 Member def: App\Entity\Member
 config/packages/app.php:23 email def: App\Entity\Member::$email
-config/routes.php:7 import def: Symfony\Component\Routing\Loader\Configurator\RoutingConfigurator::import
+config/routes.php:10 controller def: Symfony\Component\Routing\Loader\Configurator\Traits\RouteTrait::controller
+config/routes.php:11 BookController def: App\Controller\BookController
+config/routes.php:12 index def: App\Controller\BookController::index
+config/routes.php:8 import def: Symfony\Component\Routing\Loader\Configurator\RoutingConfigurator::import
 config/services.php:11 services def: Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator::services
 config/services.php:13 load def: Symfony\Component\DependencyInjection\Loader\Configurator\AbstractServiceConfigurator::load
 database/factories/PostFactory.php:18 factory def: Illuminate\Database\Eloquent\Factories\HasFactory::factory
@@ -214,6 +217,9 @@ src/Command/ExportBooksCommand.php:26 export def: App\Service\Catalog::export
 src/Command/ExportBooksCommand.php:29 SUCCESS def: Symfony\Component\Console\Command\Command::SUCCESS
 src/Contract/Describable.php:11 describe decl: App\Contract\Describable::describe
 src/Contract/Describable.php:8 $caption decl: App\Contract\Describable::$caption
+src/Controller/BookController.php:100 title def: App\Entity\Book::$title
+src/Controller/BookController.php:101 label none: 
+src/Controller/BookController.php:102 label def: App\Entity\Concerns\Labelled::$label
 src/Controller/BookController.php:22 Route def: Symfony\Component\Routing\Attribute\Route
 src/Controller/BookController.php:29 $found type: array<int, App\Entity\Book>
 src/Controller/BookController.php:30 onShelf def: App\Repository\BookRepository::onShelf
@@ -229,22 +235,24 @@ src/Controller/BookController.php:50 toBook def: App\Dto\BookInput::toBook
 src/Controller/BookController.php:56 $book type: App\Entity\Book
 src/Controller/BookController.php:57 present def: App\Controller\BookController::present
 src/Controller/BookController.php:58 HTTP_CREATED def: Symfony\Component\HttpFoundation\Response::HTTP_CREATED
-src/Controller/BookController.php:63 borrow decl: App\Controller\BookController::borrow
-src/Controller/BookController.php:64 Book def: App\Entity\Book
-src/Controller/BookController.php:67 denyAccessUnlessGranted def: Symfony\Bundle\FrameworkBundle\Controller\AbstractController::denyAccessUnlessGranted
-src/Controller/BookController.php:68 BORROW def: App\Security\BookVoter::BORROW
+src/Controller/BookController.php:65 $member type: App\Entity\Member|null
+src/Controller/BookController.php:66 getUser def: Symfony\Bundle\FrameworkBundle\Controller\AbstractController::getUser
+src/Controller/BookController.php:68 $loan type: App\Entity\Loan|null
+src/Controller/BookController.php:69 currentLoan def: App\Entity\Member::currentLoan
 src/Controller/BookController.php:7 Book def: App\Entity\Book
-src/Controller/BookController.php:70 $loan type: App\Entity\Loan
-src/Controller/BookController.php:71 borrow def: App\Service\Lending::borrow
-src/Controller/BookController.php:74 id def: App\Entity\Loan::$id
-src/Controller/BookController.php:75 borrower none: 
-src/Controller/BookController.php:76 borrower def: App\Entity\Loan::$borrower
-src/Controller/BookController.php:81 Book def: App\Entity\Book
-src/Controller/BookController.php:84 id def: App\Entity\Book::$id
-src/Controller/BookController.php:85 title none: 
-src/Controller/BookController.php:86 title def: App\Entity\Book::$title
-src/Controller/BookController.php:87 label none: 
-src/Controller/BookController.php:88 label def: App\Entity\Concerns\Labelled::$label
+src/Controller/BookController.php:72 id def: App\Entity\Loan::$id
+src/Controller/BookController.php:77 borrow decl: App\Controller\BookController::borrow
+src/Controller/BookController.php:78 Book def: App\Entity\Book
+src/Controller/BookController.php:81 denyAccessUnlessGranted def: Symfony\Bundle\FrameworkBundle\Controller\AbstractController::denyAccessUnlessGranted
+src/Controller/BookController.php:82 BORROW def: App\Security\BookVoter::BORROW
+src/Controller/BookController.php:84 $loan type: App\Entity\Loan
+src/Controller/BookController.php:85 borrow def: App\Service\Lending::borrow
+src/Controller/BookController.php:88 id def: App\Entity\Loan::$id
+src/Controller/BookController.php:89 borrower none: 
+src/Controller/BookController.php:90 borrower def: App\Entity\Loan::$borrower
+src/Controller/BookController.php:95 Book def: App\Entity\Book
+src/Controller/BookController.php:98 id def: App\Entity\Book::$id
+src/Controller/BookController.php:99 title none: 
 src/Dto/BookInput.php:14 NotBlank def: Symfony\Component\Validator\Constraints\NotBlank
 src/Dto/BookInput.php:16 $title decl: App\Dto\BookInput::$title
 src/Dto/BookInput.php:18 Fallback def: App\Enum\Genre::Fallback
@@ -315,18 +323,20 @@ src/Entity/Loan.php:43 email def: App\Entity\Member::$email
 src/Entity/Loan.php:44 book def: App\Entity\Loan::$book
 src/Entity/Loan.php:45 describe def: App\Entity\Concerns\Labelled::describe
 src/Entity/Loan.php:51 returnedAt def: App\Entity\Loan::$returnedAt
-src/Entity/Member.php:19 Loan def: App\Entity\Loan
-src/Entity/Member.php:20 borrower def: App\Entity\Loan::$borrower
-src/Entity/Member.php:22 $loans decl: App\Entity\Member::$loans
-src/Entity/Member.php:29 loans def: App\Entity\Member::$loans
-src/Entity/Member.php:33 currentLoan decl: App\Entity\Member::currentLoan
-src/Entity/Member.php:36 $current type: App\Entity\Loan|null
-src/Entity/Member.php:37 loans def: App\Entity\Member::$loans
-src/Entity/Member.php:38 findFirst def: Doctrine\Common\Collections\ReadableCollection::findFirst
-src/Entity/Member.php:39 $loan type: App\Entity\Loan
-src/Entity/Member.php:40 returnedAt def: App\Entity\Loan::$returnedAt
-src/Entity/Member.php:53 password def: App\Entity\Member::$password
-src/Entity/Member.php:59 email def: App\Entity\Member::$email
+src/Entity/Member.php:14 email def: App\Entity\Member::$email
+src/Entity/Member.php:22 Loan def: App\Entity\Loan
+src/Entity/Member.php:23 borrower def: App\Entity\Loan::$borrower
+src/Entity/Member.php:25 returnedAt def: App\Entity\Loan::$returnedAt
+src/Entity/Member.php:27 $loans decl: App\Entity\Member::$loans
+src/Entity/Member.php:34 loans def: App\Entity\Member::$loans
+src/Entity/Member.php:38 currentLoan decl: App\Entity\Member::currentLoan
+src/Entity/Member.php:41 $current type: App\Entity\Loan|null
+src/Entity/Member.php:42 loans def: App\Entity\Member::$loans
+src/Entity/Member.php:43 findFirst def: Doctrine\Common\Collections\ReadableCollection::findFirst
+src/Entity/Member.php:44 $loan type: App\Entity\Loan
+src/Entity/Member.php:45 returnedAt def: App\Entity\Loan::$returnedAt
+src/Entity/Member.php:58 password def: App\Entity\Member::$password
+src/Entity/Member.php:64 email def: App\Entity\Member::$email
 src/Enum/Genre.php:11 Fiction def: App\Enum\Genre::Fiction
 src/Enum/Genre.php:16 $genre type: App\Enum\Genre|null
 src/Enum/Genre.php:19 Fallback def: App\Enum\Genre::Fallback
@@ -334,6 +344,11 @@ src/Enum/Genre.php:23 shelf decl: App\Enum\Genre::shelf
 src/Enum/Genre.php:27 Fiction def: App\Enum\Genre::Fiction
 src/Enum/Genre.php:29 Science def: App\Enum\Genre::Science
 src/Event/BookBorrowed.php:8 BookBorrowed decl: App\Event\BookBorrowed
+src/EventListener/BorrowCounter.php:10 record def: App\EventListener\BorrowCounter::record
+src/EventListener/BorrowCounter.php:16 record decl: App\EventListener\BorrowCounter::record
+src/EventListener/BorrowCounter.php:17 BookBorrowed def: App\Event\BookBorrowed
+src/EventListener/BorrowCounter.php:20 borrowed def: App\EventListener\BorrowCounter::$borrowed
+src/EventListener/BorrowCounter.php:6 BookBorrowed def: App\Event\BookBorrowed
 src/EventSubscriber/BorrowSubscriber.php:17 BookBorrowed def: App\Event\BookBorrowed
 src/EventSubscriber/BorrowSubscriber.php:18 onBorrowed def: App\EventSubscriber\BorrowSubscriber::onBorrowed
 src/EventSubscriber/BorrowSubscriber.php:22 onBorrowed decl: App\EventSubscriber\BorrowSubscriber::onBorrowed
@@ -389,11 +404,13 @@ src/Repository/BookRepository.php:35 $genre def: @genre
 src/Repository/BookRepository.php:36 $genre type: App\Enum\Genre
 src/Repository/BookRepository.php:40 getQuery def: Doctrine\ORM\QueryBuilder::getQuery
 src/Repository/BookRepository.php:41 getResult def: Doctrine\ORM\AbstractQuery::getResult
-src/Repository/BookRepository.php:46 Book def: App\Entity\Book
-src/Repository/BookRepository.php:49 $book type: App\Entity\Book|null
-src/Repository/BookRepository.php:50 findOneBy def: Doctrine\Bundle\DoctrineBundle\Repository\ServiceEntityRepository::findOneBy
-src/Repository/BookRepository.php:51 title def: App\Entity\Book::$title
-src/Repository/BookRepository.php:52 $title def: @title
+src/Repository/BookRepository.php:47 findBy def: Doctrine\Bundle\DoctrineBundle\Repository\ServiceEntityRepository::findBy
+src/Repository/BookRepository.php:48 id def: App\Entity\Book::$id
+src/Repository/BookRepository.php:53 Book def: App\Entity\Book
+src/Repository/BookRepository.php:56 $book type: App\Entity\Book|null
+src/Repository/BookRepository.php:57 findOneBy def: Doctrine\Bundle\DoctrineBundle\Repository\ServiceEntityRepository::findOneBy
+src/Repository/BookRepository.php:58 title def: App\Entity\Book::$title
+src/Repository/BookRepository.php:59 $title def: @title
 src/Repository/BookRepository.php:6 Book def: App\Entity\Book
 src/Security/BookVoter.php:16 BORROW decl: App\Security\BookVoter::BORROW
 src/Security/BookVoter.php:21 BORROW def: App\Security\BookVoter::BORROW

@@ -58,6 +58,20 @@ final class BookController extends AbstractController
         //                                                     ^^^^^^^^^^^^ def: Symfony\Component\HttpFoundation\Response::HTTP_CREATED
     }
 
+    #[Route('/mine', methods: ['GET'])]
+    public function mine(): JsonResponse
+    {
+        $member = $this->getUser();
+        // <- type(symfony): App\Entity\Member|null
+        //               ^^^^^^^ def: Symfony\Bundle\FrameworkBundle\Controller\AbstractController::getUser
+        $loan = $member?->currentLoan();
+        // <- type(symfony): App\Entity\Loan|null
+        //                ^^^^^^^^^^^ def(symfony): App\Entity\Member::currentLoan
+
+        return $this->json(['loan' => $loan?->id]);
+        //                                    ^^ def(symfony): App\Entity\Loan::$id
+    }
+
     #[Route('/{id}/borrow', methods: ['POST'])]
     public function borrow(Book $book, #[CurrentUser] ?Member $member, Lending $lending): JsonResponse
     //              ^^^^^^ decl: App\Controller\BookController::borrow
