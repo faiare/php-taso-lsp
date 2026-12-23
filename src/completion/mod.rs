@@ -110,6 +110,11 @@ fn starts_with(name: &str, prefix: &str) -> bool {
     start.is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
+/// `prefix` で始まる `name` の、並べる順。打った文字と同じもの、大文字と小文字も合うもの、合わないものの順。
+fn closeness(name: &str, prefix: &str) -> impl Ord + use<> {
+    (!name.starts_with(prefix), name.len() != prefix.len())
+}
+
 /// 型の書き方。分からなければ `None`。
 fn written(r#type: &Type) -> Option<String> {
     r#type.is_defined().then(|| r#type.to_string())
@@ -267,10 +272,12 @@ impl Request<'_> {
         });
         let globals = SUPERGLOBALS.iter();
         let globals = globals.map(|name| Item::new(&format!("${name}"), ItemKind::Variable));
-        visible
+        let mut found: Vec<Item> = visible
             .chain(globals)
             .filter(|item| starts_with(&item.label, prefix))
-            .collect()
+            .collect();
+        found.sort_by_key(|item| closeness(&item.label, prefix));
+        found
     }
 
     fn named_arguments(&self, prefix: &str) -> Vec<Item> {

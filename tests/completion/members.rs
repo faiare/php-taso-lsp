@@ -244,3 +244,64 @@ fn members_of_expressions_in_attributes() {
         checks.equal(&source, labels(&source), *expected);
     }
 }
+
+#[test]
+fn members_are_ordered_by_what_is_typed() {
+    let declared = "class P { function renderView() {} function render() {} function rend() {} public $renderer; }
+        class A extends P { function renderBlock() {} function Render2() {} function other() {}";
+    let cases: &[(&str, &[&str])] = &[
+        // 打っていなければ、自分のクラスから、宣言した順。
+        (
+            "$this-><>",
+            &[
+                "renderBlock",
+                "Render2",
+                "other",
+                "f",
+                "renderView",
+                "render",
+                "rend",
+                "renderer",
+            ],
+        ),
+        (
+            "$this->rend<>",
+            &[
+                "rend",
+                "render",
+                "renderer",
+                "renderView",
+                "renderBlock",
+                "Render2",
+            ],
+        ),
+        (
+            "$this->render<>",
+            &["render", "renderer", "renderView", "renderBlock", "Render2"],
+        ),
+        (
+            "$this->Render<>",
+            &["Render2", "render", "renderer", "renderView", "renderBlock"],
+        ),
+    ];
+    let mut checks = Checks::default();
+    for (written, expected) in cases {
+        let source = format!("<?php {declared} function f() {{ {written} }} }}");
+        checks.equal(&source, labels(&source), *expected);
+    }
+    check(&[
+        // 長さが同じなら、自分のクラスのものを先にする。
+        (
+            "<?php class P { function getA() {} } class A extends P { function getB() {} } (new A)->get<>",
+            &["getB", "getA"],
+        ),
+        (
+            "<?php class A { static function clean() {} static function cleanAll() {} } A::cl<>",
+            &["clean", "class", "cleanAll"],
+        ),
+        (
+            "<?php class A { static $long; static $b; } A::$<>",
+            &["$long", "$b"],
+        ),
+    ]);
+}
