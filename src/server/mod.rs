@@ -900,9 +900,11 @@ impl Server {
 
     fn answered_by_client(&mut self, response: &Response) {
         if response.id == REFRESHING.to_owned().into() {
-            let is_outdated = self.refreshing == Refreshing::Outdated;
-            self.refreshing = Refreshing::Idle;
-            if is_outdated {
+            let before = self.refreshing;
+            if matches!(before, Refreshing::Asked | Refreshing::Outdated) {
+                self.refreshing = Refreshing::Idle;
+            }
+            if before == Refreshing::Outdated {
                 self.refresh_diagnostics();
             }
             return;

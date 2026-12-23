@@ -2539,6 +2539,8 @@ fn clients_that_do_not_refresh_are_not_asked() {
         let path = root.join("a.php");
         let mut client = Client::open(&root, &json!({"workspace": workspace}));
         assert!(client.refreshes(&path).is_empty(), "{name}");
+        // 頼んでいないことへの応答。
+        client.accept(&json!("php-taso-lsp/refreshing"));
         write_file(&path, "<?php\nclass A {}\n");
         client.file_changed(&path, 2);
         assert!(client.refreshes(&path).is_empty(), "{name}");
