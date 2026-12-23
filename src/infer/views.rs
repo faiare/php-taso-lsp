@@ -132,7 +132,17 @@ impl Analyzer<'_> {
         let arguments: Vec<_> = (0..arguments.len())
             .map(|at| arguments.r#type(at))
             .collect();
-        for rendered in renders.rendered(object, &arguments) {
+        self.render_with(renders, object, &arguments);
+    }
+
+    /// [`Self::render`] と同じ。`arguments` は、宣言の順に並べた引数の型。
+    pub(super) fn render_with(
+        &mut self,
+        renders: Renders,
+        object: Option<&Expression>,
+        arguments: &[Option<&Type>],
+    ) {
+        for rendered in renders.rendered(object, arguments) {
             let mut variables = if rendered.inherits {
                 let visible = self.scope.visible().into_iter();
                 visible.map(|(name, t)| (name.into(), t)).collect()

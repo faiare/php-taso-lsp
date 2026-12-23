@@ -1,12 +1,20 @@
 //! 設定・翻訳・環境変数のファイルに書かれた名前と、その場所。
 
-use mago_syntax::cst::{ArrayElement, Expression, Literal, Program, Statement};
+use mago_syntax::cst::{
+    Argument, ArrayElement, BinaryOperator, Call, Expression, Literal, Program, Statement,
+};
 
 use crate::names::{namespace_body, string_content};
 use crate::parse::TextRange;
 
 /// 配列の入れ子の深さ。
 const MAX_DEPTH: usize = 16;
+/// 配列を合わせる関数。
+const MERGES: [&[u8]; 3] = [
+    b"array_merge",
+    b"array_merge_recursive",
+    b"array_replace_recursive",
+];
 
 /// 名前と、それを書いた場所。
 pub(super) type Named = (String, TextRange);
@@ -50,12 +58,46 @@ fn collect(value: &Expression, outer: &str, depth: usize, found: &mut Vec<Named>
     if depth > MAX_DEPTH {
         return;
     }
-    for ((name, range), value) in entries(value) {
-        let name = format!("{outer}{name}");
-        let inner = format!("{name}.");
-        found.push((name, range));
-        collect(value, &inner, depth + 1, found);
+    for part in parts(value) {
+        for ((name, range), value) in entries(part) {
+            let name = format!("{outer}{name}");
+            let inner = format!("{name}.");
+            found.push((name, range));
+            collect(value, &inner, depth + 1, found);
+        }
     }
+}
+
+/// `[…] + […]`・`array_merge([…], […])`・`[...[…]]` の、それぞれの配列。
+fn parts<'a>(value: &'a Expression<'a>) -> Vec<&'a Expression<'a>> {
+    let mut found = Vec::new();
+    let mut rest = vec![value];
+    while let Some(value) = rest.pop() {
+        match value {
+            Expression::Parenthesized(inner) => rest.push(inner.expression),
+            Expression::Binary(binary)
+                if matches!(binary.operator, BinaryOperator::Addition(_)) =>
+            {
+                rest.extend([binary.rhs, binary.lhs]);
+            }
+            Expression::Call(Call::Function(call)) => {
+                if let Expression::Identifier(name) = call.function
+                    && MERGES.contains(&name.last_segment())
+                {
+                    let arguments = call.argument_list.arguments.iter();
+                    rest.extend(arguments.map(Argument::value).rev());
+                }
+            }
+            array => {
+                found.push(array);
+                rest.extend(elements(array).filter_map(|element| match element {
+                    ArrayElement::Variadic(element) => Some(element.value),
+                    _ => None,
+                }));
+            }
+        }
+    }
+    found
 }
 
 pub(super) fn elements<'a>(
@@ -181,6 +223,21 @@ mod tests {
             found,
             &[("a", "a"), ("b", "b"), ("b.c", "c"), ("b.c.d", "d")],
         );
+    }
+
+    #[test]
+    fn joined_arrays_are_read_together() {
+        let source = "<?php return ['a' => ['b' => 1] + ['c' => 2]] + array_merge(['d' => 1], [...['e' => 1]]);";
+        let arena = LocalArena::new();
+        let found = of_program(parse(&arena, source.as_bytes()));
+        let names = [
+            ("a", "a"),
+            ("a.b", "b"),
+            ("a.c", "c"),
+            ("d", "d"),
+            ("e", "e"),
+        ];
+        check(source, found, &names);
     }
 
     #[test]

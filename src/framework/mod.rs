@@ -218,6 +218,12 @@ impl<'a> Framework<'a> {
         self.laravel.as_ref()?.renders(called)
     }
 
+    /// `object` の宣言のないメソッド `name` が、`with` と同じように渡す変数（`withPost` の `post`）。
+    pub(crate) fn given_by_name(&self, object: &Type, name: &str) -> Option<Arc<str>> {
+        self.laravel.as_ref()?;
+        laravel::given_by_name(object, name)
+    }
+
     /// Blade のディレクティブ `name`（`@` を含む）の、テンプレートの使い方。
     pub(crate) fn included(&self, name: &[u8]) -> Option<Renders> {
         self.laravel.as_ref()?;

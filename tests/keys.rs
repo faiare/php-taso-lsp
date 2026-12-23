@@ -248,6 +248,32 @@ fn routes_lead_to_where_they_are_named() {
 }
 
 #[test]
+fn routes_in_other_files_have_the_prefix_of_their_group() {
+    let use_route = "use Illuminate\\Support\\Facades\\Route;";
+    let back = format!("<?php {use_route} Route::get('/', 'a')->name('dashboard');");
+    let names = |loader: &str| {
+        let loader = format!("<?php {use_route} {loader}");
+        let others = [("routes/back.php", &*back), ("routes/more.php", &*loader)];
+        let tried = Tried::new("app/tried.php", "<?php", &others);
+        let read = |path: &Path| tried.read(path);
+        let app = App::of(&tried.path, &tried.index, &read).unwrap();
+        let found = app.starting_with(KeyKind::Route, "").into_iter();
+        let found = found.filter(|key| key.name.ends_with("dashboard"));
+        found.map(|key| key.name).collect::<Vec<_>>()
+    };
+    let load = "Route::name('back.')->group(base_path('routes/back.php'));";
+    assert_eq!(names(load), ["back.dashboard"]);
+    let twice = "Route::name('a.')->group(base_path('routes/back.php'));
+        Route::name('b.')->group(fn () => require __DIR__.'/back.php');";
+    assert_eq!(names(twice), ["a.dashboard", "b.dashboard"]);
+    // 前置きが分からない。
+    let unknown = "Route::name($a)->group(base_path('routes/back.php'));";
+    assert_eq!(names(unknown), [""; 0]);
+    assert_eq!(names("Route::name('a.')->group($file);"), [""; 0]);
+    assert_eq!(names(""), ["dashboard"]);
+}
+
+#[test]
 fn translations_lead_to_every_language() {
     let empty = [("lang/en/shop.php", "empty"), ("lang/ja/shop.php", "empty")];
     for marked in [
@@ -434,6 +460,10 @@ fn views_that_do_not_exist_are_reported() {
     // 設定やコードで、ほかの場所からも探す。
     for other in [
         ("app/Themes.php", "<?php View::addLocation('themes');"),
+        (
+            "app/Themes.php",
+            "<?php View::addExtension('twig', 'twig');",
+        ),
         (
             "app/Themes.php",
             "<?php config(['view.paths' => ['themes']]);",

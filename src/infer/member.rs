@@ -11,6 +11,7 @@ use super::functions::Arguments;
 use super::generics::{Receiver, Signature};
 use super::narrow::{Assertion, PROPERTY};
 use super::{Absent, Analyzer, KeyKind, Received, Symbol};
+use crate::framework::Renders;
 use crate::index::{Class, ClassKind, Found, MemberKind, Parameter};
 use crate::names::{text, variable_name, written};
 use crate::parse::TextRange;
@@ -136,7 +137,15 @@ impl<'a> Analyzer<'a> {
         let keys = called.and_then(|called| self.framework.keys(called));
         self.report_keys(keys, (list, &arguments), member.parameters());
         let made = self.framework.returned(called, &arguments);
-        let returned = made.map_or(returned, |made| self.unchecked(made));
+        let mut returned = made.map_or(returned, |made| self.unchecked(made));
+        if let (None, Call::Method(call), [value, ..]) = (called, call, &*arguments)
+            && let ClassLikeMemberSelector::Identifier(name) = &call.method
+            && let Some(variable) = self.framework.given_by_name(&receiver, &text(name.value))
+        {
+            let given = [Some(&Type::StringLiteral(variable)), Some(value)];
+            self.render_with(Renders::With, object, &given);
+            returned = self.unchecked(receiver.clone());
+        }
         let (selector, is_exact) = match call {
             Call::StaticMethod(call) => (&call.method, is_named(call.class)),
             Call::Method(call) => (&call.method, false),

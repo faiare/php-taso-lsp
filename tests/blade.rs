@@ -406,6 +406,8 @@ fn templates_know_the_variables_given_to_them() {
         "return view(data: compact('post'), view: 'tried');",
         "return view('tried')->with('post', $post);",
         "return view('tried', ['a' => 1])->with('b', 2)->with(['post' => $post]);",
+        "return view('tried')->withPost($post);",
+        "return view('tried')->withTitle('a')->with('b', 1)->withPost($post);",
         "return view()->make('tried', ['post' => $post]);",
         "return View::make('tried', ['post' => $post]);",
         "return app(\\Illuminate\\Contracts\\View\\Factory::class)->make('tried', ['post' => $post]);",

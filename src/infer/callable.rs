@@ -3,15 +3,16 @@
 //! クロージャと、呼び出せる値。
 
 use mago_syntax::cst::{
-    Argument, ArgumentList, ArrowFunction, Closure, Expression, PartialApplication,
-    PartialArgument, PartialArgumentList, UnaryPrefix, UnaryPrefixOperator, Variable,
+    Argument, ArgumentList, ArrowFunction, Closure, Expression, FunctionLikeReturnTypeHint,
+    PartialApplication, PartialArgument, PartialArgumentList, UnaryPrefix, UnaryPrefixOperator,
+    Variable,
 };
 
 use super::member::Member;
 use super::narrow::property;
 use super::{Analyzer, Scope};
 use crate::hint::hint_type;
-use crate::index::Parameter;
+use crate::index::{ClassKind, Parameter};
 use crate::names::{text, variable_name};
 use crate::parse::TextRange;
 use crate::types::{ArrayKey, Type};
@@ -49,6 +50,7 @@ impl Analyzer<'_> {
         }
         let (parameters, returned, written) = self.isolated(scope, |this| {
             let parameters = this.parameters(&closure.parameter_list, &expected);
+            this.outcome.declared = this.checked_return(closure.return_type_hint.as_ref());
             let returned = this.body(&closure.body);
             (
                 parameters,
@@ -78,10 +80,30 @@ impl Analyzer<'_> {
             // 呼ばれるまでに、プロパティは変わっていることがある。
             this.forget_properties();
             let parameters = this.parameters(&function.parameter_list, &expected);
-            (parameters, this.expression(function.expression))
+            let returned = this.expression(function.expression);
+            if let Some(declared) = this.checked_return(function.return_type_hint.as_ref()) {
+                let range = TextRange::of(function.expression);
+                this.observer.returning(range, &returned, &declared);
+            }
+            (parameters, returned)
         });
         let declared = function.return_type_hint.as_ref().map(|hint| &hint.hint);
         self.closure_type(parameters, declared, returned)
+    }
+
+    /// クロージャに書いた、PHP が確かめる戻り値の型。
+    fn checked_return(&self, hint: Option<&FunctionLikeReturnTypeHint>) -> Option<Type> {
+        let class = self
+            .class
+            .as_deref()
+            .and_then(|class| self.index.class(class));
+        let bound = match class.map(|class| class.kind) {
+            // 使うクラスを指すので、分からない。
+            Some(ClassKind::Trait) => Type::Missing,
+            _ => self.this_class(),
+        };
+        let declared = hint_type(&hint?.hint, &self.names).bind(&bound, &bound);
+        Some(declared).filter(Type::is_defined)
     }
 
     /// 戻り値が書かれていなければ、中身から求めた `returned` を使う。

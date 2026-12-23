@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use mago_syntax::cst::{Call, ClassLikeMemberSelector, Expression, Literal, LiteralString};
 
-use super::Laravel;
+use super::{Laravel, lower_first, strip_word};
 use crate::framework::{Rendered, Renders};
 use crate::infer::Symbol;
 use crate::names::text;
@@ -79,6 +79,14 @@ impl Laravel<'_> {
     pub(in crate::framework) fn exposes_itself(&self, class: &str) -> bool {
         self.index.is_subclass(class, LIVEWIRE)
     }
+}
+
+/// ビューの `withPost($post)` の `post`。
+pub(in crate::framework) fn given_by_name(object: &Type, name: &str) -> Option<Arc<str>> {
+    let class = object.class_name()?;
+    let is_view = EXTENDABLE[..2].contains(&&**class);
+    let variable = strip_word(name, "with").filter(|_| is_view)?;
+    Some(lower_first(variable).into())
 }
 
 /// Blade のディレクティブ `name`（`@` を含む）の、テンプレートの使い方。

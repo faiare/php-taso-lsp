@@ -6,7 +6,7 @@
 mod entries;
 mod routes;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,8 +16,11 @@ use mago_syntax::cst::Program;
 use crate::index::Index;
 use crate::infer::{KeyKind, Observer, analyze};
 use crate::parse::{Syntax, TextRange, parse};
+use routes::Routes;
 
 const FRAMEWORK: &str = "vendor/laravel/framework";
+/// ルートのファイルが、ほかのファイルを読む深さ。
+const MAX_LOADS: usize = 4;
 /// クラスのコンポーネントの名前空間。
 const COMPONENTS: &str = "App\\View\\Components\\";
 
@@ -143,7 +146,7 @@ impl<'a> App<'a> {
             }
     }
 
-    /// ビューを `resources/views` のほかからも探すことがあるか。
+    /// ビューを `resources/views` のほかや、ほかの拡張子でも探すことがあるか。
     fn has_other_view_paths(&self) -> bool {
         let framework = self.root.join(FRAMEWORK);
         let vendor = self.root.join("vendor");
@@ -156,7 +159,7 @@ impl<'a> App<'a> {
                     && (!path.starts_with(&vendor) || laravel.contains(path))
             })
         };
-        if ["addLocation", "prependLocation", "setPaths"]
+        if ["addExtension", "addLocation", "prependLocation", "setPaths"]
             .into_iter()
             .any(adds)
         {
@@ -325,24 +328,29 @@ impl<'a> App<'a> {
     fn routes(&self) -> Vec<Key> {
         let vendor = self.root.join("vendor");
         let files: HashSet<&Path> = self.index.files_with("Route").collect();
-        let mut files: Vec<_> = files
+        let files = files
             .into_iter()
-            .filter(|path| path.starts_with(self.root) && !path.starts_with(&vendor))
-            .collect();
-        files.sort();
-        let mut found = Vec::new();
+            .filter(|path| path.starts_with(self.root) && !path.starts_with(&vendor));
+        let mut routes = HashMap::new();
         for path in files {
             let Some(source) = (self.read)(path) else {
                 continue;
             };
             let arena = LocalArena::new();
-            let names = routes::names(Syntax::of(path).parse(&arena, &source)).into_iter();
-            found.extend(names.map(|(name, range)| Key {
-                name,
-                path: path.to_owned(),
-                range,
-            }));
+            let program = Syntax::of(path).parse(&arena, &source);
+            routes.insert(path, routes::of_program(program, path, self.root));
         }
+        let mut found = Vec::new();
+        for (path, file) in &routes {
+            for prefix in prefixes(path, &routes, 0) {
+                found.extend(file.names.iter().map(|(name, range)| Key {
+                    name: format!("{prefix}{name}"),
+                    path: path.to_path_buf(),
+                    range: *range,
+                }));
+            }
+        }
+        found.sort_by(|a, b| (&a.path, a.range).cmp(&(&b.path, b.range)));
         found
     }
 
@@ -373,6 +381,32 @@ fn changes_view_paths(source: &[u8]) -> bool {
                 .iter()
                 .any(|call| before.ends_with(call))
     })
+}
+
+/// ルートのファイル `path` を読む所で、名前の前に付くもの。別の前置きで何度も読むことがある。
+fn prefixes(path: &Path, routes: &HashMap<&Path, Routes>, depth: usize) -> Vec<String> {
+    if depth > MAX_LOADS {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    let mut is_loaded = false;
+    for (loader, file) in routes {
+        for load in file.loads.iter().filter(|load| load.path == path) {
+            is_loaded = true;
+            if let Some(prefix) = &load.prefix {
+                let outer = prefixes(loader, routes, depth + 1).into_iter();
+                found.extend(outer.map(|outer| format!("{outer}{prefix}")));
+            }
+        }
+    }
+    // どこかで、どれかのファイルに前置きを付けている。
+    let may_be_prefixed = routes.values().any(|file| file.loads_unknown);
+    if !is_loaded && (!may_be_prefixed || routes[path].loads_unknown) {
+        found.push(String::new());
+    }
+    found.sort();
+    found.dedup();
+    found
 }
 
 fn whole(name: String, path: PathBuf) -> Key {

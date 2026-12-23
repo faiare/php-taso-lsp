@@ -727,6 +727,15 @@ fn values_that_the_return_type_always_refuses_are_reported() {
             (Refused, "$f"),
         ],
     );
+    check(
+        "$f = function (): int { return []; }; $g = fn (): int => [1]; $h = fn (): ?int => null;
+        class A { function a() { return fn (): static => $this; } function b() { return fn (): self => new B; } }
+        class B {}
+        trait T { function c() { return fn (): self => $this; } }
+        function g(): int { $f = function () { return []; }; return 1; }
+        $i = function (): iterable { yield 1; }; $j = fn (): void => g();",
+        &[(Refused, "[]"), (Refused, "[1]"), (Refused, "new B")],
+    );
     message(
         "function f(): int { return []; }",
         "戻り値の型は `int` なので、`array` は返せません",
