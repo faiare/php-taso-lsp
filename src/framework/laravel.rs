@@ -398,7 +398,8 @@ impl<'a> Laravel<'a> {
                 method.returned = self
                     .relation(&method.found, object)
                     .filter(|r#type| *r#type != method.found.r#type)
-                    .or_else(|| self.custom_query(class, &method.found));
+                    .or_else(|| self.custom_query(class, &method.found))
+                    .or_else(|| self.custom_get(class, &method.found));
                 Some(method)
             }
             found => {
@@ -463,7 +464,9 @@ impl<'a> Laravel<'a> {
         let is_own = |owner: &str| self.index.is_subclass(class, owner);
         match found {
             Some(found) if found.is_declared && is_own(&found.owner.name) => {
-                Some(Method::declared(found, object))
+                let mut method = Method::declared(found, object);
+                method.returned = model.and_then(|model| self.custom_get(model, &method.found));
+                Some(method)
             }
             found => {
                 if let Some(scope) = model.and_then(|model| self.scope_named(model, name)) {
@@ -474,11 +477,11 @@ impl<'a> Laravel<'a> {
                 if let Some(found) = custom.and_then(|class| self.declared(class, name))
                     && *found.owner.name != *QUERY
                 {
-                    return Some(Method::declared(found, object));
+                    return Some(self.forwarded(found, object, model));
                 }
                 match found {
                     Some(found) => {
-                        let mut method = Method::declared(found, object);
+                        let mut method = self.forwarded(found, object, model);
                         if *method.found.owner.name != *BUILDER
                             && self.index.is_subclass(QUERY, &method.found.owner.name)
                             && !self.index.is_subclass(BUILDER, &method.found.owner.name)
@@ -499,6 +502,36 @@ impl<'a> Laravel<'a> {
                 }
             }
         }
+    }
+
+    /// `object` にないので、`Builder` のものとして呼ばれるメソッド。
+    fn forwarded(
+        &self,
+        found: Found<'a, Function>,
+        object: &Type,
+        model: Option<&str>,
+    ) -> Method<'a> {
+        let mut method = Method::declared(found, object);
+        let is_relation = |class: &Arc<str>| self.kind(class) == Kind::Relation;
+        if object.class_name().is_some_and(is_relation) {
+            // 相手のモデルのクエリで動く。クエリ自身を返すものは、関係自身を返す。
+            method.object = model.map_or_else(|| Type::class(BUILDER), |model| self.query(model));
+            let written = &method.found.r#type;
+            let bound = written.bind(&Type::class(method.found.user), object);
+            method.returned = Some(bound).filter(|bound| bound != written);
+        }
+        if let Some(collection) = model.and_then(|model| self.custom_get(model, &method.found)) {
+            method.returned = Some(collection);
+        }
+        method
+    }
+
+    /// `get()` など、宣言では `Collection` としか書かれていないメソッドの、独自のコレクション。
+    fn custom_get(&self, model: &str, found: &Found<Function>) -> Option<Type> {
+        let returns_models = matches!(&found.r#type,
+            Type::Class { name, .. } if **name == *COLLECTION)
+            && found.owner.name.starts_with(ELOQUENT);
+        returns_models.then(|| self.collection(model).map(|class| Type::class(class)))?
     }
 
     /// `Builder` が、`Query\Builder` の結果をそのまま返すメソッドか。

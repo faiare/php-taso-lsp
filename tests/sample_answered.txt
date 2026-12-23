@@ -17,6 +17,7 @@ app/Http/Controllers/PostController.php:18 $posts type: Illuminate\Database\Eloq
 app/Http/Controllers/PostController.php:19 published def: App\Models\Post::published
 app/Http/Controllers/PostController.php:20 latest def: Illuminate\Database\Eloquent\Builder::latest
 app/Http/Controllers/PostController.php:23 response def: response
+app/Http/Controllers/PostController.php:24 json def: Illuminate\Contracts\Routing\ResponseFactory::json
 app/Http/Controllers/PostController.php:28 show decl: App\Http\Controllers\PostController::show
 app/Http/Controllers/PostController.php:31 $post type: App\Models\Post
 app/Http/Controllers/PostController.php:32 load def: Illuminate\Database\Eloquent\Model::load
