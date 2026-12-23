@@ -235,10 +235,13 @@ fn models_can_choose_their_own_builder_and_collection() {
         ],
     );
     let shown = tried(&[
-        (APP, r"namespace App; show((new Shop)->items);"),
+        (
+            APP,
+            r"namespace App; show((new Shop)->items, Item::all(), Item::new()->get(), (new Shop)->items()->get());",
+        ),
         ("app/Item.php", models),
     ]);
-    assert_eq!(shown.types, [r"App\Items"]);
+    assert_eq!(shown.types, [r"App\Items"; 4]);
 }
 
 #[test]
@@ -526,4 +529,91 @@ fn renaming_reports_the_other_spellings_and_edits_known_strings() {
         assert_eq!(relation.edits.len(), 4);
         assert_eq!(relation.maybe.len(), 1);
     });
+}
+
+#[test]
+fn queries_and_collections_know_their_model() {
+    let post = r"App\Models\Post";
+    let posts = r"Illuminate\Database\Eloquent\Collection<int,App\Models\Post>";
+    let comment = r"?App\Models\Comment";
+    types(
+        r"use App\Models\Post; function f(Post $post) {
+        show(Post::find(1), Post::find([1]), Post::findOrFail(1), Post::create([]), Post::all());
+        show(Post::where('a', 1)->orderBy('b')->get(), Post::get()->first(), Post::get()[0]);
+        show(Post::get()->filter(fn ($p) => show($p))->values());
+        show($post->newQuery()->first(), Post::query()->count());
+        foreach (Post::get() as $k => $p) { show($k, $p, $p->comments->first()); } }",
+        &[
+            r"?App\Models\Post",
+            posts,
+            post,
+            post,
+            posts,
+            posts,
+            r"?App\Models\Post",
+            post,
+            post,
+            posts,
+            r"?App\Models\Post",
+            "int",
+            "int",
+            post,
+            comment,
+        ],
+    );
+}
+
+/// 関係は、自身にないメソッドを相手のモデルのクエリに渡し、クエリの代わりに自身を返す。
+#[test]
+fn relations_forward_to_the_query_of_the_related_model() {
+    let comment = r"?App\Models\Comment";
+    types(
+        r"use App\Models\{Post, User}; function f(Post $post, User $user) {
+        show($post->comments()->first(), $post->comments()->where('a', 1)->first());
+        show($post->comments()->orderBy('a'), $post->comments()->with('x'), $post->comments()->count());
+        show($post->comments()->create([]), $post->author()->first());
+        show($user->posts()->published()->get()); }",
+        &[
+            comment,
+            comment,
+            r"Illuminate\Database\Eloquent\Relations\HasMany<App\Models\Comment,App\Models\Post>",
+            r"Illuminate\Database\Eloquent\Relations\HasMany<App\Models\Comment,App\Models\Post>",
+            "int",
+            r"App\Models\Comment",
+            r"?App\Models\User",
+            r"Illuminate\Database\Eloquent\Collection<int,App\Models\Post>",
+        ],
+    );
+}
+
+#[test]
+fn helpers_depend_on_their_arguments() {
+    types(
+        r"use App\Models\Post;
+        show(app(), app(Post::class), app('db'), resolve(Post::class), app('nothing'));
+        show(request(), request('x'), auth(), auth()->user(), auth('web'));
+        show(response(), response('x'), response()->json([]), view(), view('x'));
+        show(config(), config('x'), collect([1, 2]), collect(Post::get())->first());",
+        &[
+            r"Illuminate\Foundation\Application",
+            r"App\Models\Post",
+            r"Illuminate\Database\DatabaseManager",
+            r"App\Models\Post",
+            "mixed",
+            r"Illuminate\Http\Request",
+            "mixed",
+            r"Illuminate\Contracts\Auth\Factory",
+            r"?App\Models\User",
+            r"Illuminate\Contracts\Auth\Guard",
+            r"Illuminate\Contracts\Routing\ResponseFactory",
+            r"Illuminate\Http\Response",
+            r"Illuminate\Http\JsonResponse",
+            r"Illuminate\Contracts\View\Factory",
+            r"Illuminate\Contracts\View\View",
+            r"Illuminate\Config\Repository",
+            "mixed",
+            r"Illuminate\Support\Collection<int,int>",
+            r"?App\Models\Post",
+        ],
+    );
 }
