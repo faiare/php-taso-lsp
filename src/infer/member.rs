@@ -7,9 +7,10 @@ use mago_syntax::cst::{
     Expression, Identifier, Variable,
 };
 
-use super::narrow::PROPERTY;
+use super::functions::Arguments;
+use super::narrow::{Assertion, PROPERTY};
 use super::{Analyzer, Symbol};
-use crate::index::{Class, ClassKind, Found, Parameter};
+use crate::index::{Assert, Class, ClassKind, Found, Function, Parameter};
 use crate::names::{text, variable_name, written};
 use crate::parse::TextRange;
 use crate::types::Type;
@@ -47,23 +48,39 @@ impl<'a> Analyzer<'a> {
             .collect()
     }
 
-    pub(super) fn call(&mut self, call: &Call) -> Type {
+    /// 呼び出した結果と、それで確かめたことになるもの。
+    pub(super) fn call(&mut self, call: &Call) -> (Type, Vec<Assertion>) {
         let (member, null_safe_object) = match call {
             Call::Function(call) => {
                 let Expression::Identifier(name) = call.function else {
                     let callee = self.expression(call.function);
                     self.arguments(&call.argument_list);
-                    return self.invoke(&callee);
+                    return (self.invoke(&callee), Vec::new());
                 };
-                let arguments = self.function_arguments(call);
+                let builtin = self.builtin(call);
+                let arguments = self.function_arguments(call, builtin.as_deref());
                 self.observer
                     .call(TextRange::of(call), &written(name), &arguments);
                 if written(name).eq_ignore_ascii_case("extract") {
                     self.scope.has_unknown_names = true;
                 }
-                let member = self.named_function(name);
-                self.pass_references(&call.argument_list, &member);
-                return member.r#type;
+                let mut member = self.named_function(name);
+                let list = &call.argument_list;
+                let arguments = Arguments::new(list, &arguments, member.parameters());
+                let mut reference = None;
+                let mut assertions = Vec::new();
+                if let (Some(name), Some(arguments)) = (&builtin, &arguments) {
+                    if let Some(returned) = self.builtin_return(name, arguments) {
+                        member.r#type = returned;
+                    }
+                    reference = self.builtin_reference(name, arguments);
+                    assertions.extend(self.builtin_assertion(name, arguments));
+                }
+                if let Some(arguments) = &arguments {
+                    assertions.extend(asserted(&member, None, arguments));
+                }
+                self.pass_references(list, &member, reference.as_ref());
+                return (member.r#type, assertions);
             }
             Call::Method(call) => {
                 let object = self.expression(call.object);
@@ -76,12 +93,21 @@ impl<'a> Analyzer<'a> {
             Call::StaticMethod(call) => (self.static_method(call.class, &call.method), None),
         };
         let list = call.get_argument_list();
-        self.arguments(list);
-        self.pass_references(list, &member);
-        match null_safe_object {
-            Some(object) => null_safe(&object, member.r#type),
-            None => member.r#type,
+        let arguments = self.arguments(list);
+        self.pass_references(list, &member, None);
+        if let Some(object) = null_safe_object {
+            // 呼ばれないことがあるので、何も確かめたことにならない。
+            return (null_safe(&object, member.r#type), Vec::new());
         }
+        let object = match call {
+            Call::Method(call) => Some(call.object),
+            _ => None,
+        };
+        let arguments = Arguments::new(list, &arguments, member.parameters());
+        let assertions = arguments.map_or_else(Vec::new, |arguments| {
+            asserted(&member, object, &arguments).collect()
+        });
+        (member.r#type, assertions)
     }
 
     /// 名前で呼ぶ関数。
@@ -108,6 +134,7 @@ impl<'a> Analyzer<'a> {
                     .map(|p| p.r#type.clone())
                     .collect(),
                 parameters: &function.parameters,
+                asserts: asserts(function).to_vec(),
             }),
             symbol: Some(symbol),
         })
@@ -176,6 +203,13 @@ impl<'a> Analyzer<'a> {
                         .map(|p| bound(&found, &p.r#type, object))
                         .collect(),
                     parameters,
+                    asserts: asserts(found.member)
+                        .iter()
+                        .map(|assert| Assert {
+                            r#type: bound(&found, &assert.r#type, object),
+                            ..assert.clone()
+                        })
+                        .collect(),
                 }),
                 symbol: Some(symbol),
             })
@@ -335,6 +369,35 @@ pub(super) struct Callable<'a> {
     /// `self` と `static` を、使う場所のものにした引数の型。
     pub(super) types: Vec<Type>,
     pub(super) parameters: &'a [Parameter],
+    pub(super) asserts: Vec<Assert>,
+}
+
+impl<'a> Member<'a> {
+    fn parameters(&self) -> &'a [Parameter] {
+        self.callable.as_ref().map_or(&[], |c| c.parameters)
+    }
+}
+
+fn asserts(function: &Function) -> &[Assert] {
+    let docs = function.documented.as_ref();
+    docs.map_or(&[], |docs| &docs.asserts)
+}
+
+/// `@phpstan-assert` などのうち、呼び出した側の変数で確かめられること。`object` は、メソッドを呼んだもの。
+fn asserted(
+    member: &Member,
+    object: Option<&Expression>,
+    arguments: &Arguments,
+) -> impl Iterator<Item = Assertion> {
+    let callable = member.callable.iter();
+    callable.flat_map(move |callable| {
+        callable.asserts.iter().filter_map(move |assert| {
+            let mut parameters = callable.parameters.iter();
+            let position = parameters.position(|p| p.name == assert.target && !p.variadic);
+            let argument = position.and_then(|position| arguments.get(position));
+            Assertion::documented(assert, argument.map(|(value, _)| value), object)
+        })
+    })
 }
 
 impl From<Type> for Member<'_> {
@@ -410,7 +473,7 @@ fn enum_property(class: &Class, name: &str) -> Option<Type> {
 }
 
 /// メンバーの型の `self` と `static` を、`object` から使ったときのものにする。
-fn bound<T>(found: &Found<T>, declared: &Type, object: &Type) -> Type {
+pub(super) fn bound<T>(found: &Found<T>, declared: &Type, object: &Type) -> Type {
     let r#static = match object {
         Type::EnumCase { class, .. } => Type::class(class),
         other => other.clone().strip_null(),

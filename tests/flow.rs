@@ -999,3 +999,246 @@ fn trait_rules_apply_to_documented_members() {
         &["B", "A", "A"],
     );
 }
+
+#[test]
+fn functions_that_check_a_value_narrow_it() {
+    check_classes(
+        "function f(A|C|string|null $a, string $b, ?string $c, $u) {
+            if (is_a($a, A::class)) { show($a); } else { show($a); }
+            if (is_subclass_of($a, 'A')) { show($a); } else { show($a); }
+            if (is_a($a, A::class, true)) { show($a); }
+            if (is_subclass_of($b, A::class)) { show($b, new $b); }
+            if (class_exists($b)) { show($b); }
+            if ($a !== null && method_exists($a, 'ok')) { show($a); }
+            if (is_a($u, $b)) { show($u); }
+            if (is_callable($u)) { show($u); } else { show($u); }
+        }",
+        &[
+            "A",
+            "C|string|null",
+            // `A` そのものでは偽になる。
+            "A|class-string<A>",
+            "A|C|string|null",
+            "A|class-string<A>",
+            "class-string<A>",
+            "A",
+            "class-string",
+            "A|C|class-string",
+            "<missing>",
+            "callable",
+            "<missing>",
+        ],
+    );
+    // 閉じたものと列挙型もオブジェクト。
+    check(
+        "enum E { case X; } $f = fn () => 1; $e = E::X;
+         if (is_object($f)) { show($f); } if (is_callable($f)) { show($f); }
+         if (is_object($e)) { show($e); }",
+        &["Closure(): int", "Closure(): int", "enum(E::X)"],
+    );
+}
+
+#[test]
+fn in_array_narrows_to_the_elements() {
+    check(
+        "enum S: string { case A = 'a'; case B = 'b'; }
+         class T { const ALL = ['a', 'b']; }
+         function f(int|string|null $a, S $s, ?S $n, string $t, array $list, $u) {
+            if (in_array($a, ['a', 1], true)) { show($a); } else { show($a); }
+            if (in_array($t, T::ALL)) { show($t); }
+            if (in_array($s, [S::A, S::B], true)) { show($s); }
+            if (!in_array($n, [null], true)) { show($n); }
+            if (in_array($t, $list, true)) { show($t); }
+            if (in_array($u, ['a'], true)) { show($u); } else { show($u); }
+        }",
+        &[
+            "1|\"a\"",
+            "int|string|null",
+            "\"a\"|\"b\"",
+            "enum(S::A)|enum(S::B)",
+            "S",
+            "string",
+            "\"a\"",
+            "<missing>",
+        ],
+    );
+    // `==` では、数として読める文字列と真偽値が、ほかの値とも等しい。
+    check(
+        "function f(string $a, $u) {
+            if (in_array($a, ['1'])) { show($a); } if (in_array($u, ['a'])) { show($u); }
+         }",
+        &["string", "<missing>"],
+    );
+    // 配列が書かれたとおりとは限らなければ、含まれないものを除かない。
+    check(
+        "$a = $x ? 'a' : 'b'; $list = []; if ($y) { $list[] = 'a'; }
+         if (!in_array($a, $list, true)) { show($a); }
+         if (!in_array($a, ['a'], true)) { show($a); }",
+        &["\"a\"|\"b\"", "\"b\""],
+    );
+    // ループの前の回に足した要素もある。
+    check(
+        "function f(array $all) { $seen = ['a']; foreach ($all as $v) {
+            if (in_array($v, $seen, true)) { show($v); } $seen[] = $v; } }",
+        &["string"],
+    );
+}
+
+#[test]
+fn switch_and_match_narrow_their_subject() {
+    check(
+        "enum E { case X; case Y; }
+         function f(int|string|null $a, E $e, $u) {
+            switch ($a) {
+                case 'a': show($a); break;
+                case null: show($a); break;
+                case 1: show($a);
+                case 'b': show($a); break;
+                default: show($a);
+            }
+            show($a);
+            switch ($e) { case E::X: show($e); break; case E::Y: show($e); }
+            match ($a) { 'a', 'b' => show($a), null => show($a), default => show($a) };
+            match ($e) { E::X => show($e), E::Y => show($e) };
+            switch ($u) { case 'a': show($u); break; default: show($u); }
+         }",
+        &[
+            "\"a\"",
+            // `null == 0` と `null == ''` は成り立つ。
+            "int|string|null",
+            "int|string",
+            "int|string",
+            "int|string",
+            "int|string|null",
+            "enum(E::X)",
+            "enum(E::Y)",
+            "\"a\"|\"b\"",
+            "null",
+            "int|string",
+            "enum(E::X)",
+            "enum(E::Y)",
+            "<missing>",
+            "<missing>",
+        ],
+    );
+    check_classes(
+        "function f(A|C|null $a) {
+            switch (true) {
+                case $a instanceof A: show($a); break;
+                case $a === null: show($a); return;
+                default: show($a);
+            }
+            show($a);
+        }",
+        &["A", "null", "C", "A|C"],
+    );
+}
+
+#[test]
+fn documented_assertions_narrow_the_arguments() {
+    check_classes(
+        "class Check {
+            /** @phpstan-assert A $value */
+            static function a($label, $value) {}
+            /** @psalm-assert !null $value */
+            function notNull($value) {}
+            /** @phpstan-assert-if-true A $value */
+            static function isA($value): bool {}
+            /** @phpstan-assert-if-false !null $value */
+            static function isNull($value): bool {}
+            /** @phpstan-assert-if-true =A $value */
+            static function isGoodA($value): bool {}
+            /** @phpstan-assert-if-true non-empty-string $value */
+            static function isFilled($value): bool {}
+            /** @phpstan-assert-if-true T $value
+              * @template T */
+            static function isT($value): bool {}
+        }
+        /** @phpstan-assert string $value */
+        function text($value) {}
+        function f(A|C|null $a, ?A $b, A|C $c, ?A $d, A|C $e, string|int $g, string|int $h, object $o) {
+            Check::a(value: $a, label: 1); show($a);
+            (new Check)->notNull($b); show($b);
+            if (Check::isA($c)) { show($c); } else { show($c); }
+            if (!Check::isNull($d)) { show($d); } else { show($d); }
+            if (Check::isGoodA($e)) { show($e); } else { show($e); }
+            if (Check::isFilled($g)) { show($g); } else { show($g); }
+            text($h); show($h);
+            if (Check::isT($o)) { show($o); }
+            if (Check::isGoodA($unknown)) {} show($unknown);
+        }",
+        &[
+            "A",
+            "A",
+            "A",
+            "C",
+            "A",
+            "null",
+            "A",
+            "A|C",
+            "string",
+            // `non-empty-string` でなくても、文字列のことがある。
+            "string|int",
+            "string",
+            "object",
+            "<missing>",
+        ],
+    );
+}
+
+#[test]
+fn documented_assertions_narrow_the_object() {
+    check_classes(
+        "class P { public ?A $a; public ?A $b;
+            /** @phpstan-assert-if-true !null $this->a */
+            function has(): bool {}
+            /** @phpstan-assert-if-true Q $this */
+            function isQ(): bool {}
+            /** @phpstan-assert-if-true !null $this->get() */
+            function hasGet(): bool {}
+            /** @phpstan-assert !null $value */
+            static function notNull($value) {}
+            function f(P $other) {
+                self::notNull($this->b); show($this->b);
+                if ($this->has()) { show($this->a, $this->b); }
+                if ($other->has()) { show($this->a); }
+                if ($other->isQ()) { show($other); }
+                if ($this->hasGet()) { show($this); }
+                if ($other?->isQ()) { show($other); }
+            }
+        } class Q extends P {}",
+        &["A", "A", "?A", "?A", "Q", "P", "P"],
+    );
+}
+
+/// Phpactor のテストの期待が、PHP を動かした結果と違うもの。
+#[test]
+fn upstream_expectations_that_differ_from_php() {
+    // function/in_array: `in_array(true, ['foo'])` は真。
+    check(
+        "if (in_array($foo, ['foo'])) { show($foo); }",
+        &["<missing>"],
+    );
+    // function/array_reduce: 要素があれば、初期値の型でなくコールバックの戻り値になる。
+    check(
+        "show(array_reduce(['a'], function (int $c, string $v): int {}, ''));",
+        &["int"],
+    );
+    // function/assert・assert_not_string: 空の文字列と `\"0\"` も偽。
+    check(
+        "function f(?string $a) { assert(!$a); show($a); assert(!is_null($a)); show($a); }",
+        &["?string", "string"],
+    );
+    // function/array_shift: 取り出した後の配列に、取り出した要素は残らない（`tests/functions.rs`）。
+    // if-statement/if_or: `|| true` があれば、いつも成り立つ。
+    check(
+        "if ($foo instanceof Foo || true) { show($foo); }",
+        &["<missing>"],
+    );
+    // if-statement/variable_introduced_in_branch: `Foo` のままなら `Bar` でもある。
+    check(
+        "function make(): Bar {}
+         function f(Foo $a) { if (!$a instanceof Bar) { $a = make(); } show($a); }",
+        &["Bar"],
+    );
+}

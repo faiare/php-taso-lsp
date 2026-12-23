@@ -196,7 +196,7 @@ fn keyword(name: &str) -> Option<Type> {
         "pure-callable" => Type::Callable,
         "non-empty-mixed" => Type::Mixed,
         // 対応する型がない。
-        "resource" => Type::Missing,
+        "resource" | "empty" => Type::Missing,
         "never-return" | "never-returns" | "no-return" | "noreturn" => Type::Never,
         _ => return None,
     })

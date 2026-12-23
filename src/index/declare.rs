@@ -15,8 +15,8 @@ use mago_syntax::cst::{
 
 use super::narrow::narrow;
 use super::{
-    Class, ClassDocs, ClassKind, Constant, ConstantValue, FileSummary, Function, FunctionDocs,
-    Parameter, Property, Template, TraitAlias, Words, local_names,
+    Assert, Class, ClassDocs, ClassKind, Constant, ConstantValue, FileSummary, Function,
+    FunctionDocs, Parameter, Property, Template, TraitAlias, Words, local_names,
 };
 use crate::docblock::{Name, Tag, TagKind, TypeSyntax, tags};
 use crate::documented::{DocScope, LocalNames};
@@ -301,11 +301,26 @@ impl<'a> Collector<'a> {
                         parameter.documented = true;
                     }
                 }
+                TagKind::Assert {
+                    when,
+                    negated,
+                    equality,
+                    r#type: Some(r#type),
+                    name: Some(name),
+                } => docs.asserts.push(Assert {
+                    target: name.into(),
+                    when,
+                    exact: is_exact(&r#type, scope),
+                    r#type: scope.known(&r#type),
+                    negated,
+                    equality,
+                }),
                 _ => {}
             }
         }
         if docs != FunctionDocs::default() {
             docs.templates.shrink_to_fit();
+            docs.asserts.shrink_to_fit();
             function.documented = Some(Box::new(docs));
         }
         function
@@ -528,6 +543,21 @@ fn declared_type(hint: Option<&Hint>, names: &NameScope) -> Type {
 
 fn known(syntax: Option<&TypeSyntax>, scope: DocScope) -> Type {
     syntax.map_or(Type::Missing, |syntax| scope.known(syntax))
+}
+
+/// 書かれた型が、[`Type`] でも同じ範囲の値を表すか。
+fn is_exact(syntax: &TypeSyntax, scope: DocScope) -> bool {
+    match syntax {
+        TypeSyntax::Name(name) => {
+            let is_local = scope.local.iter().any(|(local, _)| **local == **name);
+            // `non-empty-string` などは、広い型にしている。
+            !is_local && !name.contains('-') && !["list", "numeric"].contains(name)
+        }
+        TypeSyntax::String(_) | TypeSyntax::Integer(_) => true,
+        TypeSyntax::Nullable(inner) | TypeSyntax::Parenthesized(inner) => is_exact(inner, scope),
+        TypeSyntax::Union(types) => types.iter().all(|t| is_exact(t, scope)),
+        _ => false,
+    }
 }
 
 /// 同じ宣言に書かれた型と docblock から選ぶ。継承は分からないので、クラスどうしなら docblock を採る。

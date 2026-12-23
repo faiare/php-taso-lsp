@@ -130,12 +130,7 @@ impl Analyzer<'_> {
                 ArrayElement::Variadic(element) => {
                     let spread = self.expression(element.value);
                     if let Type::ArrayLiteral(spread) = &spread {
-                        for (key, value) in spread.iter() {
-                            match key {
-                                ArrayKey::Int(_) => items.push(value.clone()),
-                                ArrayKey::String(_) => items.set(key.clone(), value.clone()),
-                            }
-                        }
+                        items.spread(spread);
                     } else {
                         unknown_keys.push(spread.key_type());
                         unknown_values.push(spread.value_type());
@@ -144,7 +139,7 @@ impl Analyzer<'_> {
                 ArrayElement::Missing(_) => {}
             }
         }
-        let literal = Type::ArrayLiteral(items.list.into());
+        let literal = items.into_type();
         if unknown_values.is_empty() {
             return literal;
         }
@@ -161,7 +156,7 @@ impl Analyzer<'_> {
 
 /// 作っている途中の配列。要素の多い配列でも、キーをすぐに探せるようにする。
 #[derive(Default)]
-struct Items {
+pub(super) struct Items {
     list: Vec<(ArrayKey, Type)>,
     positions: HashMap<ArrayKey, usize>,
     next: i64,
@@ -183,5 +178,19 @@ impl Items {
 
     fn push(&mut self, value: Type) {
         self.set(ArrayKey::Int(self.next), value);
+    }
+
+    /// 別の配列の要素を足す。整数のキーは付け直す。
+    pub(super) fn spread(&mut self, items: &[(ArrayKey, Type)]) {
+        for (key, value) in items {
+            match key {
+                ArrayKey::Int(_) => self.push(value.clone()),
+                ArrayKey::String(_) => self.set(key.clone(), value.clone()),
+            }
+        }
+    }
+
+    pub(super) fn into_type(self) -> Type {
+        Type::ArrayLiteral(self.list.into())
     }
 }

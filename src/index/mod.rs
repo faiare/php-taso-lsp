@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::docblock::AssertWhen;
 use crate::documented::LocalNames;
 use crate::names::NameScope;
 use crate::parse::TextRange;
@@ -102,6 +103,22 @@ pub struct FunctionDocs {
     /// 型宣言の戻り値の型。`@return` と違う名前のクラスがあるときだけ持ち、どちらが詳しいかを、
     /// 継承を調べて決める。
     pub declared: Option<Type>,
+    pub asserts: Vec<Assert>,
+}
+
+/// `@phpstan-assert` など、呼び出しで確かめたことになるもの。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Assert {
+    /// 引数の名前・`this`・`this->プロパティ`。
+    pub target: Arc<str>,
+    pub when: AssertWhen,
+    pub r#type: Type,
+    /// [`Self::type`] が、書かれた型と同じ範囲の値を表すか。`non-empty-string` などは、広い型になる。
+    pub exact: bool,
+    /// その型ではない（`!`）。
+    pub negated: bool,
+    /// 成り立たないときのことは、何も言わない（`=`）。
+    pub equality: bool,
 }
 
 impl ClassDocs {

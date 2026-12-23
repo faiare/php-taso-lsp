@@ -13,14 +13,17 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use mago_syntax::cst::{
-    Access, Argument, Binary, BinaryOperator, Call, ClassLikeMemberSelector, Construct, Expression,
+    Access, Binary, BinaryOperator, Call, ClassLikeMemberSelector, Construct, Expression,
     FunctionCall, Literal, UnaryPrefixOperator, Variable,
 };
 
 use super::expression::negated;
+use super::functions::Arguments;
+use super::member::bound;
 use super::operator::logical;
 use super::{Analyzer, Env};
-use crate::index::ClassKind;
+use crate::docblock::AssertWhen;
+use crate::index::{Assert, ClassKind};
 use crate::names::{text, variable_name};
 use crate::parse::TextRange;
 use crate::php_value::Scalar;
@@ -52,6 +55,61 @@ impl Outcomes {
 
     fn negate_unless(self, holds: bool) -> Self {
         if holds { self } else { self.negate() }
+    }
+}
+
+/// 呼び出しで、1 つの変数について確かめたことになるもの。
+pub(super) struct Assertion {
+    /// [`Env`] での名前。
+    key: String,
+    check: Check,
+    /// `check` が成り立つと確かめるのか、成り立たないと確かめるのか。
+    holds: bool,
+    when: AssertWhen,
+    /// 成り立たないときのことは、何も言わない。
+    equality: bool,
+}
+
+impl Assertion {
+    /// `@phpstan-assert` など。`argument` は確かめる引数、`object` はメソッドを呼んだもの。
+    pub(super) fn documented(
+        assert: &Assert,
+        argument: Option<&Expression>,
+        object: Option<&Expression>,
+    ) -> Option<Self> {
+        let key = match &*assert.target {
+            "this" => target(object?)?,
+            property if is_property(property) => {
+                // ほかのオブジェクトのプロパティは覚えていない。
+                object.and_then(target).filter(|name| name == "this")?;
+                property.to_owned()
+            }
+            _ => target(argument?)?,
+        };
+        // 型引数は、置き換えるまで分からない。
+        if matches!(assert.r#type, Type::Missing | Type::Template(_)) {
+            return None;
+        }
+        Some(Self {
+            key,
+            check: Check::Is {
+                r#type: assert.r#type.clone(),
+                exact: assert.exact,
+            },
+            holds: !assert.negated,
+            when: assert.when,
+            equality: assert.equality,
+        })
+    }
+
+    /// 呼び出しが `returned` とみなされる値を返したときに、`check` が成り立つか。何も言えなければ `None`。
+    fn holds_when(&self, returned: bool) -> Option<bool> {
+        match self.when {
+            AssertWhen::Returned => Some(self.holds),
+            when if (when == AssertWhen::True) == returned => Some(self.holds),
+            _ if self.equality => None,
+            _ => Some(!self.holds),
+        }
     }
 }
 
@@ -96,17 +154,16 @@ impl Analyzer<'_> {
                 self.exists(empty.value, &mut outcomes.when_false);
                 (r#type, outcomes)
             }
-            Expression::Call(Call::Function(call)) => {
-                let r#type = self.evaluate(expression);
-                let check = self.builtin(call).and_then(|name| type_check(&name));
-                let outcomes = match (check, call.argument_list.arguments.first()) {
-                    (Some(check), Some(Argument::Positional(argument)))
-                        if argument.ellipsis.is_none() =>
-                    {
-                        self.split(argument.value, &check)
+            Expression::Call(call) => {
+                let (r#type, assertions) = self.checked_call(expression, call);
+                let mut outcomes = Outcomes::same(std::mem::take(&mut self.scope.types));
+                for assertion in assertions {
+                    if assertion.when == AssertWhen::Returned {
+                        continue;
                     }
-                    _ => Outcomes::same(std::mem::take(&mut self.scope.types)),
-                };
+                    self.assume(&mut outcomes.when_true, &assertion, true);
+                    self.assume(&mut outcomes.when_false, &assertion, false);
+                }
                 (r#type, outcomes)
             }
             _ => {
@@ -116,6 +173,131 @@ impl Analyzer<'_> {
         };
         self.observer.expression(TextRange::of(expression), &r#type);
         (r#type, outcomes)
+    }
+
+    /// 呼び出しを評価し、戻ってきたときに必ず成り立つことで絞り込む。
+    pub(super) fn checked_call(
+        &mut self,
+        expression: &Expression,
+        call: &Call,
+    ) -> (Type, Vec<Assertion>) {
+        let (r#type, assertions) = self.call(call);
+        if self.may_change_properties(expression) {
+            self.forget_properties();
+        }
+        let mut types = std::mem::take(&mut self.scope.types);
+        for assertion in &assertions {
+            if assertion.when == AssertWhen::Returned {
+                self.assume(&mut types, assertion, true);
+            }
+        }
+        self.scope.types = types;
+        (r#type, assertions)
+    }
+
+    /// 呼び出しが `returned` とみなされる値を返したときの変数にする。
+    fn assume(&self, types: &mut Env, assertion: &Assertion, returned: bool) {
+        let key = &assertion.key;
+        // 分からない変数も入れて、後で合わせたときに、片方の型だけにならないようにする。
+        let before = types.get(key).cloned();
+        let before = before.unwrap_or_else(|| self.declared_property(types, key));
+        let after = match assertion.holds_when(returned) {
+            Some(holds) => self.narrow(&before, &assertion.check, holds),
+            None => before,
+        };
+        types.insert(key.clone(), after);
+    }
+
+    /// `$this` のプロパティの宣言された型。呼び出しの前に読んだ型は、忘れている。
+    fn declared_property(&self, types: &Env, key: &str) -> Type {
+        let declared = || {
+            let name = key.strip_prefix(PROPERTY)?;
+            let this = types.get("this")?;
+            let found = self.index.property(this.class_name()?, name)?;
+            Some(bound(&found, &found.r#type, this))
+        };
+        declared().unwrap_or_default()
+    }
+
+    /// 真を返したときに、最初の引数について確かめたことになる標準の関数。
+    pub(super) fn builtin_assertion(&self, name: &str, arguments: &Arguments) -> Option<Assertion> {
+        let (value, r#type) = arguments.get(0)?;
+        let key = target(value)?;
+        let check = match name {
+            "in_array" => self.included(r#type, arguments)?,
+            "is_a" => self.instance_check(arguments, arguments.flag(2, false))?,
+            "is_subclass_of" => match self.instance_check(arguments, arguments.flag(2, true))? {
+                // そのクラス自身では、偽になる。
+                Check::Is { r#type, .. } => Check::Is {
+                    r#type,
+                    exact: false,
+                },
+                other => other,
+            },
+            // メソッドやクラスがなくても、値はオブジェクトか文字列のことがある。
+            "method_exists" | "property_exists" => Check::Is {
+                r#type: Type::Union(vec![Type::Object, Type::ClassString(None)]),
+                exact: false,
+            },
+            "class_exists" | "interface_exists" | "trait_exists" | "enum_exists" => Check::Is {
+                r#type: Type::ClassString(None),
+                exact: false,
+            },
+            // `is_callable` の 2 つ目の引数を渡すと、形だけを確かめる。
+            _ if arguments.len() > 1 => return None,
+            _ => {
+                let (r#type, exact) = type_check(name)?;
+                Check::Is { r#type, exact }
+            }
+        };
+        Some(Assertion {
+            key,
+            check,
+            holds: true,
+            when: AssertWhen::True,
+            equality: false,
+        })
+    }
+
+    /// `in_array` で確かめること。
+    fn included(&self, needle: &Type, arguments: &Arguments) -> Option<Check> {
+        let (written, array) = arguments.get(1)?;
+        let mut value = array.value_type();
+        let is_strict = arguments.flag(2, false) == Some(true);
+        if !is_strict && !self.compares_identically(needle, &value) {
+            return None;
+        }
+        if self.loops > 0 && target(written).is_some() {
+            // 前の回に足した要素もある。
+            value = value.generalize();
+        }
+        Some(Check::Is {
+            // どの要素も値が 1 つに決まっていれば、含まれないときに除ける。
+            exact: self.is_exact_array(written)
+                && matches!(array, Type::ArrayLiteral(_))
+                && members(&value).iter().all(is_single_value),
+            r#type: value,
+        })
+    }
+
+    /// `is_a` と `is_subclass_of` で確かめること。`allows_string` は、クラスの名前も調べるか。
+    fn instance_check(&self, arguments: &Arguments, allows_string: Option<bool>) -> Option<Check> {
+        let (written, class) = arguments.get(1)?;
+        let written = match written {
+            Expression::Access(Access::ClassConstant(access)) => access.class,
+            other => other,
+        };
+        let Check::Is { r#type, exact } = self.checked_class(written, class.clone())? else {
+            return None;
+        };
+        if allows_string == Some(false) {
+            return Some(Check::Is { r#type, exact });
+        }
+        let name = Type::ClassString(r#type.class_name().cloned());
+        Some(Check::Is {
+            r#type: Type::Union(vec![r#type, name]),
+            exact,
+        })
     }
 
     fn binary_condition(&mut self, binary: &Binary) -> (Type, Outcomes) {
@@ -181,30 +363,84 @@ impl Analyzer<'_> {
 
         let left = self.expression(lhs);
         let right = self.expression(rhs);
-        let (value, other) = if target(lhs).is_some() {
-            (lhs, (rhs, right.clone()))
+        let outcomes = if target(lhs).is_some() {
+            self.equal_to((lhs, &left), (rhs, &right), strict)
         } else {
-            (rhs, (lhs, left.clone()))
+            self.equal_to((rhs, &right), (lhs, &left), strict)
         };
         let r#type = Self::combine(&binary.operator, left, right);
-        // 変数どうしの比較では、相手の型も途中のものなので、絞り込まない。
-        let check = match other {
-            (other, _) if target(other).is_some() => None,
-            (_, other) if strict => Some(Check::Is {
-                exact: other.scalar().is_some(),
-                r#type: other,
-            }),
-            (_, other) => other.scalar().map(Check::Equal),
-        };
-        let outcomes = match check {
-            Some(check) => self.split(value, &check),
-            None => Outcomes::same(std::mem::take(&mut self.scope.types)),
-        };
         (r#type, outcomes.negate_unless(equal))
     }
 
+    /// `value` が `other` と等しいか。どちらも、式とその型。
+    fn equal_to(
+        &mut self,
+        (value, r#type): (&Expression, &Type),
+        (written, other): (&Expression, &Type),
+        strict: bool,
+    ) -> Outcomes {
+        // 変数どうしの比較では、相手の型も途中のものなので、絞り込まない。
+        let check = if target(written).is_some() {
+            None
+        } else if strict || self.compares_identically(r#type, other) {
+            Some(Check::Is {
+                exact: is_single_value(other),
+                r#type: other.clone(),
+            })
+        } else {
+            other.scalar().map(Check::Equal)
+        };
+        match check {
+            Some(check) => self.split(value, &check),
+            None => Outcomes::same(std::mem::take(&mut self.scope.types)),
+        }
+    }
+
+    /// `switch` と `match` で、`subject`（型は `type`）が `candidate` と等しいか。
+    pub(super) fn matches(
+        &mut self,
+        subject: &Expression,
+        r#type: &Type,
+        candidate: &Expression,
+        strict: bool,
+    ) -> Outcomes {
+        // `match (true)` の腕は、条件として書かれている。
+        if let Some(expected) = bool_literal(subject) {
+            return self.equals_bool(candidate, expected, strict).1;
+        }
+        let other = self.expression(candidate);
+        self.equal_to((subject, r#type), (candidate, &other), strict)
+    }
+
+    /// `==` の結果が、いつも `===` と同じになる型どうしか。
+    fn compares_identically(&self, left: &Type, right: &Type) -> bool {
+        let is_enum = |t: &Type| {
+            let class = t.class_name().and_then(|name| self.index.class(name));
+            class.is_some_and(|class| class.kind == ClassKind::Enum)
+        };
+        let is_text = |t: &Type| matches!(t, Type::String | Type::StringLiteral(_));
+        let is_integer = |t: &Type| matches!(t, Type::Int | Type::IntLiteral { .. });
+        // 数として読める文字列は、違う書き方でも等しい（`"1" == "01"`）。
+        let is_word = |t: &Type| {
+            matches!(t, Type::StringLiteral(_))
+                && t.scalar().is_some_and(|value| value.to_number().is_none())
+        };
+        let same = |left: &Type, right: &Type| match (left, right) {
+            (Type::Null, Type::Null) => true,
+            (Type::Null, other) | (other, Type::Null) => is_truthy(other),
+            _ if is_text(left) && is_text(right) => is_word(left) || is_word(right),
+            _ if is_integer(left) => is_integer(right) || is_word(right),
+            _ if is_integer(right) => is_word(left),
+            _ => is_enum(left) && is_enum(right),
+        };
+        let right = members(right);
+        members(left)
+            .iter()
+            .all(|left| right.iter().all(|right| same(left, right)))
+    }
+
     /// `expression` が `expected` と等しいか。`match (true)` の条件も同じ。
-    pub(super) fn equals_bool(
+    fn equals_bool(
         &mut self,
         expression: &Expression,
         expected: bool,
@@ -245,9 +481,9 @@ impl Analyzer<'_> {
             Expression::Construct(construct) => {
                 matches!(construct, Construct::Isset(_) | Construct::Empty(_))
             }
-            Expression::Call(Call::Function(call)) => self
-                .builtin(call)
-                .is_some_and(|name| type_check(&name).is_some()),
+            Expression::Call(Call::Function(call)) => {
+                self.builtin(call).is_some_and(|name| is_check(&name))
+            }
             _ => false,
         }
     }
@@ -270,7 +506,10 @@ impl Analyzer<'_> {
             // `static` や変数は、子クラスを指すことがある。
             exact: matches!(
                 written,
-                Expression::Identifier(_) | Expression::Self_(_) | Expression::Parent(_)
+                Expression::Identifier(_)
+                    | Expression::Self_(_)
+                    | Expression::Parent(_)
+                    | Expression::Literal(_)
             ),
         })
     }
@@ -308,13 +547,15 @@ impl Analyzer<'_> {
     }
 
     /// 名前空間の中で上書きされていない、標準の関数の名前（小文字）。
-    fn builtin(&self, call: &FunctionCall) -> Option<String> {
+    pub(super) fn builtin(&self, call: &FunctionCall) -> Option<String> {
         let Expression::Identifier(name) = call.function else {
             return None;
         };
         let mut candidates = self.names.function(name);
         let name = candidates.pop()?;
-        let overridden = candidates.iter().any(|n| self.index.function(n).is_some());
+        // 名前空間の外では、同じ名前が 2 つ並ぶ。
+        let mut others = candidates.iter().filter(|n| **n != name);
+        let overridden = others.any(|n| self.index.function(n).is_some());
         (!overridden).then(|| name.to_ascii_lowercase())
     }
 
@@ -324,9 +565,13 @@ impl Analyzer<'_> {
     }
 
     /// 関数の引数。`assert()` の後は、条件が成り立っている。
-    pub(super) fn function_arguments(&mut self, call: &FunctionCall) -> Vec<Type> {
+    pub(super) fn function_arguments(
+        &mut self,
+        call: &FunctionCall,
+        builtin: Option<&str>,
+    ) -> Vec<Type> {
         let arguments = &call.argument_list;
-        if self.builtin(call).as_deref() != Some("assert") {
+        if builtin != Some("assert") {
             return self.arguments(arguments);
         }
         let mut types = Vec::new();
@@ -348,7 +593,7 @@ impl Analyzer<'_> {
         match expression {
             Expression::Call(Call::Function(call)) => self
                 .builtin(call)
-                .is_none_or(|name| name != "assert" && type_check(&name).is_none()),
+                .is_none_or(|name| name != "assert" && !is_check(&name)),
             Expression::Call(_)
             | Expression::Instantiation(_)
             | Expression::AnonymousClass(_)
@@ -489,6 +734,8 @@ impl Analyzer<'_> {
             return Some(member.clone());
         }
         match (member, wanted) {
+            (Type::EnumCase { .. }, Type::EnumCase { .. }) => None,
+            (Type::StringLiteral(_), Type::ClassString(_)) => Some(member.clone()),
             _ if is_object(member) && is_object(wanted) => {
                 let mut parts = match member {
                     Type::Intersection(parts) => parts.clone(),
@@ -521,24 +768,25 @@ impl Analyzer<'_> {
     }
 
     /// `specific` の値が、すべて `general` の値でもあるか。確かでなければ偽。
-    fn covers(&self, general: &Type, specific: &Type) -> bool {
+    pub(super) fn covers(&self, general: &Type, specific: &Type) -> bool {
         match (general, specific) {
             _ if general == specific => true,
             (Type::Mixed, _) => *specific != Type::Missing,
             (Type::Intersection(parts), _) => parts.iter().all(|part| self.covers(part, specific)),
             (_, Type::Intersection(parts)) => parts.iter().any(|part| self.covers(general, part)),
-            (Type::Object, Type::Class { .. })
+            (Type::Object, Type::Class { .. } | Type::Closure { .. } | Type::EnumCase { .. })
+            | (Type::Callable, Type::Closure { .. })
             | (Type::String, Type::ClassString(_))
+            | (Type::ClassString(None), Type::ClassString(_))
             | (Type::Iterable, Type::Array { .. } | Type::ArrayLiteral(_)) => true,
             (Type::Callable, Type::Class { name, .. }) => &**name == "Closure",
             (Type::Array { value, .. }, _) if **value == Type::Missing => specific.is_array(),
-            (
-                Type::Class { name, arguments },
-                Type::Class {
-                    name: specific_name,
-                    ..
-                },
-            ) => arguments.is_empty() && self.is_a(specific_name, name) == Some(true),
+            (Type::ClassString(Some(name)), Type::ClassString(Some(specific))) => {
+                self.is_a(specific, name) == Some(true)
+            }
+            (Type::Class { name, arguments }, _) if let Some(specific) = specific.class_name() => {
+                arguments.is_empty() && self.is_a(specific, name) == Some(true)
+            }
             (Type::IntLiteral { value, .. }, Type::IntLiteral { value: other, .. }) => {
                 value == other
             }
@@ -585,7 +833,9 @@ impl Analyzer<'_> {
 }
 
 /// `is_string()` などの確かめること。
-fn type_check(name: &str) -> Option<Check> {
+///
+/// 2 つ目は、属する値なら必ず真になるか。
+pub(super) fn type_check(name: &str) -> Option<(Type, bool)> {
     let r#type = match name {
         "is_null" => Type::Null,
         "is_bool" => Type::Bool,
@@ -596,15 +846,41 @@ fn type_check(name: &str) -> Option<Check> {
         "is_object" => Type::Object,
         "is_callable" => Type::Callable,
         "is_iterable" => Type::Iterable,
+        "is_countable" => Type::Union(vec![
+            Type::array_of(Type::Missing),
+            Type::class("Countable"),
+        ]),
         "is_scalar" => Type::Union(vec![Type::Int, Type::Float, Type::String, Type::Bool]),
         "is_numeric" => Type::Union(vec![Type::Int, Type::Float, Type::String]),
         _ => return None,
     };
-    Some(Check::Is {
-        // 数として読めない文字列もある。
-        exact: name != "is_numeric",
-        r#type,
-    })
+    // 数として読めない文字列もある。
+    Some((r#type, name != "is_numeric"))
+}
+
+/// 値を調べて真偽値を返すだけの関数か。
+fn is_check(name: &str) -> bool {
+    const CHECKS: [&str; 9] = [
+        "in_array",
+        "is_a",
+        "is_subclass_of",
+        "method_exists",
+        "property_exists",
+        "class_exists",
+        "interface_exists",
+        "trait_exists",
+        "enum_exists",
+    ];
+    CHECKS.contains(&name) || type_check(name).is_some()
+}
+
+/// 表す値が 1 つだけの型か。クラスの名前は、子クラスのことがある。
+fn is_single_value(r#type: &Type) -> bool {
+    match r#type {
+        Type::ClassString(_) => false,
+        Type::EnumCase { .. } => true,
+        other => other.scalar().is_some(),
+    }
 }
 
 /// 絞り込める式の、[`Env`] での名前。代入の値は、代入した変数の値でもある。
@@ -637,7 +913,7 @@ fn is_property(name: &str) -> bool {
 }
 
 /// 真偽値のリテラル。
-pub(super) fn bool_literal(expression: &Expression) -> Option<bool> {
+fn bool_literal(expression: &Expression) -> Option<bool> {
     match expression {
         Expression::Parenthesized(inner) => bool_literal(inner.expression),
         Expression::Literal(Literal::True(_)) => Some(true),
@@ -655,7 +931,7 @@ pub(super) fn known(r#type: &Type) -> Type {
 }
 
 /// 合併に含まれる型。
-fn members(r#type: &Type) -> Vec<Type> {
+pub(super) fn members(r#type: &Type) -> Vec<Type> {
     match r#type {
         Type::Union(types) => types.clone(),
         Type::Nullable(inner) => std::iter::once(Type::Null).chain(members(inner)).collect(),
@@ -679,7 +955,11 @@ fn is_unknown(r#type: &Type) -> bool {
 fn is_object(r#type: &Type) -> bool {
     matches!(
         r#type,
-        Type::Class { .. } | Type::Object | Type::Intersection(_)
+        Type::Class { .. }
+            | Type::Closure { .. }
+            | Type::EnumCase { .. }
+            | Type::Object
+            | Type::Intersection(_)
     )
 }
 
