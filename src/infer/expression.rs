@@ -9,12 +9,13 @@ use std::cmp::Ordering;
 
 use mago_syntax::cst::{
     Assignment, AssignmentOperator, Binary, BinaryOperator, CompositeString, Construct,
-    DirectVariable, Expression, Literal, MatchArm, PartialArgument, StringPart,
+    DirectVariable, Expression, Literal, Match, MatchArm, PartialArgument, StringPart,
     UnaryPostfixOperator, UnaryPrefixOperator, Variable,
 };
 
+use super::narrow::{bool_literal, known};
 use super::operator::{Operation, compare, identical, logical, operate};
-use super::{Analyzer, Scope, Symbol, join};
+use super::{Analyzer, Env, Scope, Symbol};
 use crate::names::{text, variable_name};
 use crate::parse::TextRange;
 use crate::php_value::Arithmetic;
@@ -27,7 +28,7 @@ impl Analyzer<'_> {
         r#type
     }
 
-    fn evaluate(&mut self, expression: &Expression) -> Type {
+    pub(super) fn evaluate(&mut self, expression: &Expression) -> Type {
         match expression {
             Expression::Parenthesized(inner) => self.expression(inner.expression),
             Expression::Literal(literal) => literal_type(literal),
@@ -66,6 +67,7 @@ impl Analyzer<'_> {
                 if let Some(arguments) = &new.argument_list {
                     self.arguments(arguments);
                 }
+                self.forget_properties();
                 class
             }
             Expression::AnonymousClass(class) => {
@@ -105,33 +107,25 @@ impl Analyzer<'_> {
             }
             Expression::ArrowFunction(function) => {
                 self.isolated(self.scope.clone(), |this| {
+                    // 呼ばれるのは後なので、プロパティは変わっていることがある。
+                    this.forget_properties();
                     this.parameters(&function.parameter_list);
                     this.expression(function.expression);
                 });
                 Type::class("Closure")
             }
-            Expression::Match(r#match) => {
-                self.expression(r#match.expression);
-                let mut types = Vec::new();
-                for arm in &r#match.arms {
-                    let value = match arm {
-                        MatchArm::Expression(arm) => {
-                            for condition in &arm.conditions {
-                                self.expression(condition);
-                            }
-                            arm.expression
-                        }
-                        MatchArm::Default(arm) => arm.expression,
-                    };
-                    let before = self.scope.types.clone();
-                    types.push(self.expression(value));
-                    self.scope.types = join(before, std::mem::take(&mut self.scope.types));
+            Expression::Match(r#match) => self.r#match(r#match),
+            Expression::Call(call) => {
+                let r#type = self.call(call);
+                if self.may_change_properties(call) {
+                    self.forget_properties();
                 }
-                types.retain(|t| *t != Type::Never);
-                known_union(types)
+                r#type
             }
-            Expression::Call(call) => self.call(call),
-            Expression::Access(access) => self.access(access),
+            Expression::Access(access) => {
+                let declared = self.access(access);
+                self.property_value(access, declared)
+            }
             Expression::ConstantAccess(constant) => {
                 // `Foo instanceof Bar` の左辺のように、クラスの名前だけを書いたもの。
                 let class = self.names.class(&constant.name);
@@ -196,29 +190,37 @@ impl Analyzer<'_> {
             self.observer
                 .reference(TextRange::of(variable), Some(&symbol));
         }
-        self.scope
-            .types
-            .get(&name)
-            .cloned()
-            .unwrap_or(Type::Missing)
+        self.scope.types.get(&name).map_or(Type::Missing, known)
     }
 
-    fn binary(&mut self, binary: &Binary) -> Type {
+    pub(super) fn binary(&mut self, binary: &Binary) -> Type {
         use BinaryOperator as Op;
 
+        let is_and = matches!(binary.operator, Op::And(_) | Op::LowAnd(_));
+        if is_and || matches!(binary.operator, Op::Or(_) | Op::LowOr(_)) {
+            let before = self.scope.types.clone();
+            let (r#type, outcomes) = self.logical_condition(binary, is_and);
+            self.scope.types = self.join(outcomes.when_true, outcomes.when_false);
+            self.settle(&before);
+            return r#type;
+        }
         let left = self.expression(binary.lhs);
-        // 右辺は実行されないことがあるので、その中の代入は前と合わせる。
-        let short_circuits = matches!(
-            binary.operator,
-            Op::And(_) | Op::Or(_) | Op::LowAnd(_) | Op::LowOr(_) | Op::NullCoalesce(_)
-        );
-        let before = short_circuits.then(|| self.scope.types.clone());
+        // `??` の右辺は実行されないことがあるので、その中の代入は前と合わせる。
+        let before =
+            matches!(binary.operator, Op::NullCoalesce(_)).then(|| self.scope.types.clone());
         let right = self.expression(binary.rhs);
         if let Some(before) = before {
-            self.scope.types = join(before, std::mem::take(&mut self.scope.types));
+            let types = std::mem::take(&mut self.scope.types);
+            self.scope.types = self.join(before, types);
         }
+        Self::combine(&binary.operator, left, right)
+    }
 
-        let operation = match binary.operator {
+    /// 両辺の型から、式の型。
+    pub(super) fn combine(operator: &BinaryOperator, left: Type, right: Type) -> Type {
+        use BinaryOperator as Op;
+
+        let operation = match operator {
             Op::Addition(_) => Operation::Arithmetic(Arithmetic::Add),
             Op::Subtraction(_) => Operation::Arithmetic(Arithmetic::Subtract),
             Op::Multiplication(_) => Operation::Arithmetic(Arithmetic::Multiply),
@@ -255,7 +257,7 @@ impl Analyzer<'_> {
                 let Some(order) = compare(&left, &right) else {
                     return Type::Bool;
                 };
-                return Type::BoolLiteral(match binary.operator {
+                return Type::BoolLiteral(match operator {
                     Op::Equal(_) => order == Some(Ordering::Equal),
                     Op::LessThan(_) => order == Some(Ordering::Less),
                     Op::LessThanOrEqual(_) => order.is_some_and(Ordering::is_le),
@@ -277,10 +279,7 @@ impl Analyzer<'_> {
         }
         let r#type = self.expression(operand);
         match operator {
-            Op::Not(_) => match r#type.to_bool() {
-                Type::BoolLiteral(value) => Type::BoolLiteral(!value),
-                other => other,
-            },
+            Op::Not(_) => negated(&r#type),
             Op::Plus(_) => operate(
                 Operation::Arithmetic(Arithmetic::Multiply),
                 r#type,
@@ -389,6 +388,7 @@ impl Analyzer<'_> {
                 self.assign_item(append.array, |array| array.with_pushed(r#type));
             }
             _ => {
+                self.forget_properties();
                 self.expression(target);
             }
         }
@@ -400,12 +400,22 @@ impl Analyzer<'_> {
         then: Option<&Expression>,
         r#else: &Expression,
     ) -> Type {
-        let condition = self.expression(condition);
         let before = self.scope.types.clone();
-        let left = then.map_or_else(|| condition.clone(), |then| self.expression(then));
-        let after = std::mem::replace(&mut self.scope.types, before);
+        let (condition, outcomes) = self.condition(condition);
+        self.scope.types = outcomes.when_true;
+        let left = match then {
+            Some(then) => self.expression(then),
+            None => self.when_truthy(&condition),
+        };
+        let after = std::mem::replace(&mut self.scope.types, outcomes.when_false);
         let right = self.expression(r#else);
-        self.scope.types = join(after, std::mem::take(&mut self.scope.types));
+        if right == Type::Never {
+            self.scope.types = after;
+        } else if left != Type::Never {
+            let types = std::mem::take(&mut self.scope.types);
+            self.scope.types = self.join(after, types);
+        }
+        self.settle(&before);
         match condition.to_bool() {
             Type::BoolLiteral(true) => left,
             Type::BoolLiteral(false) => right,
@@ -413,6 +423,49 @@ impl Analyzer<'_> {
             _ if right == Type::Never => left,
             _ => Type::union([left, right]).reduce(),
         }
+    }
+
+    fn r#match(&mut self, r#match: &Match) -> Type {
+        self.expression(r#match.expression);
+        // `match (true)` の腕は、条件として書かれている。
+        let expected = bool_literal(r#match.expression);
+        let before = self.scope.types.clone();
+        let mut after: Option<Env> = None;
+        let mut types = Vec::new();
+        // `default` は、どこに書かれていても、ほかのすべてに当てはまらなかったときに選ばれる。
+        let (defaults, arms): (Vec<_>, Vec<_>) = r#match.arms.iter().partition(|a| a.is_default());
+        for arm in arms.into_iter().chain(defaults) {
+            let mut skipped = Env::new();
+            let value = match arm {
+                MatchArm::Expression(arm) => {
+                    let mut entered = None;
+                    for condition in &arm.conditions {
+                        let Some(expected) = expected else {
+                            self.expression(condition);
+                            continue;
+                        };
+                        let (_, outcomes) = self.equals_bool(condition, expected, true);
+                        self.scope.types = outcomes.when_false;
+                        self.add_path(&mut entered, outcomes.when_true);
+                    }
+                    skipped.clone_from(&self.scope.types);
+                    if let Some(entered) = entered {
+                        self.scope.types = entered;
+                    }
+                    arm.expression
+                }
+                MatchArm::Default(arm) => arm.expression,
+            };
+            let r#type = self.expression(value);
+            let end = std::mem::replace(&mut self.scope.types, skipped);
+            if r#type != Type::Never {
+                self.add_path(&mut after, end);
+                types.push(r#type);
+            }
+        }
+        self.scope.types = after.unwrap_or_else(|| before.clone());
+        self.settle(&before);
+        known_union(types)
     }
 
     fn construct(&mut self, construct: &Construct) -> Type {
@@ -423,10 +476,7 @@ impl Analyzer<'_> {
                 }
                 Type::Bool
             }
-            Construct::Empty(empty) => match self.expression(empty.value).to_bool() {
-                Type::BoolLiteral(value) => Type::BoolLiteral(!value),
-                other => other,
-            },
+            Construct::Empty(empty) => negated(&self.expression(empty.value)),
             Construct::Eval(eval) => {
                 self.expression(eval.value);
                 Type::Missing
@@ -464,6 +514,14 @@ impl Analyzer<'_> {
                 Type::Never
             }
         }
+    }
+}
+
+/// 真偽を逆にした型。
+pub(super) fn negated(r#type: &Type) -> Type {
+    match r#type.to_bool() {
+        Type::BoolLiteral(value) => Type::BoolLiteral(!value),
+        other => other,
     }
 }
 
