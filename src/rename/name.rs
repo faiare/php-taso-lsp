@@ -20,12 +20,9 @@ const TYPES: &str = "bool false float int iterable mixed never null object paren
 const PREDEFINED: &str = "this GLOBALS _COOKIE _ENV _FILES _GET _POST _REQUEST _SERVER _SESSION";
 
 pub(super) fn is_valid(symbol: &Symbol, name: &str) -> bool {
-    let bytes = name.as_bytes();
-    let well_formed = bytes.first().is_some_and(|first| !first.is_ascii_digit())
-        && bytes.iter().all(|byte| is_word_byte(*byte));
     let lower = name.to_ascii_lowercase();
     let within = |words: &str| words.split(' ').any(|word| word == lower);
-    well_formed
+    is_word(name)
         && match symbol {
             Symbol::Class(_) => !within(KEYWORDS) && !within(TYPES),
             Symbol::Function(_) => !within(KEYWORDS),
@@ -36,6 +33,13 @@ pub(super) fn is_valid(symbol: &Symbol, name: &str) -> bool {
             Symbol::Constant { .. } => lower != "class",
             Symbol::Variable(_) => !is_predefined(name),
         }
+}
+
+/// 名前の形をした、1 つの語か。
+pub(super) fn is_word(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.first().is_some_and(|first| !first.is_ascii_digit())
+        && bytes.iter().all(|byte| is_word_byte(*byte))
 }
 
 /// PHP が決まった名前で呼ぶメソッド。

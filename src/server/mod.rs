@@ -4,12 +4,14 @@
 //! 要求には、その時点の写し（[`Snapshot`]）を渡し、専用のスレッドで答えを作る。
 
 mod completion;
+mod moved;
 mod php_files;
 mod pointed;
 mod position;
 mod query;
 mod search;
 mod uri;
+mod writer;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader};
@@ -29,7 +31,7 @@ use lsp_types::notification::{
 use lsp_types::request::{
     Completion, DocumentHighlightRequest, GotoDefinition, HoverRequest, Initialize,
     PrepareRenameRequest, References, Rename, Request as _, ResolveCompletionItem, Shutdown,
-    SignatureHelpRequest, WorkDoneProgressCreate,
+    SignatureHelpRequest, WillRenameFiles, WorkDoneProgressCreate,
 };
 use lsp_types::{
     CompletionOptions, HoverProviderCapability, InitializeParams, InitializeResult, MessageType,
@@ -310,6 +312,7 @@ impl Server {
                 } else {
                     OneOf::Left(true)
                 }),
+                workspace: Some(moved::capabilities()),
                 ..ServerCapabilities::default()
             },
             server_info: Some(ServerInfo {
@@ -399,6 +402,16 @@ impl Server {
                 match params::<ResolveCompletionItem>(request.params) {
                     Ok(item) => {
                         let kind = Kind::Resolve(Box::new(item));
+                        self.start(id, kind, PathBuf::new(), Position::default());
+                    }
+                    Err(error) => self.respond(id, Err(error)),
+                }
+                return;
+            }
+            WillRenameFiles::METHOD => {
+                match params::<WillRenameFiles>(request.params) {
+                    Ok(params) => {
+                        let kind = Kind::WillRename(moved::paths(&params.files));
                         self.start(id, kind, PathBuf::new(), Position::default());
                     }
                     Err(error) => self.respond(id, Err(error)),

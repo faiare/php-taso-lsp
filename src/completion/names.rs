@@ -5,9 +5,9 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
-use super::header::Header;
 use super::place::ClassUse;
 use super::{Item, ItemKind, closeness, starts_with};
+use crate::header::Header;
 use crate::index::{Class, ClassKind, Index};
 use crate::infer::Symbol;
 use crate::names::ImportKind;

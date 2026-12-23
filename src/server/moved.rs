@@ -1,0 +1,91 @@
+//! ファイルを移す前に尋ねられる、参照の書き換え（`workspace/willRenameFiles`）。
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+use lsp_server::ResponseError;
+use lsp_types::{
+    FileOperationFilter, FileOperationPattern, FileOperationPatternKind,
+    FileOperationRegistrationOptions, FileRename, WorkspaceFileOperationsServerCapabilities,
+    WorkspaceServerCapabilities,
+};
+use serde_json::json;
+
+use super::query::{Answer, Client, Snapshot};
+use super::search::failed;
+use super::uri;
+use super::writer::{Writer, some};
+use crate::references::Stopped;
+use crate::rename::{Moved, moved};
+
+/// 尋ねてほしいもの。PHP のファイルと、中にそれがあるかもしれないディレクトリ。
+pub fn capabilities() -> WorkspaceServerCapabilities {
+    let filter = |glob: &str, matches| FileOperationFilter {
+        scheme: Some("file".into()),
+        pattern: FileOperationPattern {
+            glob: glob.into(),
+            matches: Some(matches),
+            options: None,
+        },
+    };
+    let filters = vec![
+        filter("**/*.php", FileOperationPatternKind::File),
+        filter("**", FileOperationPatternKind::Folder),
+    ];
+    WorkspaceServerCapabilities {
+        workspace_folders: None,
+        file_operations: Some(WorkspaceFileOperationsServerCapabilities {
+            will_rename: Some(FileOperationRegistrationOptions { filters }),
+            ..WorkspaceFileOperationsServerCapabilities::default()
+        }),
+    }
+}
+
+/// 前と後のパス。ファイルでない URI は除く。
+pub fn paths(files: &[FileRename]) -> Vec<(PathBuf, PathBuf)> {
+    let path = |uri: &str| uri::to_path(&uri.parse().ok()?);
+    files
+        .iter()
+        .filter_map(|file| Some((path(&file.old_uri)?, path(&file.new_uri)?)))
+        .collect()
+}
+
+/// `moves` を移す前に行う編集。取り消したら `None`。
+pub fn will_rename(
+    snapshot: &Snapshot,
+    client: Client,
+    read: &(dyn Fn(&Path) -> Option<Vec<u8>> + Sync),
+    cancelled: &AtomicBool,
+    moves: &[(PathBuf, PathBuf)],
+) -> Option<Result<Answer, ResponseError>> {
+    let result = match moved(&snapshot.project(read, cancelled), moves) {
+        Ok(result) => result,
+        Err(Stopped::Cancelled) => return None,
+        Err(stopped) => return Some(Err(failed(&stopped.to_string()))),
+    };
+    let mut writer = Writer::new(snapshot, client);
+    let notice = notice(&result, &mut writer);
+    let edits = result.edits.iter().map(|(place, text)| (place, &**text));
+    let Some(edit) = writer.workspace_edit(edits, &[]) else {
+        return Some(Err(failed("変えるファイルを読めない")));
+    };
+    Some(Ok(Answer {
+        value: json!(edit),
+        notice,
+    }))
+}
+
+/// 変えなかったものがあれば、利用者に見せる文。
+fn notice(result: &Moved, writer: &mut Writer) -> Option<String> {
+    let mut lines = Vec::new();
+    if !result.kept.is_empty() {
+        let kept = result.kept.iter();
+        let kept = kept.map(|(path, reason)| format!("{}（{reason}）", writer.relative(path)));
+        let kept = some(kept.collect(), "個");
+        lines.push(format!(
+            "クラスの名前と参照を変えていないファイルがあります: {kept}"
+        ));
+    }
+    lines.extend(writer.left(&result.maybe));
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}

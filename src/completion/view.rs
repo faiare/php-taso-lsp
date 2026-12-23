@@ -7,9 +7,9 @@ use mago_span::HasSpan;
 use mago_syntax::cst::{ArgumentList, Expression, Node, Program};
 
 use super::frame::Frames;
-use super::header::Header;
 use super::place::{Place, place};
 use crate::framework::Framework;
+use crate::header::Header;
 use crate::index::Index;
 use crate::infer::{Observer, Symbol, analyze};
 use crate::names::NameScope;
