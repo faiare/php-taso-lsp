@@ -3,15 +3,17 @@
 //! Pint の例のうち、通るものを `template/<分類>.txt` に並べてあり、後退すると失敗する。`UPDATE_PASSING=1` で
 //! 書き直す。違いは、`SHOW_FAILURES=<名前の一部>` と `-- --nocapture` で見る。
 
-#[path = "template/attributes.rs"]
-mod attributes;
-
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{env, fs};
 
 use php_taso_lsp::formatting::template::{format, is_left_alone};
+
+#[path = "template/attributes.rs"]
+mod attributes;
+#[path = "template/blocks.rs"]
+mod blocks;
 
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -158,6 +160,14 @@ fn repeated_unfinished_parts_do_not_take_long() {
         "@switch(1) @case(1) ",
         "<b>a</b>",
         "<p @x ",
+        "@if(1)@if(1)",
+        "@if(1)x@endif",
+        "@foreach(1){{----}}@endforeach",
+        "a@if(1)<b>@if(1) @endif</b>@endif",
+        "{{--\n--}}",
+        "<!--[if a]> b <![endif]-->",
+        "<?php switch (1) { ?><?php case 1: ?><?php } ?>",
+        "<?php if (1) { // ( ?>",
     ];
     for part in parts {
         let source = part.repeat(200_000 / part.len());

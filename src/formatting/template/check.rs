@@ -73,9 +73,10 @@ fn is_phrasing(node: &Node) -> bool {
 fn node<'a>(parts: &mut Vec<Part<'a>>, node: &Node<'a>) {
     match node {
         Node::Word(text) | Node::Verbatim(text) => parts.push(Part::Exact(text)),
-        Node::BladeComment(text) | Node::HtmlComment(text) | Node::Declaration(text) => {
-            parts.push(Part::Loose(text));
+        Node::BladeComment(comment) | Node::HtmlComment(comment) => {
+            parts.push(Part::Loose(comment.text));
         }
+        Node::Declaration(text) => parts.push(Part::Loose(text)),
         Node::Echo(written) => echo(parts, *written),
         Node::Php(written) => island(parts, *written),
         Node::PhpBlock(body) => parts.push(Part::Loose(body)),

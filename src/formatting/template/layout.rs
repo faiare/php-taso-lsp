@@ -13,6 +13,9 @@ enum Step<'a> {
     Verbatim(Cow<'a, str>),
     /// 改行で終わっても、後ろを字下げしない [`Self::Verbatim`]。
     Literal(&'a str),
+    /// 改行を含む文字列。2 行目からの字下げを、最も浅いものが今の字下げになるように、同じだけ動かす。2 つ目が
+    /// あれば、それも行の字下げの 1 つとみなす。
+    Shifted(&'a str, Option<&'a str>),
     /// 囲むまとまりを折るときだけ改行し、折らないときは空白（`true`）か何もなし。
     Line(bool),
     /// 次の区切りまでが収まらないときだけ改行し、収まれば空白。
@@ -68,6 +71,17 @@ impl<'a> Layout<'a> {
             self.break_open();
         }
         self.steps.push(Step::Verbatim(text));
+    }
+
+    /// 相対的な字下げを保って、全体を今の字下げに合わせる文字列。最も浅い行が、今の字下げになる。`indent` も、
+    /// 行の字下げの 1 つとみなす。
+    pub fn shifted(&mut self, text: &'a str, indent: Option<&'a str>) {
+        if text.contains('\n') {
+            self.break_open();
+            self.steps.push(Step::Shifted(text, indent));
+        } else {
+            self.text(text);
+        }
     }
 
     /// 囲むまとまりを折らない [`Self::verbatim`]。
@@ -153,6 +167,7 @@ impl<'a> Layout<'a> {
                     output.write(text);
                     output.is_literal = text.ends_with('\n');
                 }
+                Step::Shifted(text, indent) => output.shifted(text, *indent),
                 Step::Line(_) if is_broken => output.newline(false),
                 Step::Line(true) => output.write(" "),
                 Step::Line(false) => {}
@@ -190,6 +205,9 @@ impl<'a> Layout<'a> {
                     Some((first, _)) => return width(first) <= left,
                     None => width(text),
                 },
+                Step::Shifted(text, _) => {
+                    return width(text.lines().next().unwrap_or_default()) <= left;
+                }
                 Step::Break(_) => return true,
                 Step::Line(_) | Step::Fill if depth == 0 => return true,
                 Step::Line(true) | Step::Fill => 1,
@@ -267,6 +285,49 @@ impl Output {
         match text.rsplit_once('\n') {
             Some((_, last)) => self.column = width(last),
             None => self.column += width(text),
+        }
+    }
+
+    fn shifted(&mut self, text: &str, indent: Option<&str>) {
+        let columns = |line: &str| -> usize {
+            let spaces = line.chars().take_while(|next| next.is_whitespace());
+            spaces
+                .map(|next| {
+                    if next == '\t' {
+                        self.shape.tab_width
+                    } else {
+                        1
+                    }
+                })
+                .sum()
+        };
+        let mut lines = text.split('\n');
+        let first = lines.next().unwrap_or_default();
+        let lines: Vec<_> = lines.map(|line| (columns(line), line.trim())).collect();
+        let written = lines.iter().filter(|(_, line)| !line.is_empty());
+        let shallowest = written
+            .map(|(column, _)| *column)
+            .chain(indent.map(columns))
+            .min()
+            .unwrap_or(0);
+        self.write(first.trim_end());
+        for (column, line) in lines {
+            self.newline(false);
+            if line.is_empty() {
+                continue;
+            }
+            // 字下げの 1 段に満たない分は、空白で足す。
+            let extra = column - shallowest;
+            let (tabs, spaces) = if self.shape.uses_tabs {
+                (extra / self.shape.tab_width, extra % self.shape.tab_width)
+            } else {
+                (0, extra)
+            };
+            self.write(&format!(
+                "{}{}{line}",
+                "\t".repeat(tabs),
+                " ".repeat(spaces)
+            ));
         }
     }
 
