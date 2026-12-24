@@ -49,8 +49,11 @@ fn children<'a>(layout: &mut Layout<'a>, children: &Children<'a>, edges: Edges) 
         }
         if !is_separated {
             let is_line = |at| stands_alone(children, at, edges.is_line);
-            let is_tall = is_tall(&nodes[at - 1].node) || is_tall(&child.node);
-            if !is_tall || space::is_free(children, at, edges) {
+            let mut around = nodes[at - 1..=at].iter();
+            // 改行を足すもの。
+            let is_apart =
+                around.any(|child| is_tall(&child.node) || space::is_hidden(&child.node));
+            if !is_apart || space::is_free(children, at, edges) {
                 let is_line = is_line(at - 1) || is_line(at);
                 separate(layout, &nodes[at - 1], child, is_line);
             }

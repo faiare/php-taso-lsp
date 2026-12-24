@@ -24,40 +24,56 @@ pub fn element<'a>(layout: &mut Layout<'a>, element: &Element<'a>) {
         Content::Children {
             children: inside,
             close,
-        } => layout.group(|layout| {
-            opening(layout, tag);
-            let trims = display::trims_inside(tag.name);
-            let edges = Edges {
-                is_line: false,
-                start: trims,
-                end: trims,
-            };
-            if must_break(tag, inside, edges) {
-                layout.break_open();
+        } => layout.anchored(|layout| {
+            layout.group(|layout| filled(layout, tag, inside, close));
+        }),
+    }
+}
+
+/// 中身のある要素。
+fn filled<'a>(layout: &mut Layout<'a>, tag: &Tag<'a>, inside: &Children<'a>, close: &'a str) {
+    opening(layout, tag);
+    let trims = display::trims_inside(tag.name);
+    let edges = Edges {
+        is_line: false,
+        start: trims,
+        end: trims,
+    };
+    if must_break(tag, inside, edges) {
+        layout.break_open();
+    }
+    // `at` は、端の節の前（後ろの端では、節の数）。
+    let edge = |layout: &mut Layout<'a>, gap: Gap, node: &Node, at: usize| match gap {
+        _ if trims => layout.soft_line(),
+        Gap::None | Gap::Eaten => {
+            if is_tall(node) && space::is_free(inside, at, edges) {
+                layout.soft_line();
             }
-            // `at` は、端の節の前（後ろの端では、節の数）。
-            let edge = |layout: &mut Layout<'a>, gap: Gap, node: &Node, at: usize| match gap {
-                _ if trims => layout.soft_line(),
-                Gap::None | Gap::Eaten => {
-                    if is_tall(node) && space::is_free(inside, at, edges) {
-                        layout.soft_line();
-                    }
-                }
-                _ => layout.line(),
-            };
-            let (count, last) = (inside.nodes.len(), &inside.nodes[inside.nodes.len() - 1]);
-            let content = |layout: &mut Layout<'a>| {
-                edge(layout, inside.nodes[0].gap, &inside.nodes[0].node, 0);
-                children(layout, inside, edges);
-            };
-            if display::indents_children(tag.name) {
-                layout.indent(content);
-            } else {
-                content(layout);
-            }
+        }
+        _ => layout.line(),
+    };
+    let (count, last) = (inside.nodes.len(), &inside.nodes[inside.nodes.len() - 1]);
+    let content = |layout: &mut Layout<'a>| {
+        edge(layout, inside.nodes[0].gap, &inside.nodes[0].node, 0);
+        layout.start();
+        children(layout, inside, edges);
+    };
+    let content = |layout: &mut Layout<'a>| {
+        if display::indents_children(tag.name) {
+            layout.indent(content);
+        } else {
+            content(layout);
+        }
+        if !close.is_empty() {
             edge(layout, inside.end, &last.node, count);
             closing(layout, close);
-        }),
+        }
+    };
+    // 1 つだけの属性は折れないので、後ろの文を途中で折っても、長い行は収まらない。
+    if tag.attributes.len() == 1 {
+        layout.after_long(content);
+    } else {
+        content(layout);
     }
 }
 
@@ -88,15 +104,21 @@ fn must_break(tag: &Tag, inside: &Children, edges: Edges) -> bool {
 /// `<name …>` か `<name … />`。
 pub fn opening<'a>(layout: &mut Layout<'a>, tag: &Tag<'a>) {
     let is_closed = tag.is_closed || display::is_void(tag.name);
-    layout.group(|layout| {
-        layout.text("<");
-        layout.text(tag.name);
-        attribute::attributes(layout, tag, is_closed);
-        layout.text(if is_closed { "/>" } else { ">" });
+    layout.anchored(|layout| {
+        layout.group(|layout| {
+            layout.text("<");
+            layout.text(tag.name);
+            attribute::attributes(layout, tag, is_closed);
+            layout.text(if is_closed { "/>" } else { ">" });
+        });
     });
 }
 
+/// `</name>`。省いてあれば、何も書かない。
 pub fn closing<'a>(layout: &mut Layout<'a>, name: &'a str) {
+    if name.is_empty() {
+        return;
+    }
     layout.text("</");
     layout.text(name);
     layout.text(">");

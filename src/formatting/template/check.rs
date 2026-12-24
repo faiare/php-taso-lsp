@@ -1,6 +1,6 @@
 //! 整形の前後で、意味が変わっていないこと。
 
-use std::ops::Range;
+use std::borrow::Cow;
 
 use super::display;
 use super::kind::{Kind, Language, kind};
@@ -30,8 +30,8 @@ enum Part<'a> {
     Loose(&'a str),
     /// 同じプログラムならよい。
     Php(&'a str),
-    /// `<style>` の中身から、[`style`] で違いを除いたもの。
-    Style(String),
+    /// 整形すると決まった形になる、`<style>` の中身の一部。
+    Style(Cow<'a, str>),
     /// 表示に影響する空白があるか。
     Space(bool),
     End,
@@ -120,59 +120,14 @@ fn node<'a>(parts: &mut Vec<Part<'a>>, node: &Node<'a>) {
 fn raw<'a>(parts: &mut Vec<Part<'a>>, tag: &Tag<'a>, inside: Raw<'a>) {
     if display::is_preformatted(tag.name) {
         parts.push(Part::Exact(inside.text));
-    } else if raw::is_style(tag)
-        && let Some(strings) = raw::strings(inside)
-    {
-        parts.push(Part::Style(style(inside.text, &strings)));
+    } else if let Some(sheet) = raw::sheet(tag, inside) {
+        parts.extend(sheet.parts().into_iter().map(Part::Style));
     } else if let Some(lines) = raw::lines(tag, inside) {
         // 変えてよいのは、行の両端の空白だけ。
         parts.extend(lines.into_iter().map(|line| Part::Exact(line.trim())));
     } else {
         parts.push(Part::Exact(inside.text));
     }
-}
-
-/// CSS のうち、意味のある文字だけ。記号の隣の空白、最後の宣言の `;` と、中に特別な文字のない文字列の引用符の
-/// 違いを除く。
-fn style(text: &str, strings: &[Range<usize>]) -> String {
-    let mut solid = String::with_capacity(text.len());
-    let mut from = 0;
-    for string in strings {
-        let inside = &text[string.start + 1..string.end - 1];
-        if raw::is_plain(inside) {
-            squeeze(&mut solid, &text[from..string.start]);
-            solid.extend(["'", inside, "'"]);
-            from = string.end;
-        }
-    }
-    squeeze(&mut solid, &text[from..]);
-    solid.truncate(solid.trim_end().len());
-    solid
-}
-
-/// `text` を、続く空白を 1 つにし、記号の隣の空白を除いて足す。
-fn squeeze(solid: &mut String, text: &str) {
-    for next in text.chars() {
-        let before = solid.chars().next_back();
-        if next.is_whitespace() {
-            if before.is_some_and(|before| before != ' ' && !is_mark(before)) {
-                solid.push(' ');
-            }
-            continue;
-        }
-        if is_mark(next) && before == Some(' ') {
-            solid.pop();
-        }
-        if next == '}' && solid.ends_with(';') {
-            solid.pop();
-        }
-        solid.push(next);
-    }
-}
-
-/// 前後の空白を足したり、除いたりする記号。`/` は、コメントの端。
-fn is_mark(next: char) -> bool {
-    "{};,:/".contains(next)
 }
 
 fn echo<'a>(parts: &mut Vec<Part<'a>>, echo: Echo<'a>) {
@@ -241,4 +196,70 @@ fn value_parts<'a>(parts: &mut Vec<Part<'a>>, kind: Kind, value: &Value<'a>) {
         }
     }
     parts.push(Part::End);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::read::read;
+    use super::is_same;
+
+    #[track_caller]
+    fn style_is_same(before: &str, after: &str) -> bool {
+        let [before, after] = [before, after].map(|css| format!("<style>\n{css}\n</style>"));
+        is_same(&read(&before, true).unwrap(), &read(&after, true).unwrap())
+    }
+
+    #[test]
+    fn whitespace_that_css_ignores_may_change() {
+        for (before, after) in [
+            ("a{top:0}", "a {\n    top: 0;\n}"),
+            ("a , b{top :0 ;left:0}", "a,\nb {\n top: 0;\n left: 0;\n}"),
+            ("a{top:0; /* b */}", "a {\n top: 0;\n /* b */\n}"),
+            ("a{b:\nc,\nd}", "a {\n b:\n  c,\n  d;\n}"),
+            ("a{content:\"b  c\"}", "a {\n content: 'b  c';\n}"),
+            (
+                "@media print{a:hover{top:0}}",
+                "@media print {\n a:hover {\n top: 0;\n }\n}",
+            ),
+        ] {
+            assert!(style_is_same(before, after), "{before}");
+        }
+    }
+
+    #[test]
+    fn whitespace_that_changes_css_is_found() {
+        for (before, after) in [
+            // 子孫のセレクターになる。
+            ("a:hover{top:0}", "a :hover{top:0}"),
+            ("a{b:hover{top:0}}", "a{b :hover{top:0}}"),
+            ("a.b{top:0}", "a .b{top:0}"),
+            ("a[b]{top:0}", "a [b]{top:0}"),
+            ("a:is(b :c){top:0}", "a:is(b:c){top:0}"),
+            ("a/**/b{top:0}", "a /**/b{top:0}"),
+            ("a/**/b{top:0}", "a/**/ b{top:0}"),
+            ("a{{ $b }}{top:0}", "a {{ $b }}{top:0}"),
+            ("{{ $a }}:hover{top:0}", "{{ $a }} :hover{top:0}"),
+            ("{{ $a }}.b{top:0}", "{{ $a }} .b{top:0}"),
+            // 条件や値が変わる。
+            (
+                "@media print and (a:b){c{top:0}}",
+                "@media print and(a:b){c{top:0}}",
+            ),
+            ("a{margin:0 -1px}", "a{margin:0-1px}"),
+            ("a{width:calc(1px - 2px)}", "a{width:calc(1px -2px)}"),
+            ("a{width:{{ $a }} {{ $b }}}", "a{width:{{ $a }}{{ $b }}}"),
+            ("a{b:c /d}", "a{b:c/ d}"),
+            // 文字列の中。
+            ("a{content:\"b, c\"}", "a{content:\"b,c\"}"),
+            ("a{content:\"{{ $b }}: c\"}", "a{content:\"{{ $b }}:c\"}"),
+            ("a{content:\"it's / b\"}", "a{content:\"it's/b\"}"),
+            ("a{content:\"it's\"}", "a{content:\"its\"}"),
+            // 空白のほか。
+            ("a{top:0;left:0}", "a{top:0 left:0}"),
+            ("a,b{top:0}", "a b{top:0}"),
+            ("a{top:0}b{top:0}", "a{top:0 b{top:0}}"),
+        ] {
+            assert!(!style_is_same(before, after), "{before}");
+        }
+    }
 }

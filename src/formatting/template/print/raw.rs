@@ -7,19 +7,17 @@ mod scan;
 mod script;
 mod style;
 
-use std::ops::Range;
-
 use super::element;
 use crate::formatting::template::display;
 use crate::formatting::template::layout::Layout;
 use crate::formatting::template::tree::{Attribute, Part, Raw, Tag};
 use scan::Scanner;
-pub use style::is_plain;
+use style::Sheet;
 
 pub fn raw<'a>(layout: &mut Layout<'a>, tag: &Tag<'a>, raw: Raw<'a>) {
     element::opening(layout, tag);
     if display::is_preformatted(tag.name) {
-        layout.verbatim(raw.text);
+        layout.literal(raw.text);
     } else if !raw.text.trim().is_empty() {
         inside(layout, tag, raw);
     }
@@ -27,9 +25,7 @@ pub fn raw<'a>(layout: &mut Layout<'a>, tag: &Tag<'a>, raw: Raw<'a>) {
 }
 
 fn inside<'a>(layout: &mut Layout<'a>, tag: &Tag<'a>, raw: Raw<'a>) {
-    if language(tag) == Some(Language::Style)
-        && let Some(sheet) = style::read(raw)
-    {
+    if let Some(sheet) = sheet(tag, raw) {
         layout.indent(|layout| sheet.print(layout));
         layout.hard_line();
         return;
@@ -62,9 +58,7 @@ pub fn lines<'a>(tag: &Tag, raw: Raw<'a>) -> Option<Vec<&'a str>> {
     match language(tag)? {
         Language::Script => script::code(&mut scanner)?,
         Language::Markup => script::markup(&mut scanner)?,
-        Language::Style => {
-            style::strings(&mut scanner)?;
-        }
+        Language::Style => style::words(&mut scanner)?,
     }
     let mut lines = scanner.finish().lines(0..raw.text.len());
     let is_blank = |line: &&str| scan::trim(line).is_empty();
@@ -73,12 +67,14 @@ pub fn lines<'a>(tag: &Tag, raw: Raw<'a>) -> Option<Vec<&'a str>> {
     Some(lines)
 }
 
-/// CSS の中の文字列の範囲。読めなければ `None`。
-pub fn strings(raw: Raw) -> Option<Vec<Range<usize>>> {
-    style::strings(&mut Scanner::new(raw))
+/// 規則と宣言に分けた `<style>` の中身。確かに分けられなければ `None`。
+pub fn sheet<'a>(tag: &Tag, raw: Raw<'a>) -> Option<Sheet<'a>> {
+    (language(tag)? == Language::Style)
+        .then(|| style::read(raw))
+        .flatten()
 }
 
-pub fn is_style(tag: &Tag) -> bool {
+fn is_style(tag: &Tag) -> bool {
     display::fixed(tag.name).eq_ignore_ascii_case("style")
 }
 
