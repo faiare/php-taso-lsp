@@ -101,8 +101,8 @@ fn a_block_that_touches_text_stays_there() {
     );
     check("<p>a{{-- b --}}c</p>", "<p>\n    a{{-- b --}}c\n</p>\n");
     check(
-        "a<script>1</script>b <i>c</i><script>2</script>\n<p>d</p>",
-        "a<script>1</script>b <i>c</i>\n<script>2</script>\n<p>d</p>\n",
+        "a<script src=\"x\"></script>b <i>c</i><script src=\"y\"></script>\n<p>d</p>",
+        "a<script src=\"x\"></script>b <i>c</i>\n<script src=\"y\"></script>\n<p>d</p>\n",
     );
 }
 

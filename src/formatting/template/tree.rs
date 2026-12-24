@@ -152,12 +152,20 @@ pub struct Element<'a> {
     pub content: Content<'a>,
 }
 
+/// HTML として読まない中身。
+#[derive(Clone, Copy, Debug)]
+pub struct Raw<'a> {
+    pub text: &'a str,
+    /// 中の `{{ … }}` やディレクティブが、Blade のものか。
+    pub is_blade: bool,
+}
+
 #[derive(Debug)]
 pub enum Content<'a> {
     /// 閉じタグがない（`<br>`・`<x-icon />`）。
     Void,
     /// 空白を変えてはならないか、HTML でないもの（`<pre>`・`<script>`）。
-    Raw(&'a str),
+    Raw(Raw<'a>),
     Children {
         children: Children<'a>,
         /// 閉じタグの名前。`<x-slot:title>` は、`</x-slot>` でも閉じられる。`<li>` などで省いてあれば空。

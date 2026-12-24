@@ -9,7 +9,7 @@ use memchr::memmem;
 use crate::blade::{self, balanced, is_php, island_end};
 use crate::formatting::template::display;
 use crate::formatting::template::tree::{
-    Attribute, Comment, Directive, Echo, Gap, Head, Island, Node, Part, Tag, Value,
+    Attribute, Comment, Directive, Echo, Gap, Head, Island, Node, Part, Raw, Tag, Value,
 };
 
 /// 閉じていない引数を探して、無駄に読んでよい字句の数。同じ所を何度も読んで、時間がかかり続けないようにする。
@@ -20,7 +20,7 @@ pub enum Piece<'a> {
     /// ブロックの一部かもしれないもの。
     Control(Head<'a>, Control),
     /// 中身を読まない要素と、その中身。
-    Raw(Tag<'a>, &'a str),
+    Raw(Tag<'a>, Raw<'a>),
     Open(Tag<'a>),
     Close(&'a str),
 }
@@ -397,8 +397,11 @@ impl<'a> Reader<'a> {
             is_closed,
         };
         if !is_closed && display::is_raw(name) {
-            let text = self.raw(name)?;
-            return Some(Piece::Raw(tag, text));
+            let raw = Raw {
+                text: self.raw(name)?,
+                is_blade: self.is_blade,
+            };
+            return Some(Piece::Raw(tag, raw));
         }
         Some(Piece::Open(tag))
     }

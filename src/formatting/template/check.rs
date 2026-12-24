@@ -1,9 +1,12 @@
 //! 整形の前後で、意味が変わっていないこと。
 
+use std::ops::Range;
+
 use super::display;
 use super::kind::{Kind, kind};
+use super::print::raw;
 use super::tree::{
-    self, Attribute, Child, Children, Content, Directive, Echo, Head, Island, Node, Tag, Value,
+    self, Attribute, Child, Children, Content, Directive, Echo, Head, Island, Node, Raw, Tag, Value,
 };
 
 /// 空白と、決まった書き直し（引用符、`<br>` の `/`）のほかが同じか。
@@ -24,6 +27,8 @@ enum Part<'a> {
     Exact(&'a str),
     /// 空白のほかが同じならよい。
     Loose(&'a str),
+    /// `<style>` の中身から、[`style`] で違いを除いたもの。
+    Style(String),
     /// 表示に影響する空白があるか。
     Space(bool),
     End,
@@ -39,6 +44,7 @@ impl PartialEq for Part<'_> {
                 };
                 one == other || solid(one) == solid(other)
             }
+            (Self::Style(one), Self::Style(other)) => one == other,
             (Self::Space(one), Self::Space(other)) => one == other,
             (Self::End, Self::End) => true,
             _ => false,
@@ -92,10 +98,7 @@ fn node<'a>(parts: &mut Vec<Part<'a>>, node: &Node<'a>) {
             tag(parts, &element.tag);
             match &element.content {
                 Content::Void => {}
-                Content::Raw(text) if display::is_preformatted(element.tag.name) => {
-                    parts.push(Part::Exact(text));
-                }
-                Content::Raw(text) => parts.push(Part::Loose(text)),
+                Content::Raw(inside) => raw(parts, &element.tag, *inside),
                 Content::Children {
                     children: inside,
                     close,
@@ -108,6 +111,64 @@ fn node<'a>(parts: &mut Vec<Part<'a>>, node: &Node<'a>) {
         Node::Opening(written) => tag(parts, written),
         Node::Closing(name) => parts.extend([Part::Exact("/"), Part::Exact(name)]),
     }
+}
+
+fn raw<'a>(parts: &mut Vec<Part<'a>>, tag: &Tag<'a>, inside: Raw<'a>) {
+    if display::is_preformatted(tag.name) {
+        parts.push(Part::Exact(inside.text));
+    } else if raw::is_style(tag)
+        && let Some(strings) = raw::strings(inside)
+    {
+        parts.push(Part::Style(style(inside.text, &strings)));
+    } else if let Some(lines) = raw::lines(tag, inside) {
+        // 変えてよいのは、行の両端の空白だけ。
+        parts.extend(lines.into_iter().map(|line| Part::Exact(line.trim())));
+    } else {
+        parts.push(Part::Exact(inside.text));
+    }
+}
+
+/// CSS のうち、意味のある文字だけ。記号の隣の空白、最後の宣言の `;` と、中に特別な文字のない文字列の引用符の
+/// 違いを除く。
+fn style(text: &str, strings: &[Range<usize>]) -> String {
+    let mut solid = String::with_capacity(text.len());
+    let mut from = 0;
+    for string in strings {
+        let inside = &text[string.start + 1..string.end - 1];
+        if raw::is_plain(inside) {
+            squeeze(&mut solid, &text[from..string.start]);
+            solid.extend(["'", inside, "'"]);
+            from = string.end;
+        }
+    }
+    squeeze(&mut solid, &text[from..]);
+    solid.truncate(solid.trim_end().len());
+    solid
+}
+
+/// `text` を、続く空白を 1 つにし、記号の隣の空白を除いて足す。
+fn squeeze(solid: &mut String, text: &str) {
+    for next in text.chars() {
+        let before = solid.chars().next_back();
+        if next.is_whitespace() {
+            if before.is_some_and(|before| before != ' ' && !is_mark(before)) {
+                solid.push(' ');
+            }
+            continue;
+        }
+        if is_mark(next) && before == Some(' ') {
+            solid.pop();
+        }
+        if next == '}' && solid.ends_with(';') {
+            solid.pop();
+        }
+        solid.push(next);
+    }
+}
+
+/// 前後の空白を足したり、除いたりする記号。`/` は、コメントの端。
+fn is_mark(next: char) -> bool {
+    "{};,:/".contains(next)
 }
 
 fn echo<'a>(parts: &mut Vec<Part<'a>>, echo: Echo<'a>) {
