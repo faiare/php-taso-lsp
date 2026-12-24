@@ -31,6 +31,11 @@ impl Observer for Known {
             self.references.1 += 1;
         }
     }
+
+    fn documented(&mut self, _: TextRange, _: &Symbol) {
+        // 直前の `reference` が `None` で数えているので、分かったものにだけ足す。
+        self.references.0 += 1;
+    }
 }
 
 fn milliseconds(since: Instant) -> f64 {
