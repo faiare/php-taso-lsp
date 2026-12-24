@@ -7,8 +7,8 @@ mod pairs;
 mod pieces;
 mod tags;
 
-use super::display;
 use super::tree::{Block, Branch, Child, Children, Content, Element, Gap, Head, Node, Tag};
+use super::{cover, display};
 use pairs::Pairs;
 pub use pairs::closes;
 use pieces::Piece;
@@ -54,10 +54,7 @@ struct Open<'a> {
 impl<'a> Open<'a> {
     /// 要素にして、`nodes` の後ろにある中身を移す。`gap` は、終わりの前の空白。
     fn finish(self, nodes: &mut Vec<Child<'a>>, gap: Gap, close: &'a str) {
-        let children = Children {
-            nodes: nodes.split_off(self.outside),
-            end: gap,
-        };
+        let children = Children::new(nodes.split_off(self.outside), gap);
         let content = Content::Children { children, close };
         let tag = self.tag;
         nodes.push(Child {
@@ -139,7 +136,7 @@ impl<'a> Builder<'a> {
             nodes.push(Child { gap, node });
             at += 1;
         }
-        Some(Children { nodes, end: last })
+        Some(Children::new(nodes, last))
     }
 
     /// `at` から始まるブロックと、その次の位置。`marks` は、分ける所と終わりの位置。
@@ -164,6 +161,7 @@ impl<'a> Builder<'a> {
         }
         Some((
             Block {
+                touches: cover::touching(&branches),
                 branches,
                 end: head,
                 is_switch,

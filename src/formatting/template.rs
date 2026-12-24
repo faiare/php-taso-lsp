@@ -4,6 +4,7 @@
 //! いないことを確かめる（[`check`]）。
 
 mod check;
+mod cover;
 mod display;
 mod kind;
 mod layout;

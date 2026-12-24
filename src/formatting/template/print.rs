@@ -10,9 +10,9 @@ mod php;
 pub(super) mod raw;
 mod space;
 
-use super::display;
 use super::layout::Layout;
 use super::tree::{Child, Children, Gap, Node};
+use super::{cover, display};
 
 /// ファイルの全体。
 pub fn document<'a>(layout: &mut Layout<'a>, root: &Children<'a>) {
@@ -72,7 +72,7 @@ fn children<'a>(layout: &mut Layout<'a>, children: &Children<'a>, edges: Edges) 
             let mut around = nodes[at - 1..=at].iter();
             // 改行を足すもの。
             let is_apart =
-                around.any(|child| is_tall(&child.node) || space::is_hidden(&child.node));
+                around.any(|child| is_tall(&child.node) || cover::is_hidden(&child.node));
             let is_free = space::is_free(children, at, edges);
             let gap = space::gap(children, at, edges);
             if gap == Gap::Eaten && !is_free {
@@ -125,7 +125,7 @@ fn separate<'a>(
         _ if is_directive => layout.hard_line(),
         Gap::Line | Gap::Eaten if is_free => layout.hard_line(),
         // 画面に出ない要素の前後の空白は、その向こうの文字との間に出る。
-        Gap::Space if space::is_hidden(&before.node) || space::is_hidden(&after.node) => {
+        Gap::Space if cover::is_hidden(&before.node) || cover::is_hidden(&after.node) => {
             layout.line();
         }
         Gap::None | Gap::Space if is_free => layout.soft_line(),

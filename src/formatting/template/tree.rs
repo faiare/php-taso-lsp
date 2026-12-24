@@ -1,5 +1,7 @@
 //! テンプレートの木。どの文字列も、元のソースの一部を指す。
 
+use super::cover::Cover;
+
 /// 節の前にある空白。後のものほど広い。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Gap {
@@ -23,6 +25,8 @@ pub struct Children<'a> {
     pub nodes: Vec<Child<'a>>,
     /// 最後の節の後ろ。空なら、中のすべて。
     pub end: Gap,
+    /// 節の前（最後は、最後の節の後ろ）ごとの、後ろの側と前の側。
+    pub covers: Vec<[Cover; 2]>,
 }
 
 #[derive(Debug)]
@@ -100,6 +104,8 @@ pub struct Block<'a> {
     pub end: Head<'a>,
     /// 分ける所を 1 段深く並べる（`@switch` の `@case`）。
     pub is_switch: bool,
+    /// 前と後ろの端に、隣の空白が表示に影響するものがあるか。
+    pub touches: [bool; 2],
 }
 
 #[derive(Debug)]

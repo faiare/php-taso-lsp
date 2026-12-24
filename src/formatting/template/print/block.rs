@@ -1,7 +1,7 @@
 //! ディレクティブと、中身を持つブロック。
 
-use super::space::{self, Side};
-use super::{Edges, children, element, is_phrase, php};
+use super::{Edges, children, element, is_phrase, php, space};
+use crate::formatting::template::cover::{self, Side};
 use crate::formatting::template::display;
 use crate::formatting::template::layout::Layout;
 use crate::formatting::template::tree::{Block, Children, Content, Directive, Gap, Head, Node};
@@ -103,7 +103,7 @@ fn end_of_run(inside: &Children, start: usize, edges: Edges) -> usize {
 fn is_in_text(inside: &Children, start: usize, end: usize, edges: Edges) -> bool {
     let is_text = |at: Option<usize>, side, is_edge_free: bool| {
         let node = at.and_then(|at| inside.nodes.get(at));
-        node.map_or(!is_edge_free, |child| space::touches(&child.node, side))
+        node.map_or(!is_edge_free, |child| cover::touches(&child.node, side))
     };
     space::gap(inside, start, edges) < Gap::Line
         && is_text(start.checked_sub(1), Side::End, edges.start)
