@@ -1,6 +1,6 @@
 //! 実行ファイルを起動し、標準入出力で話す相手。届いたメッセージは、すべて LSP 3.18 の仕様と照合する。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -28,6 +28,8 @@ pub struct Client {
     is_initialized: bool,
     /// 開いているファイルの、URI と内容。
     documents: HashMap<String, String>,
+    /// 開いている文書の URI。
+    opened: HashSet<String>,
     errors: Option<ChildStderr>,
 }
 
@@ -64,6 +66,7 @@ impl Client {
             pending: HashMap::new(),
             is_initialized: false,
             documents: HashMap::new(),
+            opened: HashSet::new(),
             errors,
         }
     }
@@ -196,7 +199,8 @@ impl Client {
         let asked = self.pending.remove(&message["id"].to_string());
         let (method, params) = asked.ok_or_else(|| format!("待っていない応答: {message}"))?;
         self.is_initialized |= method == "initialize" && message.get("result").is_some();
-        spec::check_response(&method, &params, message, &self.capabilities)
+        spec::check_response(&method, &params, message, &self.capabilities)?;
+        spec::check_uris(&message["result"], &self.opened)
     }
 
     /// `id` への応答の全体。
@@ -227,11 +231,16 @@ impl Client {
     }
 
     pub fn did_open(&mut self, path: &Path, text: &str) {
+        self.did_open_as("php", path, text);
+    }
+
+    pub fn did_open_as(&mut self, language: &str, path: &Path, text: &str) {
         self.documents.insert(uri(path), text.to_owned());
+        self.opened.insert(uri(path));
         self.notify(
             "textDocument/didOpen",
             &json!({"textDocument": {
-                "uri": uri(path), "languageId": "php", "version": 1, "text": text
+                "uri": uri(path), "languageId": language, "version": 1, "text": text
             }}),
         );
     }
@@ -259,6 +268,7 @@ impl Client {
 
     pub fn did_close(&mut self, path: &Path) {
         self.documents.remove(&uri(path));
+        self.opened.remove(&uri(path));
         self.notify(
             "textDocument/didClose",
             &json!({"textDocument": {"uri": uri(path)}}),
@@ -352,8 +362,11 @@ fn read(output: &mut impl std::io::BufRead) -> Option<Value> {
     serde_json::from_slice(&body).ok()
 }
 
-/// Taso Code と同じ書き方の URI。
+/// Taso Code と同じ書き方の URI。絶対パスでなければ、`untitled:` などの URI をそのまま書いたもの。
 pub fn uri(path: &Path) -> String {
+    if path.is_relative() {
+        return path.to_str().unwrap().to_owned();
+    }
     let mut uri = String::from("file://");
     for byte in path.to_str().unwrap().bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {

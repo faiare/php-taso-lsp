@@ -27,7 +27,7 @@ use crate::parse::TextRange;
 use crate::types::Type;
 
 pub use declare::summarize;
-pub(crate) use declare::summarize_with;
+pub(crate) use declare::{defined, summarize_with};
 pub use hierarchy::Ancestors;
 pub use listing::{Listed, MemberKind};
 pub use members::{Accepted, Found};
@@ -210,7 +210,7 @@ pub struct Function {
     pub protected: bool,
     /// `@method` では、`static` と書いてあるか。
     pub r#static: bool,
-    /// `abstract` と書いてあるか。インターフェースのメソッドは含まない。
+    /// 中身のないメソッドか。インターフェースのものも含む。
     pub r#abstract: bool,
     pub deprecated: bool,
 }

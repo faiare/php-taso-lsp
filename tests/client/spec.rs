@@ -3,6 +3,7 @@
 //!
 //! 仕様の型を手で書き写さない。`lsp-types` は 3.17 までなので、照合に使わない。
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use serde_json::{Map, Value, json};
@@ -335,10 +336,11 @@ fn check_use(method: &str, params: &Value, result: &Value, capabilities: &Value)
     let document = &capabilities["textDocument"];
     match method {
         "initialize" => check_announced(&result["capabilities"], capabilities),
-        "textDocument/definition" => {
+        "textDocument/definition" | "textDocument/implementation" => {
+            let feature = method.trim_start_matches("textDocument/");
             let has_links = list(result).any(|link| link.get("targetUri").is_some());
             ensure(
-                !has_links || document["definition"]["linkSupport"] == true,
+                !has_links || document[feature]["linkSupport"] == true,
                 "LocationLink を受け取れない",
             )
         }
@@ -406,6 +408,19 @@ fn check_use(method: &str, params: &Value, result: &Value, capabilities: &Value)
             let mut hints = list(result);
             hints.try_for_each(|hint| check_hint(hint, asked))
         }
+        "textDocument/documentSymbol" => check_symbols(result, &document["documentSymbol"]),
+        "workspace/symbol" => {
+            let support = at_path(capabilities, "workspace.symbol");
+            let resolves = at_path(support, "resolveSupport.properties");
+            list(result).try_for_each(|symbol| {
+                ensure(
+                    symbol["location"].get("range").is_some()
+                        || includes(resolves, &json!("location.range")),
+                    "範囲のない location を受け取れない",
+                )?;
+                check_symbol(symbol, support)
+            })
+        }
         "textDocument/rename" | "workspace/willRenameFiles" => {
             check_edit(result, at_path(capabilities, "workspace.workspaceEdit"))
         }
@@ -428,6 +443,11 @@ fn check_announced(announced: &Value, capabilities: &Value) -> Checked {
         !announced["renameProvider"].is_object()
             || at_path(capabilities, "textDocument.rename.prepareSupport") == true,
         "RenameOptions は prepareSupport のある相手だけ",
+    )?;
+    ensure(
+        announced["workspace"].get("workspaceFolders").is_none()
+            || at_path(capabilities, "workspace.workspaceFolders") == true,
+        "作業フォルダーを扱わない相手に、足し引きを知らせるように頼んだ",
     )?;
     check_legend(
         &announced["semanticTokensProvider"],
@@ -495,6 +515,33 @@ fn check_hint(hint: &Value, asked: &Value) -> Checked {
         parts => list(parts).any(|part| part["value"] == ""),
     };
     ensure(!is_empty, "label が空")
+}
+
+/// `file:` でない文書は、相手の開いたもの（`opened`）を、書かれたままの URI でだけ指せる。ファイルの操作は、
+/// ディスクにあるものだけにできる。
+pub fn check_uris(result: &Value, opened: &HashSet<String>) -> Checked {
+    let is_file = |uri: &str| uri.starts_with("file:");
+    let check = |uri: &str| {
+        ensure(
+            is_file(uri) || opened.contains(uri),
+            &format!("開いていない文書を指した: {uri}"),
+        )
+    };
+    match result {
+        Value::Array(items) => items.iter().try_for_each(|item| check_uris(item, opened)),
+        Value::Object(items) => items.iter().try_for_each(|(name, value)| {
+            match (name.as_str(), value) {
+                ("uri" | "targetUri", Value::String(uri)) => check(uri)?,
+                ("oldUri" | "newUri", Value::String(uri)) => {
+                    ensure(is_file(uri), &format!("ファイルでないものの操作: {uri}"))?;
+                }
+                ("changes", Value::Object(changes)) => changes.keys().try_for_each(|k| check(k))?,
+                _ => {}
+            }
+            check_uris(value, opened)
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// `accepted` は、相手の受け取れる形式。書いていないときの決まりは仕様にないので、装飾のない
@@ -605,6 +652,44 @@ fn check_signatures(help: &Value, support: &Value) -> Checked {
             check_markup(&parameter["documentation"], &support["documentationFormat"])
         })
     })
+}
+
+fn check_symbols(symbols: &Value, support: &Value) -> Checked {
+    // `DocumentSymbol` だけが持つ項目。
+    let is_nested = |symbol: &Value| symbol.get("selectionRange").is_some();
+    ensure(
+        support["hierarchicalDocumentSymbolSupport"] == true || !list(symbols).any(is_nested),
+        "DocumentSymbol を受け取れない",
+    )?;
+    list(symbols).try_for_each(|symbol| {
+        check_symbol(symbol, support)?;
+        if is_nested(symbol) {
+            let (whole, name) = (&symbol["range"], &symbol["selectionRange"]);
+            ensure(
+                position(&whole["start"]) <= position(&name["start"])
+                    && position(&name["end"]) <= position(&whole["end"]),
+                "selectionRange が range の外にある",
+            )?;
+        }
+        check_symbols(&symbol["children"], support)
+    })
+}
+
+fn check_symbol(symbol: &Value, support: &Value) -> Checked {
+    let kinds = &support["symbolKind"]["valueSet"];
+    // `valueSet` のない相手は、`File` から `Array` までしか知らない。
+    ensure(
+        kinds.is_array() || symbol["kind"].as_u64().is_some_and(|kind| kind <= 18),
+        "相手の知らない kind",
+    )?;
+    ensure(
+        symbol.get("tags").is_none() || is_supported(support, "tagSupport"),
+        "tags を受け取れない",
+    )?;
+    ensure(
+        !symbol["name"].as_str().unwrap().trim().is_empty(),
+        "名前が空",
+    )
 }
 
 fn check_diagnostic(diagnostic: &Value, document: &Value) -> Checked {

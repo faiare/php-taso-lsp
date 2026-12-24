@@ -4,22 +4,23 @@ use lsp_types::{InlayHint, InlayHintKind};
 use mago_syntax::cst::Program;
 use serde_json::{Value, json};
 
-use super::position::Cursor;
+use super::position::Positions;
 use super::query::Client;
 use crate::hints::{HintKind, hints};
 use crate::index::Index;
 use crate::parse::TextRange;
 
 pub fn answer(program: &Program, index: &Index, client: Client, range: TextRange) -> Value {
-    let mut cursor = Cursor::new(client.encoding, program.source_text);
-    let found = hints(program, index, range).into_iter();
-    let found = found.map(|hint| {
+    let found = hints(program, index, range);
+    let places = found.iter().map(|hint| hint.at).collect();
+    let positions = Positions::new(client.encoding, program.source_text, places);
+    let found = found.into_iter().map(|hint| {
         let (kind, full) = match hint.kind {
             HintKind::Parameter => (InlayHintKind::PARAMETER, None),
             HintKind::Returned { full } => (InlayHintKind::TYPE, full),
         };
         InlayHint {
-            position: cursor.to(hint.at),
+            position: positions.position(hint.at),
             label: hint.label.into(),
             kind: Some(kind),
             text_edits: None,

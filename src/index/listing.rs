@@ -3,6 +3,7 @@
 //! 名前で探す [`super::members`] と同じ順にたどり、同じ名前では近い宣言だけを残す。
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 
 use super::{Class, Constant, FileSummary, Function, Index, Property, Visibility};
@@ -108,8 +109,14 @@ impl Index {
         self.summaries().flat_map(|summary| &summary.constants)
     }
 
+    /// 索引にあるファイルと、その要約。標準の宣言は含まない。
+    pub fn files(&self) -> impl Iterator<Item = (&Path, &FileSummary)> {
+        let files = self.files.iter().flatten();
+        files.map(|(path, summary)| (&**path, &**summary))
+    }
+
     fn summaries(&self) -> impl Iterator<Item = &FileSummary> {
-        let files = self.files.iter().flatten().map(|(_, summary)| &**summary);
+        let files = self.files().map(|(_, summary)| summary);
         files.chain([&self.php.summary])
     }
 

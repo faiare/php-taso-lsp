@@ -288,6 +288,28 @@ impl Index {
         self.narrow_inherited(declared, &inherited)
     }
 
+    /// `class` のメソッド `name` として動く、中身のある宣言と、それを書いたクラス。
+    #[must_use]
+    pub fn implementation<'a>(
+        &'a self,
+        class: &'a Class,
+        name: &str,
+    ) -> Option<(&'a Class, &'a Function)> {
+        let found = self.method_from(class, &class.name, name, &mut HashSet::default())?;
+        if !found.member.r#abstract {
+            return Some((found.owner, found.member));
+        }
+        // トレイトの抽象メソッドは、継承した中身を隠さない。
+        if found.owner.kind != ClassKind::Trait {
+            return None;
+        }
+        self.lineage(class).skip(1).find_map(|(owner, _)| {
+            let mut methods = owner.methods.iter();
+            let method = methods.find(|m| m.is_named(name) && !m.r#abstract && !m.private)?;
+            Some((owner, method))
+        })
+    }
+
     /// ほかのメンバーと同じ順に探し、トレイトの `insteadof` と `as` に従う。
     fn method_from<'a>(
         &'a self,

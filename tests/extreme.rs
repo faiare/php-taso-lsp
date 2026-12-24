@@ -8,14 +8,23 @@ use std::sync::atomic::AtomicBool;
 use mago_allocator::LocalArena;
 use php_taso_lsp::completion::{complete, signature};
 use php_taso_lsp::diagnostics::diagnose;
+use php_taso_lsp::folders::Folders;
 use php_taso_lsp::hints::hints;
 use php_taso_lsp::index::Index;
 use php_taso_lsp::infer::{Observer, Symbol, analyze};
 use php_taso_lsp::parse::{Syntax, TextRange, parse};
 use php_taso_lsp::project::summarize_source;
 use php_taso_lsp::references::{Project, find};
+use php_taso_lsp::symbols::outline::outline;
+use php_taso_lsp::symbols::search::{locate, select};
 use php_taso_lsp::tokens::tokens;
 use php_taso_lsp::types::Type;
+use serde_json::json;
+
+use client::{Client, at, project};
+
+#[allow(dead_code, reason = "一部の項目だけを使う")]
+mod client;
 
 /// サーバーと同じ大きさ（`src/server/mod.rs` の `STACK`）。
 const STACK: usize = 256 << 20;
@@ -72,10 +81,14 @@ fn visit_source(path: &str, source: &str) -> Option<Type> {
 
     let project = Project {
         index: &index,
-        root: Path::new("/"),
+        folders: &Folders::new(["/"]),
         read: &|_| Some(source.as_bytes().to_vec()),
         cancelled: &AtomicBool::new(false),
     };
+    let _ = outline(program);
+    let selected = select(&project, "").unwrap();
+    let selected: Vec<_> = selected.into_iter().map(|(_, declared)| declared).collect();
+    let _ = locate(program, &selected);
     let variable = source.find("$a").unwrap();
     for symbol in [
         Symbol::Class("A".into()),
@@ -316,4 +329,36 @@ fn unfinished_templates_are_read_once() {
             }
         }
     });
+}
+
+/// 実装を探すときの、呼び出しの左の式と、長い継承。
+#[test]
+fn implementations_in_extreme_code_are_answered() {
+    let call = "$a->m()";
+    let mut sources: Vec<String> = ["->b($a)", " . $a", "[1]"]
+        .iter()
+        .map(|link| format!("$a{}; {call};", link.repeat(REPEATED)))
+        .collect();
+    for (opening, closing) in [("f(", ")"), ("[", "]"), ("fn() => ", ""), ("{", "}")] {
+        let (opening, closing) = (opening.repeat(NESTED), closing.repeat(NESTED));
+        sources.push(format!("{opening}{call}{closing};"));
+    }
+    let chain: String = (1..1000)
+        .map(|n| format!("class C{n} extends C{} {{}} ", n - 1))
+        .collect();
+    let root = project("extreme_implementations", &[]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    for source in sources {
+        let text = format!(
+            "<?php interface I {{ function m(); }} class C0 implements I {{ function m() {{}} }} {chain}\nfunction f(I $a) {{ {source} }}"
+        );
+        client.did_open(&path, &text);
+        let line = text.lines().nth(1).unwrap();
+        // 深すぎる所は読まないので、答えの中身は問わない。
+        let column = line.rfind("m()").unwrap();
+        client.request("textDocument/implementation", &at(&path, 1, column));
+        let found = client.request("textDocument/implementation", &at(&path, 0, 29));
+        assert_eq!(found.as_array().unwrap().len(), 1);
+    }
 }

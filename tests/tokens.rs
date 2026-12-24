@@ -250,6 +250,26 @@ fn another_attribute_named_deprecated_marks_nothing() {
     );
 }
 
+/// 中身のないメソッドは、`abstract` と書けないインターフェースのものも抽象。
+#[test]
+fn methods_without_a_body_are_abstract() {
+    check(
+        "interface I { function f(); }
+abstract class A implements I { abstract static function g(); function h() { $this->f(); $this->h(); self::g(); } }",
+        &[
+            "I Interface declaration",
+            "f Method declaration abstract",
+            "A Class declaration abstract",
+            "I Interface",
+            "g Method declaration static abstract",
+            "h Method declaration",
+            "f Method abstract",
+            "h Method",
+            "g Method static abstract",
+        ],
+    );
+}
+
 /// 標準の関数の非推奨は、埋め込んだデータから分かる。
 #[test]
 fn deprecated_functions_of_php_are_marked() {

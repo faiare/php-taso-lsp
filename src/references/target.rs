@@ -353,8 +353,12 @@ pub(crate) fn short(name: &str) -> &str {
 
 /// クラスの外の定数の、名前だけの範囲。`define` では、索引にあるのは引用符を含む文字列の範囲。
 pub(crate) fn constant_name(constant: &Constant) -> TextRange {
-    let length = short(&constant.name).len();
-    let range = constant.range;
+    name_of_constant(&constant.name, constant.range)
+}
+
+/// [`constant_name`] と同じ。`range` は、索引に入れる範囲。
+pub(crate) fn name_of_constant(name: &str, range: TextRange) -> TextRange {
+    let length = short(name).len();
     if (range.end - range.start) as usize == length {
         return range;
     }

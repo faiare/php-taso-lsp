@@ -1,13 +1,13 @@
 //! 色分けへの答え。名前は [`crate::tokens`] が見つける。
 
 use lsp_types::{
-    SemanticToken, SemanticTokens, SemanticTokensFullOptions, SemanticTokensLegend,
+    Range, SemanticToken, SemanticTokens, SemanticTokensFullOptions, SemanticTokensLegend,
     SemanticTokensOptions, SemanticTokensServerCapabilities, WorkDoneProgressOptions,
 };
 use mago_syntax::cst::Program;
 use serde_json::{Value, json};
 
-use super::position::Cursor;
+use super::position::Positions;
 use super::query::{Client, includes};
 use crate::index::Index;
 use crate::parse::TextRange;
@@ -109,21 +109,24 @@ pub fn answer(program: &Program, index: &Index, client: Client, range: Option<Te
     let Some(legend) = client.legend else {
         return Value::Null;
     };
-    let mut cursor = Cursor::new(client.encoding, program.source_text);
+    let mut found = tokens(program, index);
+    if let Some(asked) = range {
+        found.retain(|token| asked.start < token.range.end && token.range.start < asked.end);
+    }
+    let ends = found.iter();
+    let ends = ends.flat_map(|token| [token.range.start, token.range.end]);
+    let positions = Positions::new(client.encoding, program.source_text, ends.collect());
     let mut line = 0;
     let mut start = 0;
     let mut data = Vec::new();
-    for token in tokens(program, index) {
-        let is_outside =
-            |asked: TextRange| token.range.end <= asked.start || asked.end <= token.range.start;
-        if range.is_some_and(is_outside) {
-            continue;
-        }
+    for token in found {
         let Some(kind) = legend.kind(token.kind) else {
             continue;
         };
-        let from = cursor.to(token.range.start);
-        let to = cursor.to(token.range.end);
+        let Range {
+            start: from,
+            end: to,
+        } = positions.range(token.range);
         if from.line > line {
             start = 0;
         }

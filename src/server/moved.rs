@@ -7,7 +7,6 @@ use lsp_server::ResponseError;
 use lsp_types::{
     FileOperationFilter, FileOperationPattern, FileOperationPatternKind,
     FileOperationRegistrationOptions, FileRename, WorkspaceFileOperationsServerCapabilities,
-    WorkspaceServerCapabilities,
 };
 use serde_json::json;
 
@@ -19,7 +18,7 @@ use crate::references::Stopped;
 use crate::rename::{Moved, moved};
 
 /// 尋ねてほしいもの。PHP のファイルと、中にそれがあるかもしれないディレクトリ。
-pub fn capabilities() -> WorkspaceServerCapabilities {
+pub fn capabilities() -> WorkspaceFileOperationsServerCapabilities {
     let filter = |glob: &str, matches| FileOperationFilter {
         scheme: Some("file".into()),
         pattern: FileOperationPattern {
@@ -32,12 +31,9 @@ pub fn capabilities() -> WorkspaceServerCapabilities {
         filter("**/*.php", FileOperationPatternKind::File),
         filter("**", FileOperationPatternKind::Folder),
     ];
-    WorkspaceServerCapabilities {
-        workspace_folders: None,
-        file_operations: Some(WorkspaceFileOperationsServerCapabilities {
-            will_rename: Some(FileOperationRegistrationOptions { filters }),
-            ..WorkspaceFileOperationsServerCapabilities::default()
-        }),
+    WorkspaceFileOperationsServerCapabilities {
+        will_rename: Some(FileOperationRegistrationOptions { filters }),
+        ..WorkspaceFileOperationsServerCapabilities::default()
     }
 }
 

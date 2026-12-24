@@ -14,8 +14,8 @@ use crate::parse::parse;
 
 /// ファイル `path` の誤りすべて。調べないファイルでは空。
 pub fn report(snapshot: &Snapshot, path: &Path, client: Client) -> Value {
-    let root = snapshot.root.as_deref();
-    if !is_checked(root, path) || php_files::contains(path) {
+    let folder = snapshot.folders.split(path).map(|(folder, _)| folder);
+    if !is_checked(folder, path) || php_files::contains(path) {
         return full(&[]);
     }
     let Some(source) = snapshot.source(path) else {
@@ -24,7 +24,10 @@ pub fn report(snapshot: &Snapshot, path: &Path, client: Client) -> Value {
     let arena = LocalArena::new();
     let program = parse(&arena, &source);
     let read = |path: &Path| snapshot.source(path).map(Cow::into_owned);
-    let knows_every_name = || root.is_some_and(|root| is_complete(root, path));
+    let knows_every_name = || {
+        let mut folders = snapshot.folders.iter();
+        folders.any(|folder| is_complete(folder, path))
+    };
     let found = diagnose(program, path, &snapshot.index, &read, &knows_every_name);
     let found = found.into_iter().map(|diagnostic| {
         let (severity, code) = described(diagnostic.kind);

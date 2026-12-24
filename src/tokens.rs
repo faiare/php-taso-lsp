@@ -7,8 +7,8 @@ use std::ops::BitOr;
 
 use foldhash::{HashMap, HashSet, HashSetExt};
 use mago_syntax::cst::{
-    Expression, FunctionLikeParameterList, Identifier, Modifier, Node, Program, PropertyItem,
-    Sequence, Variable,
+    Expression, FunctionLikeParameterList, Identifier, MethodBody, Modifier, Node, Program,
+    PropertyItem, Sequence, Variable,
 };
 
 use crate::index::{ClassKind, FileSummary, Index, summarize};
@@ -277,7 +277,10 @@ impl<'a> Collector<'a> {
             }
             Node::Method(method) => {
                 let range = TextRange::of(&method.name);
-                self.declare(range, TokenKind::Method, written(&method.modifiers));
+                // インターフェースのメソッドは、`abstract` と書かなくても抽象。
+                let r#abstract = matches!(method.body, MethodBody::Abstract(_));
+                let modifiers = written(&method.modifiers) | Modifiers::ABSTRACT.when(r#abstract);
+                self.declare(range, TokenKind::Method, modifiers);
                 return self.function(node, Some(&method.parameter_list), HashSet::new());
             }
             Node::PropertyHook(hook) => {
@@ -467,8 +470,12 @@ fn described(index: &Index, symbol: &Symbol) -> Option<(TokenKind, Modifiers)> {
         }
         Symbol::Method { class, name } => {
             let method = index.method(class, name)?.member;
+            // `cases` などの中身は、PHP が列挙型ごとに作る。
+            let is_given = ["UnitEnum", "BackedEnum"]
+                .iter()
+                .any(|given| class.eq_ignore_ascii_case(given));
             let modifiers = Modifiers::STATIC.when(method.r#static)
-                | Modifiers::ABSTRACT.when(method.r#abstract)
+                | Modifiers::ABSTRACT.when(method.r#abstract && !is_given)
                 | deprecated(method.deprecated)
                 | library(is_builtin(class));
             (TokenKind::Method, modifiers)

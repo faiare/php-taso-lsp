@@ -21,21 +21,23 @@ pub(crate) struct Named<'a> {
 }
 
 impl Autoload {
-    /// `root` に置いた `composer.json` の内容を読む。壊れていれば、対応がないものとする。
-    pub(crate) fn read(root: &Path, json: &[u8]) -> Self {
-        let json: Value = serde_json::from_slice(json).unwrap_or_default();
+    /// 作業フォルダーと、そこに置いた `composer.json` の内容を読む。壊れていれば、対応がないものとする。
+    pub(crate) fn read<'a>(composers: impl IntoIterator<Item = (&'a Path, Vec<u8>)>) -> Self {
         let mut roots = Vec::new();
-        for section in ["autoload", "autoload-dev"] {
-            let Some(prefixes) = json[section]["psr-4"].as_object() else {
-                continue;
-            };
-            for (prefix, directories) in prefixes {
-                let directories = match directories {
-                    Value::Array(directories) => directories.as_slice(),
-                    directory => std::slice::from_ref(directory),
+        for (folder, json) in composers {
+            let json: Value = serde_json::from_slice(&json).unwrap_or_default();
+            for section in ["autoload", "autoload-dev"] {
+                let Some(prefixes) = json[section]["psr-4"].as_object() else {
+                    continue;
                 };
-                let directories = directories.iter().filter_map(Value::as_str);
-                roots.extend(directories.map(|d| (prefix.clone(), root.join(d))));
+                for (prefix, directories) in prefixes {
+                    let directories = match directories {
+                        Value::Array(directories) => directories.as_slice(),
+                        directory => std::slice::from_ref(directory),
+                    };
+                    let directories = directories.iter().filter_map(Value::as_str);
+                    roots.extend(directories.map(|d| (prefix.clone(), folder.join(d))));
+                }
             }
         }
         // 内側のディレクトリほど、同じディレクトリでは前置きが長いほど、確かな対応とする。
@@ -82,7 +84,11 @@ mod tests {
             "autoload": {"psr-4": {"App\\": "app/", "App\\Core\\": ["./app/Core", "core/"], "": "src"}},
             "autoload-dev": {"psr-4": {"Tests\\": "app/tests/"}}
         }"#;
-        let autoload = Autoload::read(Path::new("/p"), json);
+        let other = br#"{"autoload": {"psr-4": {"App\\": "app/"}}}"#;
+        let autoload = Autoload::read([
+            (Path::new("/p"), json.to_vec()),
+            (Path::new("/q"), other.to_vec()),
+        ]);
         let names = |path: &str| -> Vec<String> {
             let names = autoload.names(Path::new(path)).into_iter();
             names.map(|named| named.class).collect()
@@ -92,6 +98,8 @@ mod tests {
         assert_eq!(names("/p/core/A.php"), ["App\\Core\\A"]);
         assert_eq!(names("/p/app/tests/A.php"), ["Tests\\A", "App\\tests\\A"]);
         assert_eq!(names("/p/src/Foo.php"), ["Foo"]);
+        assert_eq!(names("/q/app/Foo.php"), ["App\\Foo"]);
+        assert_eq!(names("/q/src/Foo.php"), [""; 0]);
         assert_eq!(names("/p/lib/Foo.php"), [""; 0]);
         assert_eq!(names("/p/app/Foo.txt"), [""; 0]);
         assert_eq!(names("/p/application/Foo.php"), [""; 0]);
@@ -100,7 +108,7 @@ mod tests {
     #[test]
     fn broken_files_have_no_names() {
         for json in ["", "{", "[]", r#"{"autoload": {"psr-4": 1}}"#] {
-            let autoload = Autoload::read(Path::new("/p"), json.as_bytes());
+            let autoload = Autoload::read([(Path::new("/p"), json.as_bytes().to_vec())]);
             assert_eq!(autoload.names(Path::new("/p/a.php")), []);
         }
     }

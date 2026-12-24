@@ -41,11 +41,18 @@ impl<'a> Writer<'a> {
         Some(self.client.encoding.range(source, place.range))
     }
 
-    /// 作業フォルダーからのパス。
+    /// 作業フォルダーからのパス。複数あれば、フォルダーの名前から書く。
     pub fn relative(&self, path: &Path) -> String {
-        let root = self.snapshot.root.as_deref();
-        let inner = root.and_then(|root| path.strip_prefix(root).ok());
-        inner.unwrap_or(path).display().to_string()
+        let folders = &self.snapshot.folders;
+        let is_only = folders.iter().nth(1).is_none();
+        let shown = folders.split(path).and_then(|(folder, inner)| {
+            if is_only {
+                Some(inner)
+            } else {
+                path.strip_prefix(folder.parent()?).ok()
+            }
+        });
+        uri::readable(&shown.unwrap_or(path).to_string_lossy())
     }
 
     /// 指すものが分からないので変えなかった、`maybe` を知らせる文。
