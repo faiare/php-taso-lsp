@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use lsp_server::ResponseError;
 use lsp_types::{
-    DiagnosticTag, Hover, HoverContents, Location, LocationLink, MarkupContent, MarkupKind,
-    Position, Uri,
+    DiagnosticTag, FormattingOptions, Hover, HoverContents, Location, LocationLink, MarkupContent,
+    MarkupKind, Position, Range, Uri,
 };
 use mago_allocator::LocalArena;
 use mago_syntax::cst::Program;
@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use super::pointed::{Pointed, declarations, documented_members};
 use super::position::Encoding;
 use super::search::Search;
-use super::{completion, diagnostics, documentation, moved, php_files, symbols, uri};
+use super::{completion, diagnostics, documentation, formatting, moved, php_files, symbols, uri};
 use crate::folders::Folders;
 use crate::index::{ClassKind, Found, Function, Index, summarize};
 use crate::infer::Symbol;
@@ -196,6 +196,8 @@ pub enum Kind {
     Outline,
     /// 名前に合う、プロジェクト全体の宣言。ファイルと位置は使わない。
     Symbols(String),
+    /// 整形する範囲（なければ全体）と、書き方。位置は使わない。
+    Format(Option<Range>, FormattingOptions),
 }
 
 impl Kind {
@@ -262,6 +264,10 @@ impl Query {
         if matches!(self.kind, Kind::Outline) {
             return Some(Ok(symbols::document(snapshot, &self.path, client).into()));
         }
+        if let Kind::Format(range, options) = &self.kind {
+            let edits = formatting::edits(snapshot, &self.path, *range, options, client);
+            return Some(Ok(edits.into()));
+        }
         if let Kind::Symbols(query) = &self.kind {
             let found = symbols::search(snapshot, client, &read, cancelled, query)?;
             return Some(Ok(found.into()));
@@ -317,7 +323,8 @@ impl Query {
             | Kind::Resolve(_)
             | Kind::WillRename(_)
             | Kind::Outline
-            | Kind::Symbols(_) => Value::Null,
+            | Kind::Symbols(_)
+            | Kind::Format(..) => Value::Null,
         };
         Some(Ok(value.into()))
     }

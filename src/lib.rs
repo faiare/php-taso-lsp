@@ -8,6 +8,7 @@ pub mod diagnostics;
 pub mod docblock;
 pub mod documented;
 pub mod folders;
+pub mod formatting;
 mod framework;
 mod header;
 pub mod hint;

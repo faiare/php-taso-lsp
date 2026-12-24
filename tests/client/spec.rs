@@ -413,6 +413,18 @@ fn check_use(method: &str, params: &Value, result: &Value, capabilities: &Value)
                 check_symbol(symbol, support)
             })
         }
+        "textDocument/formatting" | "textDocument/rangeFormatting" => {
+            check_apart(&list(result).collect::<Vec<_>>())?;
+            // 仕様は範囲の外の編集を禁じないが、頼まれていない所は変えない。
+            let within = |edit: &Value| match params.get("range") {
+                Some(asked) => {
+                    position(&asked["start"]) <= position(&edit["range"]["start"])
+                        && position(&edit["range"]["end"]) <= position(&asked["end"])
+                }
+                None => true,
+            };
+            ensure(list(result).all(within), "頼まれた範囲の外を変えた")
+        }
         "textDocument/rename" | "workspace/willRenameFiles" => {
             check_edit(result, at_path(capabilities, "workspace.workspaceEdit"))
         }

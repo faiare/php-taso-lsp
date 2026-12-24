@@ -7,6 +7,7 @@ mod completion;
 mod diagnostics;
 mod documentation;
 mod folders;
+mod formatting;
 mod implementation;
 mod moved;
 mod php_files;
@@ -36,10 +37,10 @@ use lsp_types::notification::{
 };
 use lsp_types::request::{
     Completion, DocumentDiagnosticRequest, DocumentHighlightRequest, DocumentSymbolRequest,
-    GotoDefinition, GotoImplementation, HoverRequest, Initialize, PrepareRenameRequest, References,
-    RegisterCapability, Rename, Request as _, ResolveCompletionItem, Shutdown,
-    SignatureHelpRequest, WillRenameFiles, WorkDoneProgressCreate, WorkspaceDiagnosticRefresh,
-    WorkspaceSymbolRequest,
+    Formatting, GotoDefinition, GotoImplementation, HoverRequest, Initialize, PrepareRenameRequest,
+    RangeFormatting, References, RegisterCapability, Rename, Request as _, ResolveCompletionItem,
+    Shutdown, SignatureHelpRequest, WillRenameFiles, WorkDoneProgressCreate,
+    WorkspaceDiagnosticRefresh, WorkspaceSymbolRequest,
 };
 use lsp_types::{
     CompletionOptions, DiagnosticOptions, DiagnosticServerCapabilities,
@@ -341,6 +342,8 @@ impl Server {
                 references_provider: Some(OneOf::Left(true)),
                 document_highlight_provider: Some(OneOf::Left(true)),
                 document_symbol_provider: Some(OneOf::Left(true)),
+                document_formatting_provider: Some(OneOf::Left(true)),
+                document_range_formatting_provider: Some(OneOf::Left(true)),
                 workspace_symbol_provider: Some(OneOf::Left(true)),
                 // 相手が使わないなら、`prepareRename` のことは書けない。
                 rename_provider: Some(if self.client.prepares_rename {
@@ -470,6 +473,14 @@ impl Server {
                     (Kind::Outline, at)
                 })
             }
+            Formatting::METHOD => params::<Formatting>(request.params).map(|params| {
+                let at = TextDocumentPositionParams::new(params.text_document, Position::default());
+                (Kind::Format(None, params.options), at)
+            }),
+            RangeFormatting::METHOD => params::<RangeFormatting>(request.params).map(|params| {
+                let at = TextDocumentPositionParams::new(params.text_document, Position::default());
+                (Kind::Format(Some(params.range), params.options), at)
+            }),
             WorkspaceSymbolRequest::METHOD => {
                 match params::<WorkspaceSymbolRequest>(request.params) {
                     Ok(params) => {

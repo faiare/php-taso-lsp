@@ -209,6 +209,19 @@ fn the_checker_accepts_samples_and_rejects_mistakes() {
             json!({}),
             json!([{"name": "a", "kind": 5, "location": {"uri": "file:///a"}}]),
         ),
+        (
+            "textDocument/formatting",
+            json!({}),
+            json!([
+                {"range": range(0, 2), "newText": ""},
+                {"range": range(1, 3), "newText": ""},
+            ]),
+        ),
+        (
+            "textDocument/rangeFormatting",
+            json!({"range": range(1, 2)}),
+            json!([{"range": range(0, 2), "newText": ""}]),
+        ),
     ] {
         let response = json!({"id": 1, "result": result});
         let checked = spec::check_response(method, &params, &response, &nothing);
@@ -302,9 +315,11 @@ fn announced_requests_are_answered_and_others_are_refused() {
         "textDocument/diagnostic",
         "textDocument/documentHighlight",
         "textDocument/documentSymbol",
+        "textDocument/formatting",
         "textDocument/hover",
         "textDocument/implementation",
         "textDocument/prepareRename",
+        "textDocument/rangeFormatting",
         "textDocument/references",
         "textDocument/rename",
         "textDocument/signatureHelp",

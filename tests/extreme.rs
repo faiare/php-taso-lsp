@@ -9,6 +9,7 @@ use mago_allocator::LocalArena;
 use php_taso_lsp::completion::{complete, signature};
 use php_taso_lsp::diagnostics::diagnose;
 use php_taso_lsp::folders::Folders;
+use php_taso_lsp::formatting::{Options, Style, format};
 use php_taso_lsp::index::Index;
 use php_taso_lsp::infer::{Observer, Symbol, analyze};
 use php_taso_lsp::parse::{Syntax, TextRange, parse};
@@ -82,6 +83,14 @@ fn visit_source(path: &str, source: &str) -> Option<Type> {
         cancelled: &AtomicBool::new(false),
     };
     let _ = outline(program);
+    for range in [None, Some(TextRange::at(1, source.len() - 1))] {
+        let options = Options {
+            style: Style::Pint,
+            tab_width: 4,
+            uses_tabs: false,
+        };
+        let _ = format(source, range, options);
+    }
     let selected = select(&project, "").unwrap();
     let selected: Vec<_> = selected.into_iter().map(|(_, declared)| declared).collect();
     let _ = locate(program, &selected);
@@ -322,6 +331,48 @@ fn unfinished_templates_are_read_once() {
                 let source = [part, line].concat().repeat(REPEATED / 2);
                 visit_source("/a.blade.php", &format!("{{{{ $a }}}} {source}"));
                 write_source(Syntax::of(Path::new("/a.blade.php")), &source);
+            }
+        }
+    });
+}
+
+/// 構文の誤りがないので、整形まで進む。
+#[test]
+fn formatting_extreme_but_valid_code_does_not_overflow() {
+    with_stack(|| {
+        let mut statements = Vec::new();
+        for (opening, innermost, closing) in [
+            ("(", "1", ")"),
+            ("[", "1", "]"),
+            ("f(", "1", ")"),
+            ("fn() => ", "1", ""),
+            ("if ($a) { ", "g();", " }"),
+        ] {
+            for depth in [50, 100] {
+                let (opening, closing) = (opening.repeat(depth), closing.repeat(depth));
+                statements.push(format!("{opening}{innermost}{closing}"));
+            }
+        }
+        for link in ["->b($a)", " . $a"] {
+            statements.push(format!("$a{}", link.repeat(900)));
+        }
+        for mut statement in statements {
+            if !statement.ends_with('}') {
+                statement.push(';');
+            }
+            let source = format!("<?php\n\n{statement}\n");
+            let arena = LocalArena::new();
+            let program = parse(&arena, source.as_bytes());
+            assert!(!program.has_errors(), "{source:.80}");
+            for style in [Style::Per, Style::Pint] {
+                let options = Options {
+                    style,
+                    tab_width: 4,
+                    uses_tabs: false,
+                };
+                for range in [None, Some(TextRange::at(7, source.len() - 7))] {
+                    let _ = format(&source, range, options);
+                }
             }
         }
     });
