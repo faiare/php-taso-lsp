@@ -93,7 +93,7 @@ fn a_block_that_touches_text_stays_there() {
     // 繰り返しの中身どうしの間にも、空白を足さない。
     check(
         "<p>Tags: @foreach($tags as $tag)<b>{{ $tag }}</b>@endforeach</p>",
-        "<p>\n    Tags:\n    @foreach ($tags as $tag)<b>{{ $tag }}</b>@endforeach\n</p>\n",
+        "<p>Tags: @foreach ($tags as $tag)<b>{{ $tag }}</b>@endforeach</p>\n",
     );
     check(
         "<div>@foreach($all as $one)<p>{{ $one }}</p>@endforeach</div>",
