@@ -55,7 +55,7 @@ fn ends_in_php(node: &Node) -> bool {
 
 /// `at` の前の空白が、後ろ（[`Side::Start`]）か前（[`Side::End`]）のものとまとまって、表示されないか。
 fn is_free_beside(children: &Children, at: usize, side: Side, edges: Edges) -> bool {
-    match (children.covers[at][side as usize], side) {
+    match (children.cover(at, side), side) {
         (Cover::Free, _) => true,
         (Cover::Visible, _) => false,
         // 後ろの端の外側は、始まりの側。

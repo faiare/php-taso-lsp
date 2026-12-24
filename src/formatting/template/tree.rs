@@ -18,6 +18,8 @@ pub enum Gap {
 pub struct Child<'a> {
     pub gap: Gap,
     pub node: Node<'a>,
+    /// 前の空白が、後ろの側と前の側のものとまとまるか。
+    pub covers: [Cover; 2],
 }
 
 #[derive(Debug)]
@@ -25,8 +27,8 @@ pub struct Children<'a> {
     pub nodes: Vec<Child<'a>>,
     /// 最後の節の後ろ。空なら、中のすべて。
     pub end: Gap,
-    /// 節の前（最後は、最後の節の後ろ）ごとの、後ろの側と前の側。
-    pub covers: Vec<[Cover; 2]>,
+    /// 最後の節の後ろの空白が、後ろの側と前の側のものとまとまるか。
+    pub end_covers: [Cover; 2],
 }
 
 #[derive(Debug)]

@@ -22,9 +22,18 @@ pub enum Cover {
     Edge,
 }
 
+impl<'a> Child<'a> {
+    pub fn new(gap: Gap, node: Node<'a>) -> Self {
+        Self {
+            gap,
+            node,
+            covers: [Cover::Edge; 2],
+        }
+    }
+}
+
 impl<'a> Children<'a> {
-    pub fn new(nodes: Vec<Child<'a>>, end: Gap) -> Self {
-        let mut covers = vec![[Cover::Edge; 2]; nodes.len() + 1];
+    pub fn new(mut nodes: Vec<Child<'a>>, end: Gap) -> Self {
         // 何も出さないことのあるものは、その向こうにも空白があれば、前後の空白が 1 つにまとまる。
         let cover =
             |node: &Node, side, gap: Gap, beyond| match (may_vanish(node), touches(node, side)) {
@@ -33,17 +42,31 @@ impl<'a> Children<'a> {
                 (true, false) if gap >= Gap::Space => Cover::Free,
                 (true, false) => beyond,
             };
-        for (at, child) in nodes.iter().enumerate() {
-            let [_, beyond] = covers[at];
-            covers[at + 1][Side::End as usize] = cover(&child.node, Side::End, child.gap, beyond);
+        let mut before = Cover::Edge;
+        for child in &mut nodes {
+            child.covers[Side::End as usize] = before;
+            before = cover(&child.node, Side::End, child.gap, before);
         }
-        let mut gap = end;
-        for (at, child) in nodes.iter().enumerate().rev() {
-            let [beyond, _] = covers[at + 1];
-            covers[at][Side::Start as usize] = cover(&child.node, Side::Start, gap, beyond);
+        let (mut after, mut gap) = (Cover::Edge, end);
+        for child in nodes.iter_mut().rev() {
+            after = cover(&child.node, Side::Start, gap, after);
+            child.covers[Side::Start as usize] = after;
             gap = child.gap;
         }
-        Self { nodes, end, covers }
+        Self {
+            nodes,
+            end,
+            end_covers: [Cover::Edge, before],
+        }
+    }
+
+    /// `at` の節の前（節の数と同じなら、最後の節の後ろ）の空白が、`side` の側のものとまとまるか。
+    pub fn cover(&self, at: usize, side: Side) -> Cover {
+        let covers = self
+            .nodes
+            .get(at)
+            .map_or(self.end_covers, |child| child.covers);
+        covers[side as usize]
     }
 }
 

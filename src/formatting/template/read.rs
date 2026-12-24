@@ -57,10 +57,10 @@ impl<'a> Open<'a> {
         let children = Children::new(nodes.split_off(self.outside), gap);
         let content = Content::Children { children, close };
         let tag = self.tag;
-        nodes.push(Child {
-            gap: self.gap,
-            node: Node::Element(Element { tag, content }),
-        });
+        nodes.push(Child::new(
+            self.gap,
+            Node::Element(Element { tag, content }),
+        ));
     }
 }
 
@@ -90,10 +90,7 @@ impl<'a> Builder<'a> {
                 Piece::Control(head, _) => match self.pairs.marks(at) {
                     Some(marks) => {
                         let (block, next) = self.block(head, at, &marks, depth + 1)?;
-                        nodes.push(Child {
-                            gap,
-                            node: Node::Block(block),
-                        });
+                        nodes.push(Child::new(gap, Node::Block(block)));
                         at = next;
                         continue;
                     }
@@ -133,7 +130,7 @@ impl<'a> Builder<'a> {
                     }
                 }
             };
-            nodes.push(Child { gap, node });
+            nodes.push(Child::new(gap, node));
             at += 1;
         }
         Some(Children::new(nodes, last))

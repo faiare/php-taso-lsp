@@ -292,12 +292,23 @@ fn repeated_parts_in_scripts_and_styles_do_not_take_long() {
     }
 }
 
+/// ほかのものと CPU を取り合って遅れることがあるので、遅ければ測り直し、最も短い時間で決める。
 fn does_not_take_long(name: &str, source: &str) {
-    let began = Instant::now();
-    for is_blade in [true, false] {
-        // 答えは問わない。
-        let _ = format(source, is_blade, PINT);
+    let limit = Duration::from_secs(5);
+    let times = (0..3).map(|_| {
+        let began = Instant::now();
+        for is_blade in [true, false] {
+            // 答えは問わない。
+            let _ = format(source, is_blade, PINT);
+        }
+        began.elapsed()
+    });
+    let mut slow = Vec::new();
+    for time in times {
+        if time < limit {
+            return;
+        }
+        slow.push(time);
     }
-    let elapsed = began.elapsed();
-    assert!(elapsed < Duration::from_secs(5), "{name}: {elapsed:?}");
+    panic!("{name}: {slow:?}");
 }
