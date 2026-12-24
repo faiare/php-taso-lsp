@@ -11,6 +11,8 @@ enum Step<'a> {
     Text(Cow<'a, str>),
     /// 改行を含んでもよい。2 行目からは字下げしない。
     Verbatim(Cow<'a, str>),
+    /// 改行で終わっても、後ろを字下げしない [`Self::Verbatim`]。
+    Literal(&'a str),
     /// 囲むまとまりを折るときだけ改行し、折らないときは空白（`true`）か何もなし。
     Line(bool),
     /// 次の区切りまでが収まらないときだけ改行し、収まれば空白。
@@ -30,6 +32,7 @@ pub struct Layout<'a> {
     steps: Vec<Step<'a>>,
     /// 閉じていないまとまりの、始まりの位置。
     open: Vec<usize>,
+    tab_width: usize,
 }
 
 /// 字下げと幅。
@@ -41,6 +44,18 @@ pub struct Shape {
 }
 
 impl<'a> Layout<'a> {
+    pub fn new(tab_width: usize) -> Self {
+        Self {
+            tab_width,
+            ..Self::default()
+        }
+    }
+
+    /// 1 段の桁。
+    pub fn tab_width(&self) -> usize {
+        self.tab_width
+    }
+
     /// 改行を含まない文字列。
     pub fn text(&mut self, text: impl Into<Cow<'a, str>>) {
         self.steps.push(Step::Text(text.into()));
@@ -58,6 +73,14 @@ impl<'a> Layout<'a> {
     /// 囲むまとまりを折らない [`Self::verbatim`]。
     pub fn hugged(&mut self, text: impl Into<Cow<'a, str>>) {
         self.steps.push(Step::Verbatim(text.into()));
+    }
+
+    /// 前後も含めて、空白を足してはならない文字列。改行があれば、囲むまとまりを折る。
+    pub fn literal(&mut self, text: &'a str) {
+        if text.contains('\n') {
+            self.break_open();
+        }
+        self.steps.push(Step::Literal(text));
     }
 
     /// 折るときは改行、折らないときは空白。
@@ -117,6 +140,7 @@ impl<'a> Layout<'a> {
             text: String::with_capacity(capacity),
             column: 0,
             indent: 0,
+            is_literal: false,
             shape,
         };
         // 開いているまとまりを折るか。
@@ -125,6 +149,10 @@ impl<'a> Layout<'a> {
             let is_broken = broken.last().copied().unwrap_or(true);
             match step {
                 Step::Text(text) | Step::Verbatim(text) => output.write(text),
+                Step::Literal(text) => {
+                    output.write(text);
+                    output.is_literal = text.ends_with('\n');
+                }
                 Step::Line(_) if is_broken => output.newline(false),
                 Step::Line(true) => output.write(" "),
                 Step::Line(false) => {}
@@ -153,6 +181,10 @@ impl<'a> Layout<'a> {
         let mut depth = 0_usize;
         for step in &self.steps[from..] {
             let used = match step {
+                Step::Literal(text) => match text.split_once('\n') {
+                    Some((first, _)) => return width(first) <= left,
+                    None => width(text),
+                },
                 Step::Text(text) => width(text),
                 Step::Verbatim(text) => match text.split_once('\n') {
                     Some((first, _)) => return width(first) <= left,
@@ -197,6 +229,8 @@ struct Output {
     text: String,
     column: usize,
     indent: usize,
+    /// 書いた改行の後ろを、字下げしない。
+    is_literal: bool,
     shape: Shape,
 }
 
@@ -211,7 +245,7 @@ impl Output {
     }
 
     fn is_at_start(&self) -> bool {
-        self.column == 0 && (self.text.is_empty() || self.text.ends_with('\n'))
+        !self.is_literal && self.column == 0 && (self.text.is_empty() || self.text.ends_with('\n'))
     }
 
     fn write(&mut self, text: &str) {
@@ -228,6 +262,7 @@ impl Output {
             self.text.extend(std::iter::repeat_n(unit, count));
             self.column = self.indent * self.shape.tab_width;
         }
+        self.is_literal = false;
         self.text.push_str(text);
         match text.rsplit_once('\n') {
             Some((_, last)) => self.column = width(last),
@@ -239,6 +274,7 @@ impl Output {
         if self.text.is_empty() {
             return;
         }
+        self.is_literal = false;
         self.text.push('\n');
         if is_blank {
             self.text.push('\n');

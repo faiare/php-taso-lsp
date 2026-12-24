@@ -3,6 +3,9 @@
 //! Pint の例のうち、通るものを `template/<分類>.txt` に並べてあり、後退すると失敗する。`UPDATE_PASSING=1` で
 //! 書き直す。違いは、`SHOW_FAILURES=<名前の一部>` と `-- --nocapture` で見る。
 
+#[path = "template/attributes.rs"]
+mod attributes;
+
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

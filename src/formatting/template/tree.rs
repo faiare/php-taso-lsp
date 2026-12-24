@@ -120,11 +120,23 @@ pub enum Attribute<'a> {
     Php(Island<'a>),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct Value<'a> {
     /// 囲む引用符。
     pub quote: Option<char>,
-    pub text: &'a str,
+    /// 書かれた順の中身。空の値では空。
+    pub parts: Vec<Part<'a>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Part<'a> {
+    /// そのまま出力される文字。引数のないディレクティブ（`@endif` など）も含む。
+    Text(&'a str),
+    Echo(Echo<'a>),
+    /// 引数のあるディレクティブ。
+    Directive(Directive<'a>),
+    /// `{{-- … --}}`・`@{{ … }}`・`<?php … ?>`。
+    Other(&'a str),
 }
 
 #[derive(Debug)]
