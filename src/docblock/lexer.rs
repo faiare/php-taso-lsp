@@ -48,9 +48,17 @@ impl<'a> Lexer<'a> {
         let Some(first) = rest.chars().next() else {
             return (Token::End, 0);
         };
-        let span = |accepts: fn(char) -> bool| rest.find(|c| !accepts(c)).unwrap_or(rest.len());
+        // 索引作りで最も多く通るので、文字に直さずにバイトで比べる。ASCII でないバイトはどれも名前に
+        // 入るので、文字の途中では切れない。
+        let after = |start: usize, accepts: fn(u8) -> bool| {
+            let mut bytes = rest.bytes().skip(start);
+            bytes
+                .position(|byte| !accepts(byte))
+                .map_or(rest.len(), |length| start + length)
+        };
+        let span = |accepts| after(0, accepts);
         match first {
-            ' ' | '\t' => (Token::Space, span(|c| matches!(c, ' ' | '\t'))),
+            ' ' | '\t' => (Token::Space, span(|byte| matches!(byte, b' ' | b'\t'))),
             '\r' | '\n' => {
                 let line = rest.trim_start();
                 (
@@ -58,9 +66,9 @@ impl<'a> Lexer<'a> {
                     rest.len() - line.trim_start_matches('*').len(),
                 )
             }
-            '$' => match rest[1..].find(|c| !is_word(c)).unwrap_or(rest.len() - 1) {
-                0 => (Token::Symbol('$'), 1),
-                length => (Token::Variable(&rest[..=length]), length + 1),
+            '$' => match after(1, is_word_byte) {
+                1 => (Token::Symbol('$'), 1),
+                length => (Token::Variable(&rest[..length]), length),
             },
             '0'..='9' => number(rest, 0),
             '-' if rest[1..].starts_with(|c: char| c.is_ascii_digit()) => number(rest, 1),
@@ -103,6 +111,11 @@ pub(super) fn is_word(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii()
 }
 
-fn is_label(c: char) -> bool {
-    is_word(c) || matches!(c, '-' | '\\' | '*')
+/// [`is_word`] の文字の、UTF-8 のバイトか。
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || !byte.is_ascii()
+}
+
+fn is_label(byte: u8) -> bool {
+    is_word_byte(byte) || matches!(byte, b'-' | b'\\' | b'*')
 }

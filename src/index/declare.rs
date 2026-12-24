@@ -55,7 +55,40 @@ pub fn summarize(program: &Program) -> FileSummary {
     if may_render && let Some(renderer) = views::collect(program) {
         summary.framework.get_or_insert_default().renderer = Some(renderer);
     }
+    drop_spare_capacity(&mut summary);
     summary
+}
+
+/// `Vec` の余りの容量を手放す。要約はずっと持ち続け、余りは全体の 2 割を超える。
+fn drop_spare_capacity(summary: &mut FileSummary) {
+    fn in_functions(functions: &mut Vec<Function>) {
+        functions.shrink_to_fit();
+        for function in functions {
+            function.parameters.shrink_to_fit();
+        }
+    }
+
+    summary.classes.shrink_to_fit();
+    summary.constants.shrink_to_fit();
+    in_functions(&mut summary.functions);
+    for class in &mut summary.classes {
+        class.parents.shrink_to_fit();
+        class.interfaces.shrink_to_fit();
+        class.traits.shrink_to_fit();
+        class.excluded.shrink_to_fit();
+        class.aliases.shrink_to_fit();
+        class.properties.shrink_to_fit();
+        class.constants.shrink_to_fit();
+        in_functions(&mut class.methods);
+        if let Some(docs) = &mut class.documented {
+            docs.templates.shrink_to_fit();
+            docs.aliases.shrink_to_fit();
+            docs.ancestors.shrink_to_fit();
+            docs.mixins.shrink_to_fit();
+            docs.properties.shrink_to_fit();
+            in_functions(&mut docs.methods);
+        }
+    }
 }
 
 struct Collector<'a> {
@@ -787,6 +820,10 @@ fn literal_type(value: &Expression) -> Type {
 }
 
 fn templates(text: &str, names: &NameScope, outer: &[(Arc<str>, Type)]) -> Vec<Template> {
+    // ほとんどの docblock にはないので、タグを読む手間を省く。
+    if !text.contains("template") {
+        return Vec::new();
+    }
     let mut templates = Vec::new();
     let mut bounds = Vec::new();
     for tag in tags(text) {

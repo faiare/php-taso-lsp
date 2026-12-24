@@ -4,9 +4,11 @@ use std::fs::File;
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::{fs, io};
 
 use mago_allocator::LocalArena;
+use rayon::Scope;
 use rayon::prelude::*;
 
 use crate::index::{FileSummary, Index, summarize};
@@ -17,7 +19,8 @@ use crate::stubs;
 /// クラスが入っていて、本物を隠す。
 const GENERATED: &str = "_laravel_idea";
 
-/// 索引に入れるファイルの大きさの上限。構文木は、要素の多い配列でソースの約 100 倍のメモリを使う。
+/// 索引に入れるファイルの大きさの上限。構文木のメモリはソースの大きさに比例し、小さな要素の並ぶ
+/// 配列（`[1],[1],…`）では約 400 倍になる。
 ///
 /// 実際のコードで最も大きいのは、Composer の `autoload_static.php` などの約 1.6 MB。
 const MAX_SIZE: u64 = 4 * 1024 * 1024;
@@ -28,34 +31,43 @@ const MAX_SIZE: u64 = 4 * 1024 * 1024;
 ///
 /// `directory` を読めないとき。下のディレクトリで読めないものは飛ばす。
 pub fn php_files(directory: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = fs::read_dir(directory)?;
+    let found = Mutex::new(Vec::new());
+    rayon::scope(|scope| collect(entries, scope, &found));
+    let mut files = found.into_inner().unwrap_or_else(PoisonError::into_inner);
+    // 同じ名前の宣言が複数あるときに、いつも同じものを選ぶ。
+    files.par_sort_unstable();
+    Ok(files)
+}
+
+/// `entries` の PHP のファイルを `found` に加える。下のディレクトリは、別の仕事として並列に読む。
+fn collect<'scope>(
+    entries: fs::ReadDir,
+    scope: &Scope<'scope>,
+    found: &'scope Mutex<Vec<PathBuf>>,
+) {
     let mut files = Vec::new();
-    let mut pending = Vec::new();
-    let mut entries = fs::read_dir(directory)?;
-    loop {
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            let path = entry.path();
-            if kind.is_dir() {
-                if entry.file_name() != GENERATED {
-                    pending.push(path);
-                }
-            } else if kind.is_file() && is_php(&path) {
-                files.push(path);
-            }
-        }
-        entries = loop {
-            let Some(directory) = pending.pop() else {
-                // 同じ名前の宣言が複数あるときに、いつも同じものを選ぶ。
-                files.sort();
-                return Ok(files);
-            };
-            if let Ok(entries) = fs::read_dir(directory) {
-                break entries;
-            }
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
         };
+        let path = entry.path();
+        if kind.is_dir() {
+            if entry.file_name() != GENERATED {
+                scope.spawn(move |scope| {
+                    if let Ok(entries) = fs::read_dir(path) {
+                        collect(entries, scope, found);
+                    }
+                });
+            }
+        } else if kind.is_file() && is_php(&path) {
+            files.push(path);
+        }
     }
+    found
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .append(&mut files);
 }
 
 /// `path` が指す PHP のファイル。ディレクトリなら、その下のすべて。なければ空。
