@@ -398,6 +398,14 @@ fn check_use(method: &str, params: &Value, result: &Value, capabilities: &Value)
             )?;
             list(&result["items"]).try_for_each(|item| check_diagnostic(item, document))
         }
+        "textDocument/semanticTokens/full" | "textDocument/semanticTokens/range" => {
+            check_tokens(result, &document["semanticTokens"])
+        }
+        "textDocument/inlayHint" => {
+            let asked = &params["range"];
+            let mut hints = list(result);
+            hints.try_for_each(|hint| check_hint(hint, asked))
+        }
         "textDocument/rename" | "workspace/willRenameFiles" => {
             check_edit(result, at_path(capabilities, "workspace.workspaceEdit"))
         }
@@ -420,7 +428,73 @@ fn check_announced(announced: &Value, capabilities: &Value) -> Checked {
         !announced["renameProvider"].is_object()
             || at_path(capabilities, "textDocument.rename.prepareSupport") == true,
         "RenameOptions は prepareSupport のある相手だけ",
+    )?;
+    check_legend(
+        &announced["semanticTokensProvider"],
+        &capabilities["textDocument"]["semanticTokens"],
     )
+}
+
+/// 凡例と要求は、相手の宣言したものだけ。
+fn check_legend(provider: &Value, declared: &Value) -> Checked {
+    if provider.is_null() {
+        return Ok(());
+    }
+    for name in ["tokenTypes", "tokenModifiers"] {
+        ensure(
+            list(&provider["legend"][name]).all(|used| includes(&declared[name], used)),
+            &format!("相手の知らない {name}"),
+        )?;
+    }
+    ensure(
+        includes(&declared["formats"], &json!("relative")),
+        "relative を受け取れない",
+    )?;
+    for name in ["full", "range"] {
+        ensure(
+            !is_supported(provider, name) || is_supported(&declared["requests"], name),
+            &format!("相手は {name} を尋ねない"),
+        )?;
+    }
+    Ok(())
+}
+
+/// 番号は凡例の中に収まり（凡例は、相手の宣言より多くならない）、名前は重ならない。
+fn check_tokens(result: &Value, declared: &Value) -> Checked {
+    let data: Vec<u64> = list(&result["data"]).filter_map(Value::as_u64).collect();
+    ensure(data.len().is_multiple_of(5), "5 つずつでない")?;
+    let kinds = list(&declared["tokenTypes"]).count() as u64;
+    let modifiers = list(&declared["tokenModifiers"]).count();
+    let mut before = None;
+    for token in data.chunks(5) {
+        let [line, start, length, kind, bits] = *token else {
+            unreachable!();
+        };
+        ensure(length > 0, "長さのない名前")?;
+        ensure(kind < kinds, "凡例にない種類")?;
+        ensure(modifiers >= 64 || bits >> modifiers == 0, "凡例にない修飾")?;
+        ensure(
+            line > 0
+                || declared["overlappingTokenSupport"] == true
+                || before.is_none_or(|length| length <= start),
+            "名前が重なっている",
+        )?;
+        before = Some(length);
+    }
+    Ok(())
+}
+
+fn check_hint(hint: &Value, asked: &Value) -> Checked {
+    let at = position(&hint["position"]);
+    ensure(
+        position(&asked["start"]) <= at && at <= position(&asked["end"]),
+        "尋ねた範囲の外",
+    )?;
+    let is_empty = match &hint["label"] {
+        Value::String(label) => label.is_empty(),
+        parts => list(parts).any(|part| part["value"] == ""),
+    };
+    ensure(!is_empty, "label が空")
 }
 
 /// `accepted` は、相手の受け取れる形式。書いていないときの決まりは仕様にないので、装飾のない

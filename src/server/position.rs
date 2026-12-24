@@ -101,6 +101,43 @@ impl Encoding {
     }
 }
 
+/// 前から順に位置を求める。[`Encoding::position`] は、そのたびに先頭から数える。
+pub struct Cursor<'a> {
+    encoding: Encoding,
+    source: &'a [u8],
+    offset: usize,
+    position: Position,
+}
+
+impl<'a> Cursor<'a> {
+    pub fn new(encoding: Encoding, source: &'a [u8]) -> Self {
+        Self {
+            encoding,
+            source,
+            offset: 0,
+            position: Position::default(),
+        }
+    }
+
+    /// `offset` の位置。前に求めたものより手前なら、前のものと同じ。
+    pub fn to(&mut self, offset: u32) -> Position {
+        let offset = self.source.len().min(offset as usize).max(self.offset);
+        let passed = self
+            .encoding
+            .position(&self.source[self.offset..offset], usize::MAX);
+        self.offset = offset;
+        self.position = if passed.line == 0 {
+            Position::new(
+                self.position.line,
+                self.position.character + passed.character,
+            )
+        } else {
+            Position::new(self.position.line + passed.line, passed.character)
+        };
+        self.position
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,6 +168,19 @@ mod tests {
                 }
                 let position = encoding.position(TEXT.as_bytes(), at);
                 assert_eq!(encoding.offset(TEXT, position), at, "{encoding:?} {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cursor_agrees_with_single_positions() {
+        for encoding in [Encoding::Utf8, Encoding::Utf16] {
+            for step in [1, 2, 5] {
+                let mut cursor = Cursor::new(encoding, TEXT.as_bytes());
+                for (at, _) in TEXT.char_indices().step_by(step) {
+                    let expected = encoding.position(TEXT.as_bytes(), at);
+                    assert_eq!(cursor.to(u32::try_from(at).unwrap()), expected, "{at}");
+                }
             }
         }
     }

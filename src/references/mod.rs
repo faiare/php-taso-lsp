@@ -29,7 +29,7 @@ use crate::parse::{Syntax, TextRange};
 pub(crate) use documented::{Named, documented};
 pub(crate) use scan::Hits;
 pub(crate) use target::{Member, MemberKind, Target, constant_name, short};
-pub(crate) use variables::{Occurrences, Scopes};
+pub(crate) use variables::{Occurrences, Scopes, braced_name};
 
 /// 検索の対象。
 #[derive(Clone, Copy)]

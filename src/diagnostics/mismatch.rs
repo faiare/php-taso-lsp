@@ -102,7 +102,7 @@ impl<'a> Mismatches<'a> {
 impl Observer for Mismatches<'_> {
     fn received(&mut self, received: Received) {
         let owner = self.owner(received.called);
-        for ((argument, parameter), given) in arguments::pairs(&received).zip(received.types) {
+        for ((argument, parameter), given) in received.pairs().zip(received.types) {
             let Some(parameter) = parameter.filter(|p| !p.by_reference) else {
                 continue;
             };

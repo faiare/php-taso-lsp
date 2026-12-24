@@ -403,6 +403,46 @@ impl Type {
         }
     }
 
+    /// この型か、中に含む型のどれかが、`wanted` に当たるか。
+    pub fn contains(&self, wanted: &dyn Fn(&Self) -> bool) -> bool {
+        let any = |types: &[Self]| types.iter().any(|t| t.contains(wanted));
+        let is = |r#type: &Option<Box<Self>>| r#type.as_ref().is_some_and(|t| t.contains(wanted));
+        if wanted(self) {
+            return true;
+        }
+        match self {
+            Self::Class {
+                arguments: types, ..
+            }
+            | Self::StaticOf(types)
+            | Self::Union(types)
+            | Self::Intersection(types) => any(types),
+            Self::Closure {
+                parameters,
+                returned,
+            }
+            | Self::TypedCallable {
+                parameters,
+                returned,
+            } => any(parameters) || returned.contains(wanted),
+            Self::Array { key, value } | Self::TypedIterable { key, value } => {
+                is(key) || value.contains(wanted)
+            }
+            Self::ArrayLiteral(items) => items.iter().any(|(_, value)| value.contains(wanted)),
+            Self::Nullable(inner) => inner.contains(wanted),
+            Self::Conditional(conditional) => {
+                let Conditional {
+                    is,
+                    then,
+                    otherwise,
+                    ..
+                } = &**conditional;
+                [is, then, otherwise].iter().any(|t| t.contains(wanted))
+            }
+            _ => false,
+        }
+    }
+
     /// 使う場所で決まるまで、どの種類の型かも分からないか（`Foo<T>` は、`Foo` とは分かる）。
     #[must_use]
     pub fn is_open(&self) -> bool {
