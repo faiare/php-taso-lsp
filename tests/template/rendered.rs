@@ -202,8 +202,8 @@ fn tokens(source: &str) -> Vec<Token<'_>> {
             at += length;
             continue;
         }
-        if rest.starts_with("@@") {
-            let length = 2 + word(&rest[2..]).len();
+        if let Some(escaped) = rest.strip_prefix("@@") {
+            let length = 2 + word(escaped).len();
             tokens.push(Token::Text(&rest[..length]));
             at += length;
             continue;
