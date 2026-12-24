@@ -44,13 +44,14 @@ pub fn format(body: &str, style: Style) -> Option<Vec<Line>> {
     };
     let mut output = code.clone();
     for _ in 0..PASSES {
-        let once = arranged(&output, settings)?;
+        // 括弧を外したまま繰り返すと、戻した後の形で落ち着かない。
+        let once = parenthesized(&output, &arranged(&output, settings)?)?;
         if once == output {
             break;
         }
         output = once;
     }
-    let output = parenthesized(&code, &finished(&output, &documents)?)?;
+    let output = finished(&output, &documents)?;
     let mut inside = output.trim_end().strip_prefix("<?php")?;
     if is_open {
         inside = inside.strip_suffix(';')?;

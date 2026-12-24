@@ -1,12 +1,10 @@
 //! ディレクティブと、中身を持つブロック。
 
-use super::space::{self, Side};
-use super::{Edges, children, is_phrase, php};
+use super::{Edges, children, element, is_phrase, php, space};
+use crate::formatting::template::cover::{self, Side};
 use crate::formatting::template::display;
 use crate::formatting::template::layout::Layout;
-use crate::formatting::template::tree::{
-    Block, Child, Children, Content, Directive, Gap, Head, Node,
-};
+use crate::formatting::template::tree::{Block, Children, Content, Directive, Gap, Head, Node};
 
 /// PHP の文と同じに、名前と `(` の間に空白を置くもの。
 const SPACED: [&str; 9] = [
@@ -44,18 +42,24 @@ pub fn run<'a>(
     is_separated: bool,
 ) -> usize {
     let nodes = &inside.nodes;
-    let end = end_of_run(inside, start);
+    let end = end_of_run(inside, start, edges);
     let is_text = is_in_text(inside, start, end, edges);
-    let separate = |layout: &mut Layout<'a>, at: usize| match gap(inside, at) {
-        Gap::Blank => layout.blank_line(),
-        Gap::Line => layout.hard_line(),
-        _ if !space::is_free(inside, at, edges) => {}
-        _ if !is_text => layout.hard_line(),
-        Gap::Space => layout.line(),
-        Gap::None | Gap::Eaten => layout.soft_line(),
+    let separate = |layout: &mut Layout<'a>, at: usize| {
+        if space::must_keep(inside, at, edges) {
+            layout.keep_space();
+        }
+        match space::gap(inside, at, edges) {
+            Gap::Blank => layout.blank_line(),
+            Gap::Line => layout.hard_line(),
+            Gap::Eaten if !space::is_free(inside, at, edges) => layout.eaten_line(),
+            _ if !space::is_free(inside, at, edges) => {}
+            _ if !is_text => layout.hard_line(),
+            Gap::Space => layout.line(),
+            Gap::None | Gap::Eaten => layout.soft_line(),
+        }
     };
     // 書かれた改行は、まとまりの外に置く。ブロックが 1 行に収まるかには、関わらない。
-    let is_outside = |at: usize| gap(inside, at) >= Gap::Line;
+    let is_outside = |at: usize| space::gap(inside, at, edges) >= Gap::Line;
     let (has_before, has_after) = (start > 0 && !is_separated, end < nodes.len());
     if has_before && is_outside(start) {
         separate(layout, start);
@@ -66,11 +70,7 @@ pub fn run<'a>(
                 separate(layout, at);
             }
             if let Node::Block(written) = &nodes[at].node {
-                let edges = Edges {
-                    is_line: true,
-                    start: space::is_free(inside, at, edges),
-                    end: space::is_free(inside, at + 1, edges),
-                };
+                let edges = around(inside, at, edges);
                 layout.group(|layout| block(layout, written, edges, is_text));
             }
         }
@@ -91,23 +91,23 @@ pub fn run<'a>(
     end
 }
 
-fn end_of_run(inside: &Children, start: usize) -> usize {
-    let is_next = |child: &&Child| matches!(child.node, Node::Block(_)) && child.gap < Gap::Line;
-    start + 1 + inside.nodes[start + 1..].iter().take_while(is_next).count()
-}
-
-fn gap(inside: &Children, at: usize) -> Gap {
-    inside.nodes.get(at).map_or(inside.end, |next| next.gap)
+fn end_of_run(inside: &Children, start: usize, edges: Edges) -> usize {
+    let is_next = |at: &usize| {
+        matches!(inside.nodes[*at].node, Node::Block(_))
+            && space::gap(inside, *at, edges) < Gap::Line
+    };
+    start + 1 + (start + 1..inside.nodes.len()).take_while(is_next).count()
 }
 
 /// `start` から `end` の手前までのブロックが、地の文と同じ行にあるか。
 fn is_in_text(inside: &Children, start: usize, end: usize, edges: Edges) -> bool {
     let is_text = |at: Option<usize>, side, is_edge_free: bool| {
         let node = at.and_then(|at| inside.nodes.get(at));
-        node.map_or(!is_edge_free, |child| space::touches(&child.node, side))
+        node.map_or(!is_edge_free, |child| cover::touches(&child.node, side))
     };
-    gap(inside, start) < Gap::Line && is_text(start.checked_sub(1), Side::End, edges.start)
-        || gap(inside, end) < Gap::Line && is_text(Some(end), Side::Start, edges.end)
+    space::gap(inside, start, edges) < Gap::Line
+        && is_text(start.checked_sub(1), Side::End, edges.start)
+        || space::gap(inside, end, edges) < Gap::Line && is_text(Some(end), Side::Start, edges.end)
 }
 
 /// 囲む要素を折るブロックがあるか。
@@ -118,10 +118,9 @@ pub fn breaks_around(inside: &Children, edges: Edges) -> bool {
             at += 1;
             continue;
         }
-        let end = end_of_run(inside, at);
+        let end = end_of_run(inside, at, edges);
         let is_text = is_in_text(inside, at, end, edges);
-        let mut blocks = inside.nodes[at..end].iter();
-        if !is_text || blocks.any(|child| !is_flowing(&child.node)) {
+        if !is_text || (at..end).any(|at| !is_flowing(inside, at, edges)) {
             return true;
         }
         at = end;
@@ -131,18 +130,10 @@ pub fn breaks_around(inside: &Children, edges: Edges) -> bool {
 
 /// まとまりの中に、ブロックを 1 つ並べる。`edges` は、前後に空白を足せるか。
 fn block<'a>(layout: &mut Layout<'a>, block: &Block<'a>, edges: Edges, is_text: bool) {
-    if must_break(block, is_text) {
+    let edges = inner_edges(block, edges);
+    if must_break(block, is_text, edges) {
         layout.break_open();
     }
-    let edges = if is_loop(block) && !space::is_free_between_turns(block) {
-        Edges {
-            start: false,
-            end: false,
-            ..edges
-        }
-    } else {
-        edges
-    };
     // 中身と、次のものの前の改行。
     let inside = |layout: &mut Layout<'a>, inside: &Children<'a>| {
         if inside.nodes.is_empty() {
@@ -167,11 +158,17 @@ fn block<'a>(layout: &mut Layout<'a>, block: &Block<'a>, edges: Edges, is_text: 
                     is_line,
                     start,
                     end,
+                    ..edges
                 },
             );
         });
+        if space::must_keep(inside, inside.nodes.len(), edges) {
+            layout.keep_space();
+        }
         if end {
             layout.line();
+        } else if inside.end == Gap::Eaten {
+            layout.eaten_line();
         }
     };
     let Some((first, cases)) = block.branches.split_first() else {
@@ -216,29 +213,61 @@ fn block<'a>(layout: &mut Layout<'a>, block: &Block<'a>, edges: Edges, is_text: 
 /// 1 行に収まっても、行を分けるか。
 ///
 /// 地の文の途中のものは、行の中の要素を含んでいてもよい。そのほかは、文だけのものを 1 行に残す。
-fn must_break(block: &Block, is_text: bool) -> bool {
-    let is_kept = |child: &Child| {
-        let node = &child.node;
-        child.gap < Gap::Line && (is_phrase(node) || is_text && is_flowing(node))
-    };
+fn must_break(block: &Block, is_text: bool, edges: Edges) -> bool {
     block.is_switch
         || block.branches.iter().any(|branch| {
-            let Children { nodes, end } = &branch.children;
-            nodes.is_empty() && !is_text || *end >= Gap::Line || !nodes.iter().all(is_kept)
+            let inside = &branch.children;
+            let count = inside.nodes.len();
+            let is_kept = |at: usize| {
+                space::gap(inside, at, edges) < Gap::Line
+                    && (is_phrase(&inside.nodes[at].node)
+                        || is_text && is_flowing(inside, at, edges))
+            };
+            count == 0 && !is_text
+                || space::gap(inside, count, edges) >= Gap::Line
+                || !(0..count).all(is_kept)
         })
 }
 
+/// ブロックの中身の両端に、空白を足せるか。`edges` は、ブロックの前後のもの。
+fn inner_edges(block: &Block, edges: Edges) -> Edges {
+    if is_loop(block) && !space::is_free_between_turns(block) {
+        Edges {
+            start: false,
+            end: false,
+            ..edges
+        }
+    } else {
+        edges
+    }
+}
+
+/// `at` のブロックの前後に、空白を足せるか。
+fn around(inside: &Children, at: usize, edges: Edges) -> Edges {
+    Edges {
+        is_line: true,
+        start: space::is_free(inside, at, edges),
+        end: space::is_free(inside, at + 1, edges),
+        is_top: false,
+        ends_at_top: edges.is_top,
+    }
+}
+
 /// 地の文と同じ行に、改行なしで書かれているか。
-fn is_flowing(node: &Node) -> bool {
+fn is_flowing(inside: &Children, at: usize, edges: Edges) -> bool {
+    let node = &inside.nodes[at].node;
     match node {
-        Node::Block(block) => !must_break(block, true),
+        Node::Block(block) => {
+            !must_break(block, true, inner_edges(block, around(inside, at, edges)))
+        }
         Node::Element(element) if !display::is_block(element.tag.name) => match &element.content {
             Content::Void => true,
             Content::Raw(_) => false,
             Content::Children { children, .. } => {
-                let mut nodes = children.nodes.iter();
-                children.end < Gap::Line
-                    && nodes.all(|child| child.gap < Gap::Line && is_flowing(&child.node))
+                let edges = element::inner_edges(element.tag.name, edges.is_top);
+                let count = children.nodes.len();
+                (0..=count).all(|at| space::gap(children, at, edges) < Gap::Line)
+                    && (0..count).all(|at| is_flowing(children, at, edges))
             }
         },
         _ => is_phrase(node),

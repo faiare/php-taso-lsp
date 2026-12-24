@@ -31,7 +31,8 @@ fn inside<'a>(layout: &mut Layout<'a>, tag: &Tag<'a>, raw: Raw<'a>) {
         return;
     }
     let Some(lines) = lines(tag, raw) else {
-        layout.verbatim(raw.text);
+        // 閉じタグの字下げも、中身の一部になる。
+        layout.literal(raw.text);
         return;
     };
     // タグと同じ行から始まるものは、字下げが分からない。

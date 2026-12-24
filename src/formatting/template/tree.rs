@@ -1,10 +1,12 @@
 //! テンプレートの木。どの文字列も、元のソースの一部を指す。
 
+use super::cover::Cover;
+
 /// 節の前にある空白。後のものほど広い。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Gap {
     None,
-    /// `?>` のすぐ後の改行。PHP が取り除くので、出力には空白がない。
+    /// `?>` のすぐ後の改行。PHP が取り除くので、出力には空白がない。空白を足せる所では [`Self::Line`] とみなす。
     Eaten,
     Space,
     Line,
@@ -16,6 +18,8 @@ pub enum Gap {
 pub struct Child<'a> {
     pub gap: Gap,
     pub node: Node<'a>,
+    /// 前の空白が、後ろの側と前の側のものとまとまるか。
+    pub covers: [Cover; 2],
 }
 
 #[derive(Debug)]
@@ -23,6 +27,8 @@ pub struct Children<'a> {
     pub nodes: Vec<Child<'a>>,
     /// 最後の節の後ろ。空なら、中のすべて。
     pub end: Gap,
+    /// 最後の節の後ろの空白が、後ろの側と前の側のものとまとまるか。
+    pub end_covers: [Cover; 2],
 }
 
 #[derive(Debug)]
@@ -74,6 +80,8 @@ pub struct Island<'a> {
     pub body: &'a str,
     /// ファイルの終わりまで続くものは、`?>` がない。
     pub is_closed: bool,
+    /// 何も出力しないと言える。
+    pub is_silent: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -98,6 +106,8 @@ pub struct Block<'a> {
     pub end: Head<'a>,
     /// 分ける所を 1 段深く並べる（`@switch` の `@case`）。
     pub is_switch: bool,
+    /// 前と後ろの端に、隣の空白が表示に影響するものがあるか。
+    pub touches: [bool; 2],
 }
 
 #[derive(Debug)]

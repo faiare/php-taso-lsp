@@ -1,11 +1,12 @@
 //! 要素。
 
-use super::{Edges, attribute, block, children, is_echo_tag, is_inline, is_tall, raw, space};
+use super::{Edges, attribute, block, children, is_inline, is_tall, raw, space};
 use crate::formatting::template::display;
 use crate::formatting::template::layout::Layout;
 use crate::formatting::template::tree::{Children, Content, Element, Gap, Node, Tag};
 
-pub fn element<'a>(layout: &mut Layout<'a>, element: &Element<'a>) {
+/// `is_top` なら、字下げのない所から始まる。
+pub fn element<'a>(layout: &mut Layout<'a>, element: &Element<'a>, is_top: bool) {
     let tag = &element.tag;
     match &element.content {
         Content::Void => opening(layout, tag),
@@ -25,20 +26,22 @@ pub fn element<'a>(layout: &mut Layout<'a>, element: &Element<'a>) {
             children: inside,
             close,
         } => layout.anchored(|layout| {
-            layout.group(|layout| filled(layout, tag, inside, close));
+            layout.group(|layout| filled(layout, tag, inside, close, is_top));
         }),
     }
 }
 
 /// 中身のある要素。
-fn filled<'a>(layout: &mut Layout<'a>, tag: &Tag<'a>, inside: &Children<'a>, close: &'a str) {
+fn filled<'a>(
+    layout: &mut Layout<'a>,
+    tag: &Tag<'a>,
+    inside: &Children<'a>,
+    close: &'a str,
+    is_top: bool,
+) {
     opening(layout, tag);
     let trims = display::trims_inside(tag.name);
-    let edges = Edges {
-        is_line: false,
-        start: trims,
-        end: trims,
-    };
+    let edges = inner_edges(tag.name, is_top);
     if must_break(tag, inside, edges) {
         layout.break_open();
     }
@@ -54,7 +57,12 @@ fn filled<'a>(layout: &mut Layout<'a>, tag: &Tag<'a>, inside: &Children<'a>, clo
     };
     let (count, last) = (inside.nodes.len(), &inside.nodes[inside.nodes.len() - 1]);
     let content = |layout: &mut Layout<'a>| {
-        edge(layout, inside.nodes[0].gap, &inside.nodes[0].node, 0);
+        edge(
+            layout,
+            space::gap(inside, 0, edges),
+            &inside.nodes[0].node,
+            0,
+        );
         layout.start();
         children(layout, inside, edges);
     };
@@ -65,10 +73,10 @@ fn filled<'a>(layout: &mut Layout<'a>, tag: &Tag<'a>, inside: &Children<'a>, clo
             content(layout);
         }
         if !close.is_empty() {
-            if !trims && is_echo_tag(&last.node) {
+            if space::must_keep(inside, count, edges) {
                 layout.keep_space();
             }
-            edge(layout, inside.end, &last.node, count);
+            edge(layout, space::gap(inside, count, edges), &last.node, count);
             closing(layout, close);
         }
     };
@@ -77,6 +85,18 @@ fn filled<'a>(layout: &mut Layout<'a>, tag: &Tag<'a>, inside: &Children<'a>, clo
         layout.after_long(content);
     } else {
         content(layout);
+    }
+}
+
+/// 要素の中身の両端。
+pub fn inner_edges(name: &str, is_top: bool) -> Edges {
+    let trims = display::trims_inside(name);
+    Edges {
+        is_line: false,
+        start: trims,
+        end: trims,
+        is_top: is_top && !display::indents_children(name),
+        ends_at_top: is_top,
     }
 }
 
@@ -99,7 +119,8 @@ fn must_break(tag: &Tag, inside: &Children, edges: Edges) -> bool {
         _ => false,
     });
     // 別の行に書いてあるものが、1 つだけの要素か、要素を含むスロットの中身なら、そのまま残す。
-    let is_apart = inside.nodes[0].gap >= Gap::Line && inside.end >= Gap::Line;
+    let is_apart = space::gap(inside, 0, edges) >= Gap::Line
+        && space::gap(inside, inside.nodes.len(), edges) >= Gap::Line;
     let is_kept = display::is_slot(tag.name) || inside.nodes.len() == 1;
     has_deep_child || is_apart && is_kept && !is_inline(inside)
 }

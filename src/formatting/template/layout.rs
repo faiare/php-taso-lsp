@@ -215,8 +215,8 @@ impl<'a> Layout<'a> {
         self.steps.push(Step::Start);
     }
 
-    /// `capacity` は、できる文字列の長さの見込み。
-    pub fn print(&self, shape: Shape, capacity: usize) -> String {
+    /// 文字列と、空白を残すために行をつなげたか。`capacity` は、できる文字列の長さの見込み。
+    pub fn print(&self, shape: Shape, capacity: usize) -> (String, bool) {
         let mut output = Output {
             text: String::with_capacity(capacity),
             column: 0,
@@ -226,6 +226,7 @@ impl<'a> Layout<'a> {
             line_indent: 0,
             has_started: false,
             keeps_space: false,
+            is_joined: false,
             shape,
         };
         let mut anchored: Vec<usize> = Vec::new();
@@ -300,7 +301,7 @@ impl<'a> Layout<'a> {
                 *line = output.line;
             }
         }
-        output.text
+        (output.text, output.is_joined)
     }
 
     /// `from` から、折れる所までが `left` 桁に収まるか。`from` のまとまりは折らず、その後ろのまとまりは折れるとする。
@@ -416,6 +417,8 @@ struct Output {
     has_started: bool,
     /// 次の改行の代わりに、出力される空白を置くか。
     keeps_space: bool,
+    /// 改行の代わりに空白を置いたことがあるか。
+    is_joined: bool,
     shape: Shape,
 }
 
@@ -536,6 +539,7 @@ impl Output {
         }
         if std::mem::take(&mut self.keeps_space) && !is_blank && self.indent == 0 {
             self.write(" ");
+            self.is_joined = true;
             return;
         }
         self.text.push('\n');
@@ -560,14 +564,16 @@ mod tests {
             uses_tabs: false,
         });
         build(&mut layout);
-        layout.print(
-            Shape {
-                width,
-                tab_width: 2,
-                uses_tabs: false,
-            },
-            0,
-        )
+        layout
+            .print(
+                Shape {
+                    width,
+                    tab_width: 2,
+                    uses_tabs: false,
+                },
+                0,
+            )
+            .0
     }
 
     fn tag(layout: &mut Layout<'static>) {

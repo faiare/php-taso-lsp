@@ -216,3 +216,20 @@ fn preformatted_text_does_not_change() {
         ));
     }
 }
+
+/// 残した中身の後ろの閉じタグに字下げを足すと、中身が変わったとみなされ、全体が整形されなくなる。
+#[test]
+fn a_closing_tag_after_kept_contents_is_not_moved() {
+    check(
+        "<div>\n<script type=\"text/x\">\n  a\n</script>\n<p>{{$a}}</p>\n</div>\n",
+        "<div>\n    <script type=\"text/x\">\n  a\n</script>\n    <p>{{ $a }}</p>\n</div>\n",
+    );
+}
+
+#[test]
+fn rules_of_css_are_not_directives() {
+    check(
+        "<style>\n@media(min-width:{{$a}}px){.b{c:d}}\n</style>\n",
+        "<style>\n    @media(min-width:{{$a}}px) {\n        .b {\n            c: d;\n        }\n    }\n</style>\n",
+    );
+}

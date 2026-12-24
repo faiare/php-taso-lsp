@@ -4,6 +4,7 @@
 //! いないことを確かめる（[`check`]）。
 
 mod check;
+mod cover;
 mod display;
 mod kind;
 mod layout;
@@ -47,7 +48,17 @@ pub fn is_left_alone(path: &Path) -> bool {
 #[must_use]
 pub fn format(source: &str, is_blade: bool, options: Options) -> Option<String> {
     let source = source.replace("\r\n", "\n");
-    let root = read::read(&source, is_blade)?;
+    let (output, is_joined) = arranged(&source, is_blade, options)?;
+    // 字下げが入ると、行をつなげなくてよくなることがある。
+    if is_joined {
+        return arranged(&output, is_blade, options).map(|(output, _)| output);
+    }
+    Some(output)
+}
+
+/// 1 度だけ並べたものと、`?>` の後の空白を残すために行をつなげたか。
+fn arranged(source: &str, is_blade: bool, options: Options) -> Option<(String, bool)> {
+    let root = read::read(source, is_blade)?;
     let mut layout = Layout::new(options);
     print::document(&mut layout, &root);
     let shape = Shape {
@@ -55,12 +66,12 @@ pub fn format(source: &str, is_blade: bool, options: Options) -> Option<String> 
         tab_width: options.tab_width,
         uses_tabs: options.uses_tabs,
     };
-    let mut output = layout.print(shape, source.len() * 5 / 4);
+    let (mut output, is_joined) = layout.print(shape, source.len() * 5 / 4);
     if !output.is_empty() && !output.ends_with('\n') {
         output.push('\n');
     }
     let is_same = check::is_same(&root, &read::read(&output, is_blade)?);
-    is_same.then_some(output)
+    is_same.then_some((output, is_joined))
 }
 
 /// 整形の前後で、意味が変わっていないか。

@@ -10,13 +10,18 @@ mod php;
 pub(super) mod raw;
 mod space;
 
-use super::display;
 use super::layout::Layout;
 use super::tree::{Child, Children, Gap, Node};
+use super::{cover, display};
 
 /// ファイルの全体。
 pub fn document<'a>(layout: &mut Layout<'a>, root: &Children<'a>) {
-    children(layout, root, Edges::LINE);
+    let edges = Edges {
+        is_top: true,
+        ends_at_top: true,
+        ..Edges::LINE
+    };
+    children(layout, root, edges);
 }
 
 /// 並んだ節の、両端の外側。
@@ -27,6 +32,10 @@ struct Edges {
     /// 前と後ろに空白を足しても、表示が変わらない。
     start: bool,
     end: bool,
+    /// 並んだ節に字下げがない。
+    is_top: bool,
+    /// 後ろの端の外側に字下げがない。
+    ends_at_top: bool,
 }
 
 impl Edges {
@@ -34,7 +43,18 @@ impl Edges {
         is_line: true,
         start: true,
         end: true,
+        is_top: false,
+        ends_at_top: false,
     };
+
+    /// `count` 個の節のうち、`at` の節の前で改行すると、字下げがないか。
+    fn is_unindented(self, at: usize, count: usize) -> bool {
+        if at == count {
+            self.ends_at_top
+        } else {
+            self.is_top
+        }
+    }
 }
 
 fn children<'a>(layout: &mut Layout<'a>, children: &Children<'a>, edges: Edges) {
@@ -48,23 +68,30 @@ fn children<'a>(layout: &mut Layout<'a>, children: &Children<'a>, edges: Edges) 
             continue;
         }
         if !is_separated {
-            let is_line = |at| stands_alone(children, at, edges.is_line);
+            let is_line = |at| stands_alone(children, at, edges);
             let mut around = nodes[at - 1..=at].iter();
             // 改行を足すもの。
             let is_apart =
-                around.any(|child| is_tall(&child.node) || space::is_hidden(&child.node));
-            if !is_apart || space::is_free(children, at, edges) {
+                around.any(|child| is_tall(&child.node) || cover::is_hidden(&child.node));
+            let is_free = space::is_free(children, at, edges);
+            let gap = space::gap(children, at, edges);
+            if gap == Gap::Eaten && !is_free {
+                layout.eaten_line();
+            } else if !is_apart || is_free {
                 let is_line = is_line(at - 1) || is_line(at);
-                separate(layout, &nodes[at - 1], child, is_line);
+                if space::must_keep(children, at, edges) {
+                    layout.keep_space();
+                }
+                separate(layout, &nodes[at - 1], child, gap, is_line);
             }
         }
-        node(layout, &child.node);
+        node(layout, &child.node, edges.is_top);
         is_separated = false;
         at += 1;
     }
 }
 
-fn node<'a>(layout: &mut Layout<'a>, node: &Node<'a>) {
+fn node<'a>(layout: &mut Layout<'a>, node: &Node<'a>, is_top: bool) {
     match node {
         Node::Word(text) => layout.text(*text),
         Node::Declaration(text) | Node::Verbatim(text) => layout.verbatim(*text),
@@ -77,23 +104,30 @@ fn node<'a>(layout: &mut Layout<'a>, node: &Node<'a>) {
         Node::Directive(directive) => block::directive(layout, *directive),
         // `children` が、前後の空白と合わせて並べる。
         Node::Block(_) => {}
-        Node::Element(element) => element::element(layout, element),
+        Node::Element(element) => element::element(layout, element, is_top),
         Node::Opening(tag) => element::opening(layout, tag),
         Node::Closing(name) => element::closing(layout, name),
     }
 }
 
 /// `before` と `after` の間。`is_line` なら、どちらかが 1 つの行を占める。
-fn separate<'a>(layout: &mut Layout<'a>, before: &Child<'a>, after: &Child<'a>, is_line: bool) {
+fn separate<'a>(
+    layout: &mut Layout<'a>,
+    before: &Child<'a>,
+    after: &Child<'a>,
+    gap: Gap,
+    is_line: bool,
+) {
     let is_free = is_block(&before.node) || is_block(&after.node);
     let is_directive = is_tall(&before.node) || is_tall(&after.node);
-    if is_echo_tag(&before.node) && after.gap >= Gap::Space && !is_free && !is_directive {
-        layout.keep_space();
-    }
-    match after.gap {
+    match gap {
         Gap::Blank => layout.blank_line(),
         _ if is_directive => layout.hard_line(),
         Gap::Line | Gap::Eaten if is_free => layout.hard_line(),
+        // 画面に出ない要素の前後の空白は、その向こうの文字との間に出る。
+        Gap::Space if cover::is_hidden(&before.node) || cover::is_hidden(&after.node) => {
+            layout.line();
+        }
         Gap::None | Gap::Space if is_free => layout.soft_line(),
         Gap::None => {}
         Gap::Eaten => layout.eaten_line(),
@@ -105,13 +139,14 @@ fn separate<'a>(layout: &mut Layout<'a>, before: &Child<'a>, after: &Child<'a>, 
 }
 
 /// `at` の節が、書かれた行に 1 つだけあるか。地の文は、行をまたいで詰め直すので除く。
-fn stands_alone(children: &Children, at: usize, is_edge_line: bool) -> bool {
+fn stands_alone(children: &Children, at: usize, edges: Edges) -> bool {
     let nodes = &children.nodes;
-    let is_line = |gap: Gap, is_edge: bool| gap >= Gap::Line || is_edge && is_edge_line;
-    let after = nodes.get(at + 1).map_or(children.end, |next| next.gap);
+    let is_line = |at: usize, is_edge: bool| {
+        space::gap(children, at, edges) >= Gap::Line || is_edge && edges.is_line
+    };
     !matches!(nodes[at].node, Node::Word(_))
-        && is_line(nodes[at].gap, at == 0)
-        && is_line(after, at + 1 == nodes.len())
+        && is_line(at, at == 0)
+        && is_line(at + 1, at + 1 == nodes.len())
 }
 
 /// 前後に空白を足したり、除いたりできるか。
@@ -128,11 +163,6 @@ fn is_block(node: &Node) -> bool {
         | Node::Php(_)
         | Node::Directive(_) => false,
     }
-}
-
-/// `<?= … ?>` か。すぐ後の改行は、PHP が消す。
-fn is_echo_tag(node: &Node) -> bool {
-    matches!(node, Node::Echo(echo) if echo.close == "?>")
 }
 
 /// いつも 1 つの行から始まり、行の終わりで終わるか。

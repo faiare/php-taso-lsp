@@ -1,0 +1,579 @@
+<style>@container(min-width:1px){a{b:c}}</style>
+%%
+<style>
+@supports(display:grid){a{b:c}}
+@scope(.a) to(.b){c{d:e}}
+</style>
+%%
+<style>@media (width>={{$a}}px) and (width<=9px){a{b:c}}</style>
+%%
+<style>@layer a,b;@layer a{b{c:d}}@import url("a.css")layer(x)screen;</style>
+%%
+<style>@font-face{font-family:"A";src:url(a.woff2)format("woff2"),url('b.woff')}</style>
+%%
+<style>.a{@apply b c;color:red}@tailwind base;@theme{--a:1}</style>
+%%
+<style>{!!$css!!}</style>
+%%
+<style>
+{!! $css !!}
+</style>
+%%
+<style>:root{@foreach($a as $k=>$v)--{{$k}}:{{$v}};@endforeach}</style>
+%%
+<style>
+@if($a).b{c:d}@endif
+</style>
+%%
+<style>.a{b:c</style>
+%%
+<style>.a::before{content:"\201C";c:'</a>'}</style>
+%%
+<style><!--
+a{b:c}
+--></style>
+%%
+<style>a{b:url(data:image/svg+xml;utf8,<svg xmlns='http://a.b/c'/>)}</style>
+%%
+<style media="print">a{b:c}</style>
+%%
+<style nonce="{{$n}}" @if($a) data-a @endif>a{b:c}</style>
+%%
+<style lang="scss">
+.a{.b{c:d}}
+</style>
+%%
+<style></style>
+%%
+<style>
+
+</style>
+%%
+<style>/* {{ $a }} */ a{b:c} // x
+</style>
+%%
+<script type="text/x-foo">
+a
+  b
+</script>
+%%
+<script type="text/markdown"># a
+
+  b</script>
+%%
+<script type="{{$t}}">
+a
+</script>
+%%
+<script>var a={{Js::from($a)}},b=@json($b);</script>
+%%
+<script>
+var a = @json($a,
+    JSON_PRETTY_PRINT);
+</script>
+%%
+<script>
+@if($a)
+b();
+@else
+c();
+@endif
+</script>
+%%
+<script>var a="@if($a) x @endif";</script>
+%%
+<script>
+let a = `
+  <div>${b ? `x
+y` : ''}</div>
+`;
+</script>
+%%
+<script>var r=/[/"'`]/g, s=a/b/c;</script>
+%%
+<script>var s="<\/script>",t='it\'s';</script>
+%%
+<script>var s = "unclosed
+b();</script>
+%%
+<script><!--
+a();
+//--></script>
+%%
+<script>//<![CDATA[
+a();
+//]]></script>
+%%
+<script>
+/* a
+   b
+     c */
+d();
+</script>
+%%
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"A","b":"{{$b}}"}</script>
+%%
+<script type="application/ld+json">
+{
+"@context": "https://schema.org",
+  "@graph": [{"@id": "a"}]
+}
+</script>
+%%
+<script type="module">import a from 'a';@verbatim
+b("{{ c }}");
+@endverbatim</script>
+%%
+<script type="text/template"><div>{{$a}}<p>b</div></script>
+%%
+<script src="a.js" defer async></script>
+%%
+<script>
+{{-- a
+b --}}
+c();
+</script>
+%%
+<script>
+<?php foreach ($a as $b): ?>
+x(<?= $b ?>);
+<?php endforeach ?>
+</script>
+%%
+<pre>
+  a
+ {{ $b }}
+</pre>
+%%
+<pre><code>a
+  b</code></pre>
+%%
+<textarea>
+ a
+</textarea>
+%%
+<textarea name="a">{{old('a',$b)}}</textarea>
+%%
+<textarea>@if($a) b @endif</textarea>
+%%
+<pre>@foreach($a as $b)
+{{$b}}
+@endforeach</pre>
+%%
+<!-- a -- b > c -->
+%%
+<!--[if lt IE 9]><script src="a.js"></script><![endif]-->
+%%
+<!--[if !IE]><!--><p>a</p><!--<![endif]-->
+%%
+<!-- {{ $a }} @if($b) -->
+%%
+{{-- <div> @if($a) {{ $b }} --}}
+%%
+{{--a--}}
+%%
+@verbatim
+<div>{{ a }} @if(b)</div>
+@endverbatim
+%%
+@verbatim<b>{{ a }}</b>@endverbatim
+%%
+@@if($a) b@c.com @{{ d }} @{!! e !!}
+%%
+a@b.com and foo@example
+%%
+{{"}}"}}
+%%
+{{ '{{ a }}' }}
+%%
+{{ $a ? "<b>" : '</b>' }}
+%%
+{!!'<a href="b">'!!}
+%%
+{{{$a}}}
+%%
+{{$a
+}}
+%%
+{{ /* c */ $a }}
+%%
+{{ $a // c
+}}
+%%
+{{ <<<A
+x
+A }}
+%%
+{{ match(true){$a=>1,default=>2} }}
+%%
+{{ $a->map(fn($b)=>$b->c)->filter(function($d){return $d>1;})->join(', ') }}
+%%
+{{ $a?->b?->c()['d']??'e' }}
+%%
+@if($a)b.@endif
+%%
+@if($a) b @elseif($c) d @else e @endif
+%%
+@if ($a) <div> @else <div class="b"> @endif c </div>
+%%
+@if($a)
+<div>
+@endif
+b
+@if($a)
+</div>
+@endif
+%%
+@if(str_contains($a,')'))b.@endif
+%%
+@if($a && (
+$b || $c
+))
+d
+@endif
+%%
+@unless($a)b.@endunless
+%%
+@isset($a)b.@endisset @empty($a)c.@endempty
+%%
+@forelse($a as $b)<li>{{$b}}</li>@empty<li>c</li>@endforelse
+%%
+@foreach($a as ['b'=>$b,'c'=>[$c,$d]])
+{{$b}}
+@endforeach
+%%
+@for($i=0;$i<10;$i++)a.@endfor
+%%
+@while($a--)b.@endwhile
+%%
+@switch($a)
+@case(1)
+b
+@break
+@default
+c
+@endswitch
+%%
+@switch($a) @case(1) b @break @case('c') @case("d") e @endswitch
+%%
+@php($a=1)
+%%
+@php($a = ['b' => 1,
+'c' => 2])
+%%
+@php
+$a = <<<'B'
+  x
+    y
+  B;
+@endphp
+%%
+@php
+// @endphp?
+$a=1
+@endphp
+%%
+@php $a=1; $b=2; @endphp
+%%
+@php
+/** @var \App\A $a */
+@endphp
+%%
+@php @endphp
+%%
+@php
+function f(){?><b>a</b><?php }
+@endphp
+%%
+@section('a','b')
+%%
+@section('a')
+b
+@show
+%%
+@section('a')b.@stop
+%%
+@push('a')<script>b()</script>@endpush
+%%
+@once @push('a') b @endpush @endonce
+%%
+@auth('admin') a @else b @endauth @guest c @endguest
+%%
+@can('a',$b) c @elsecan('d') e @else f @endcan
+%%
+@error('a')<p>{{$message}}</p>@enderror
+%%
+@include('a',['b'=>1,'c'=>['d'=>2]])
+%%
+@includeWhen($a,'b')@includeIf('c')
+%%
+@each('a',$b,'c','d')
+%%
+@props(['a'=>'b','c'])
+%%
+@aware(['a'])
+%%
+@csrf @method('PUT')
+%%
+@lang('a.b',['c'=>'d'])
+%%
+@custom($a) b @endcustom
+%%
+@unknown
+%%
+@unknown($a)
+%%
+@livewire('a',['b'=>$c],key('d'))
+%%
+@fragment('a')<p>b</p>@endfragment
+%%
+@session('a'){{$value}}@endsession
+%%
+@env('local') a @production b @endproduction @endenv
+%%
+@hasSection('a')b.@endif
+%%
+@sectionMissing('a')b.@endif
+%%
+@dd($a)
+%%
+@class(['a'=>$b])
+%%
+<div @class(['a b','c'=>$d]) @style(['e:f'=>$g])>h</div>
+%%
+<input @checked($a) @disabled(!$b) @readonly($c) value="{{$d}}">
+%%
+<option value="1" @selected($a==1)>b</option>
+%%
+<div @if($a)class="b"@endif>c</div>
+%%
+<div @if($a) class="b" @else class="c" @endif id="d">e</div>
+%%
+<div class="a @if($b) c @endif d">e</div>
+%%
+<div class="a @if($b)c @else d @endif">e</div>
+%%
+<div class="a{{$b?' c':''}} d-{{$e}}">f</div>
+%%
+<div class="
+a
+b
+">c</div>
+%%
+<div class='a "b"'>c</div>
+%%
+<div title='{{ $a["b"] }}'>c</div>
+%%
+<div title="{{ $a["b"] }}">c</div>
+%%
+<div title="a
+b">c</div>
+%%
+<div data-a='{"b":"c"}'>d</div>
+%%
+<div data-a="{{json_encode(['b'=>"c"])}}">d</div>
+%%
+<div a=b c='d' e="f" g>h</div>
+%%
+<a href={{$b}}>c</a>
+%%
+<a href={{ $b }} class=c>d</a>
+%%
+<div {{$attributes}}>a</div>
+%%
+<div {{$attributes->merge(['class'=>'b '.$c])->class(['d'=>$e])}}>f</div>
+%%
+<div {{ $a ? 'b' : 'c' }}="d">e</div>
+%%
+<div data-{{$a}}="b" {{$c}}-d="e">f</div>
+%%
+<{{$tag}} class="a">b</{{$tag}}>
+%%
+<h{{$level}}>a</h{{$level}}>
+%%
+<div x-data="{a:'b',c(){return this.a>1}}" @click="a=!a" :class="{'d':a}" x-on:e.window="f($event)">g</div>
+%%
+<div x-data="{
+a: `b
+c`,
+d: 1
+}">e</div>
+%%
+<div @click.prevent="a()" @keydown.escape.window="b=false">c</div>
+%%
+<div x-show="a > b && c < d">e</div>
+%%
+<div x-init="$watch('a', v => { if (v) { b() } })">c</div>
+%%
+<template x-for="a in b" :key="a.id"><li x-text="a"></li></template>
+%%
+<template x-if="a"><div>b</div></template>
+%%
+<x-a :b="$c" d="e" :$f ::g="h" />
+%%
+<x-a :b="['c'=>1,'d'=>[2,3]]">e</x-a>
+%%
+<x-a :b="$c->d('e',fn($f)=>$f>1)"/>
+%%
+<x-a :b='$c["d"]'/>
+%%
+<x-a><x-slot name="b">c</x-slot>d</x-a>
+%%
+<x-a.b::c d/>
+%%
+<x-dynamic-component :component="$a" class="b"/>
+%%
+<livewire:a.b :c="$d" wire:key="{{$e}}"/>
+%%
+<flux:button wire:click="a('b')">c</flux:button>
+%%
+<br><br/><hr>
+%%
+a<br>b<br />c
+%%
+<img src="a" alt="b>c">d
+%%
+<svg viewBox="0 0 1 1"><path d="M0 0
+L1 1"/><g><use xlink:href="#a"/></g></svg>
+%%
+<math><mi>a</mi></math>
+%%
+<select><option>a<option selected>b</select>
+%%
+<ul><li>a<li>b<ul><li>c</ul></ul>
+%%
+<table><tr><td>a<td>b<tr><td>c</table>
+%%
+<p>a<p>b<div>c</div>
+%%
+<dl><dt>a<dd>b<dt>c<dd>d</dl>
+%%
+</div>
+%%
+<div><span></div></span>
+%%
+<DIV CLASS="A"><P>b</P></DIV>
+%%
+<a><div>b</div></a>
+%%
+<button type="submit"><i></i> a</button>
+%%
+<label>a <input type="checkbox"> b</label>
+%%
+<a href="#">a</a>, <a href="#">b</a>.
+%%
+(<b>a</b>)
+%%
+<b> a </b><i> c </i>
+%%
+a < b && c > d & e
+%%
+1<2
+%%
+&nbsp;<b>&copy;</b>&#x20;a
+%%
+日本語<b>全角　空白</b>。😀
+%%
+<video controls><source src="a"><track src="b">c</video>
+%%
+<iframe src="a"></iframe><noscript><img src="b"></noscript>
+%%
+<object data="a"><param name="b"></object>
+%%
+<?php /* a */ ?>
+%%
+<?php
+$a=1;
+?>
+%%
+<?php if($a){ ?>b<?php }else{ ?>c<?php } ?>
+%%
+<?php foreach($a as $b){ ?>
+<?=$b?>
+<?php } ?>
+%%
+<?php while($a): ?>b<?php endwhile; ?>
+%%
+<?php for($i=0;$i<2;$i++): ?><i><?=$i?></i><?php endfor ?>
+%%
+<?php switch($a): case 1: ?>b<?php break; default: ?>c<?php endswitch ?>
+%%
+<?=$a?><?=$b;?>
+%%
+<?= $a // b ?>
+%%
+<div <?= $a ?> class="<?=$b?>"><?=$c?></div>
+%%
+<div<?php if($a): ?> class="b"<?php endif ?>>c</div>
+%%
+<?php function f($a){ ?><b><?=$a?></b><?php } ?>
+%%
+<?php $f=function(){ ?>a<?php }; ?>
+%%
+<?php
+use B\C;
+use A\B;
+$a=1;
+?>
+%%
+<div>
+<!-- a
+     b -->
+</div>
+%%
+<html><head><title>a</title><meta charset=utf-8></head><body onload="a()">b</body></html>
+%%
+@extends('a')@section('b')c.@endsection
+%%
+@if($a)@if($b)@if($c)d.@endif @endif @endif
+%%
+@if($a)<b>@endif c @if($a)</b>@endif
+%%
+@foreach($a as $b)@if($loop->first)<tr>@endif<td>{{$b}}</td>@if($loop->last)</tr>@endif @endforeach
+%%
+<div wire:loading.class="a" wire:target="b,c" wire:model.live="d"></div>
+%%
+<p>{{ __('a :b',['b'=>'<c>']) }}, {!!$d!!}.</p>
+%%
+<div>{{$a}}{{$b}} {{$c}}</div>
+%%
+<div style="color:red;{{$a?'b:c':''}}">d</div>
+%%
+<div style="@if($a)b:c;@endif d:e">f</div>
+%%
+<div onclick="if(a){b('c')}return false;">d</div>
+%%
+<?php if($a): ?>
+b
+<?php endif ?>
+%%
+<?php $a=1; ?>
+b
+<?php $a=1; ?>
+%%
+<?php $a=1; ?> b <?php $a=2; ?> c
+%%
+<?php if($a): ?> b <?php else: ?> c <?php endif ?> d
+%%
+<?php $a ?>
+  b
+%%
+<?=$a?>
+<?php if($a): ?>
+b
+<?php endif ?>
+<?=$a?>
+c
+%%
+<?php foreach($a as $b): ?>
+<b><?=$b?></b>
+<?php endforeach ?>
+%%
+<?php
+$a=1;
+?>
+b
+%%
+<!-- a --><!-- b --><meta><link rel="a"><!-- c -->
+%%
+@if($a) a @endif<!-- b -->@if($b)c. @endif
