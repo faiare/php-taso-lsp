@@ -50,7 +50,7 @@ pub fn is_settled(code: &str) -> bool {
                 at += 1;
                 is_value = false;
             }
-            b')' | b']' => {
+            b')' | b']' if is_value || at > 0 && b"([".contains(&bytes[at - 1]) => {
                 at += 1;
                 is_value = true;
             }
@@ -71,7 +71,6 @@ pub fn is_settled(code: &str) -> bool {
             _ => return false,
         }
     }
-    // `(` の後の空白と `,` の後の閉じ括弧は、上で除いている。
     is_value
 }
 
