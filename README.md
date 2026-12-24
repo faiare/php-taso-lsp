@@ -146,8 +146,8 @@ operating system's cache.
 | PHP files, including `vendor` | 5,422 | 3,505 |
 | Lines | 672,060 | 431,957 |
 | Size | 21.6 MB | 14.7 MB |
-| Process start to index ready | 98 ms | 73 ms |
-| Resident memory after indexing | 56 MiB | 44 MiB |
+| Process start to index ready | 102 ms | 80 ms |
+| Resident memory after indexing | 55 MiB | 44 MiB |
 
 Startup time and memory are medians of 10 starts. The response times below are medians of 200
 requests each, measured by a client from sending the request to parsing the response, with
@@ -155,17 +155,17 @@ requests each, measured by a client from sending the request to parsing the resp
 
 | Request | Laravel | Symfony |
 |---|---|---|
-| Hover | 0.11 ms | 0.43 ms |
-| Definition | 0.11 ms | 0.43 ms |
-| References to a method of the application | 0.48 ms | 0.87 ms |
-| References to the framework's `JsonResponse` | 2.25 ms | 1.30 ms |
-| Rename a method of the application | 0.44 ms | 0.87 ms |
-| Edit, then member completion (100 times) | 6.52 ms (419 items) | 0.60 ms (34 items) |
-| Diagnostics | 0.09 ms | 0.42 ms |
-| Semantic tokens | 0.12 ms | 0.47 ms |
-| Inlay hints | 0.08 ms | 0.41 ms |
+| Hover | 0.10 ms | 0.11 ms |
+| Definition | 0.11 ms | 0.11 ms |
+| References to a method of the application | 0.45 ms | 0.24 ms |
+| References to the framework's `JsonResponse` | 2.22 ms | 0.91 ms |
+| Rename a method of the application | 0.43 ms | 0.23 ms |
+| Edit, then member completion (100 times) | 6.03 ms (419 items) | 0.26 ms (34 items) |
+| Diagnostics | 0.08 ms | 0.09 ms |
+| Semantic tokens | 0.10 ms | 0.14 ms |
+| Inlay hints | 0.08 ms | 0.09 ms |
 | Document symbols | 0.04 ms | 0.05 ms |
-| Workspace symbols (`Controller`) | 2.98 ms | 2.30 ms |
+| Workspace symbols (`Controller`) | 2.92 ms | 2.33 ms |
 | Formatting | 0.17 ms | 0.29 ms |
 
 These are small applications and small open files; times grow with the size of the open file and
