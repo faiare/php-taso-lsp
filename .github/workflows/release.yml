@@ -24,6 +24,8 @@ jobs:
   check:
     needs: version
     uses: ./.github/workflows/check.yml
+    with:
+      macos: true
 
   draft:
     needs: check

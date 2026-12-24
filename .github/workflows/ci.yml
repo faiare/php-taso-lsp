@@ -16,3 +16,6 @@ concurrency:
 jobs:
   check:
     uses: ./.github/workflows/check.yml
+    with:
+      # 遅いので、プルリクエストでは待たない。main に取り込んだ後に確かめる。
+      macos: ${{ github.event_name != 'pull_request' }}
