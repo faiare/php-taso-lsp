@@ -20,6 +20,7 @@ use super::pointed::{Pointed, declarations, documented_members};
 use super::position::Encoding;
 use super::search::Search;
 use super::{completion, diagnostics, documentation, moved, php_files, uri};
+use crate::folders::Folders;
 use crate::index::{ClassKind, Found, Function, Index, summarize};
 use crate::infer::Symbol;
 use crate::keys::{self, App};
@@ -39,9 +40,9 @@ pub struct Document {
 /// ある時点の状態。変わらないので、別のスレッドに渡せる。
 #[derive(Clone, Default)]
 pub struct Snapshot {
-    /// 作業フォルダー。
-    pub root: Option<Arc<Path>>,
+    pub folders: Folders,
     pub index: Arc<Index>,
+    /// 名前は [`uri::opened`] で決める。
     pub documents: Arc<HashMap<PathBuf, Document>>,
 }
 
@@ -68,10 +69,15 @@ impl Snapshot {
         Project {
             index: &self.index,
             // 作業フォルダーがなければ、索引には開いたファイルしかない。どれも変えてよい。
-            root: self.root.as_deref().unwrap_or(Path::new("/")),
+            folders: &self.folders,
             read,
             cancelled,
         }
+    }
+
+    /// `uri` の指す文書の、索引などでの名前。
+    pub fn path(&self, uri: &Uri) -> Option<PathBuf> {
+        uri::name(uri, |name| self.documents.contains_key(name))
     }
 
     pub fn uri(&self, path: &Path) -> Option<Uri> {

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use mago_allocator::LocalArena;
+use php_taso_lsp::folders::Folders;
 use php_taso_lsp::index::{Index, summarize};
 use php_taso_lsp::infer::{Observer, Symbol, analyze};
 use php_taso_lsp::parse::{TextRange, parse};
@@ -819,7 +820,7 @@ fn move_every_class(sample: &str) {
             for (to, new) in &places {
                 let project = Project {
                     index: &index,
-                    root: &root,
+                    folders: &Folders::new([&root]),
                     read: &|path| match sources.get(path) {
                         Some(source) => Some(source.clone().into_bytes()),
                         None => fs::read(path).ok(),

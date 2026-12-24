@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
 
 use mago_allocator::LocalArena;
+use php_taso_lsp::folders::Folders;
 use php_taso_lsp::index::{Index, summarize};
 use php_taso_lsp::infer::{Observer, Symbol, analyze};
 use php_taso_lsp::parse::{TextRange, parse};
@@ -454,7 +455,7 @@ fn searched<T>(run: impl FnOnce(&Project) -> T) -> T {
     let index = index(&files);
     run(&Project {
         index: &index,
-        root: &root(),
+        folders: &Folders::new([root()]),
         read: &|path| {
             let name = path.strip_prefix(root()).ok()?.to_str()?;
             match files.iter().find(|(file, _)| *file == name) {
@@ -756,7 +757,7 @@ fn renaming_a_relation_edits_the_resources() {
     let cancelled = AtomicBool::new(false);
     let project = Project {
         index: &index,
-        root: &root(),
+        folders: &Folders::new([root()]),
         read: &|path| std::fs::read(path).ok(),
         cancelled: &cancelled,
     };

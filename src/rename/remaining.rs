@@ -145,9 +145,10 @@ pub(super) fn mentions<'k>(
     names: &Names,
     known: impl Iterator<Item = &'k Location>,
 ) -> Result<Vec<Location>, Stopped> {
-    // 作業フォルダーがなければ、`root` はディスク全体を指す。
-    let is_whole_disk = project.root.parent().is_none();
-    if is_whole_disk || names.symbols.is_empty() && names.namespaces.is_empty() {
+    // ディスク全体は調べない。
+    let mut folders = project.folders.iter().peekable();
+    let is_unlimited = folders.peek().is_none() || folders.any(|folder| folder.parent().is_none());
+    if is_unlimited || names.symbols.is_empty() && names.namespaces.is_empty() {
         return Ok(Vec::new());
     }
     let indexed = names.candidates(project).into_iter();
@@ -211,10 +212,11 @@ fn proceed(project: &Project) -> Result<(), Stopped> {
 /// 調べるファイル。シンボリックリンクはたどらない。
 fn files(project: &Project) -> Result<Vec<PathBuf>, Stopped> {
     let mut files = Vec::new();
-    let mut pending = vec![project.root.to_owned()];
+    let is_folder = |path: &Path| project.folders.iter().any(|folder| folder == path);
+    let mut pending: Vec<PathBuf> = project.folders.iter().map(Path::to_owned).collect();
     while let Some(directory) = pending.pop() {
         proceed(project)?;
-        let is_root = directory == project.root;
+        let is_root = is_folder(&directory);
         for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
             let Ok(kind) = entry.file_type() else {
                 continue;
@@ -222,8 +224,10 @@ fn files(project: &Project) -> Result<Vec<PathBuf>, Stopped> {
             let name = entry.file_name();
             let is_in = |names: &[&str]| names.iter().any(|skipped| name == *skipped);
             if kind.is_dir() {
-                if !is_in(&SKIPPED) && !(is_root && is_in(&SKIPPED_AT_ROOT)) {
-                    pending.push(entry.path());
+                let path = entry.path();
+                // 中にある別のフォルダーは、それとして調べる。
+                if !is_in(&SKIPPED) && !(is_root && is_in(&SKIPPED_AT_ROOT)) && !is_folder(&path) {
+                    pending.push(path);
                 }
             } else if kind.is_file() && is_searched(&entry) {
                 files.push(entry.path());

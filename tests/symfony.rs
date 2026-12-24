@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
 
 use mago_allocator::LocalArena;
+use php_taso_lsp::folders::Folders;
 use php_taso_lsp::index::{Index, summarize};
 use php_taso_lsp::infer::{Observer, Symbol, analyze};
 use php_taso_lsp::parse::{TextRange, parse};
@@ -565,7 +566,7 @@ fn strings_are_found_and_renamed() {
     let cancelled = AtomicBool::new(false);
     let project = Project {
         index: &index,
-        root: &root(),
+        folders: &Folders::new([root()]),
         read: &|file| {
             if file == path {
                 Some(source.clone().into_bytes())

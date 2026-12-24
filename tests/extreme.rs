@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 use mago_allocator::LocalArena;
 use php_taso_lsp::completion::{complete, signature};
 use php_taso_lsp::diagnostics::diagnose;
+use php_taso_lsp::folders::Folders;
 use php_taso_lsp::index::Index;
 use php_taso_lsp::infer::{Observer, Symbol, analyze};
 use php_taso_lsp::parse::{Syntax, TextRange, parse};
@@ -68,7 +69,7 @@ fn visit_source(path: &str, source: &str) -> Option<Type> {
 
     let project = Project {
         index: &index,
-        root: Path::new("/"),
+        folders: &Folders::new(["/"]),
         read: &|_| Some(source.as_bytes().to_vec()),
         cancelled: &AtomicBool::new(false),
     };

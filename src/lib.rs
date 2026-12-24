@@ -7,6 +7,7 @@ mod composer;
 pub mod diagnostics;
 pub mod docblock;
 pub mod documented;
+pub mod folders;
 mod framework;
 mod header;
 pub mod hint;

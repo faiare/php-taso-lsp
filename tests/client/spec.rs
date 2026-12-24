@@ -3,6 +3,7 @@
 //!
 //! 仕様の型を手で書き写さない。`lsp-types` は 3.17 までなので、照合に使わない。
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use serde_json::{Map, Value, json};
@@ -420,7 +421,39 @@ fn check_announced(announced: &Value, capabilities: &Value) -> Checked {
         !announced["renameProvider"].is_object()
             || at_path(capabilities, "textDocument.rename.prepareSupport") == true,
         "RenameOptions は prepareSupport のある相手だけ",
+    )?;
+    ensure(
+        announced["workspace"].get("workspaceFolders").is_none()
+            || at_path(capabilities, "workspace.workspaceFolders") == true,
+        "作業フォルダーを扱わない相手に、足し引きを知らせるように頼んだ",
     )
+}
+
+/// `file:` でない文書は、相手の開いたもの（`opened`）を、書かれたままの URI でだけ指せる。ファイルの操作は、
+/// ディスクにあるものだけにできる。
+pub fn check_uris(result: &Value, opened: &HashSet<String>) -> Checked {
+    let is_file = |uri: &str| uri.starts_with("file:");
+    let check = |uri: &str| {
+        ensure(
+            is_file(uri) || opened.contains(uri),
+            &format!("開いていない文書を指した: {uri}"),
+        )
+    };
+    match result {
+        Value::Array(items) => items.iter().try_for_each(|item| check_uris(item, opened)),
+        Value::Object(items) => items.iter().try_for_each(|(name, value)| {
+            match (name.as_str(), value) {
+                ("uri" | "targetUri", Value::String(uri)) => check(uri)?,
+                ("oldUri" | "newUri", Value::String(uri)) => {
+                    ensure(is_file(uri), &format!("ファイルでないものの操作: {uri}"))?;
+                }
+                ("changes", Value::Object(changes)) => changes.keys().try_for_each(|k| check(k))?,
+                _ => {}
+            }
+            check_uris(value, opened)
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// `accepted` は、相手の受け取れる形式。書いていないときの決まりは仕様にないので、装飾のない

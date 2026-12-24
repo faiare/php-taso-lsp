@@ -14,7 +14,7 @@ use mago_allocator::LocalArena;
 use mago_syntax::cst::Program;
 
 use crate::framework::{COMPONENTS, component_class};
-use crate::index::Index;
+use crate::index::{Class, Index};
 use crate::infer::{KeyKind, Observer, analyze};
 use crate::parse::{Syntax, TextRange, parse};
 use routes::Routes;
@@ -80,10 +80,13 @@ impl<'a> App<'a> {
     /// ファイル `path` のあるアプリ。Laravel のアプリの中でなければ `None`。
     #[must_use]
     pub fn of(path: &'a Path, index: &'a Index, read: &'a Read<'a>) -> Option<Self> {
-        let mut directories = path.ancestors().skip(1);
-        let root = directories
-            .find(|directory| index.file(&directory.join("bootstrap/app.php")).is_some())?;
+        let root = root_of(path, index)?;
         Some(Self { index, read, root })
+    }
+
+    /// `path` が、別のアプリの中にあるか。作業フォルダーが複数あると、索引にはほかのアプリもある。
+    fn is_elsewhere(&self, path: &Path) -> bool {
+        root_of(path, self.index).is_some_and(|root| root != self.root)
     }
 
     /// `written` の指す場所。翻訳では、言語ごとにある。
@@ -156,6 +159,7 @@ impl<'a> App<'a> {
                 // Laravel を使わないパッケージの、同じ名前のメソッドは関係ない。
                 !path.starts_with(&framework)
                     && (!path.starts_with(&vendor) || laravel.contains(path))
+                    && !self.is_elsewhere(path)
             })
         };
         if ["addExtension", "addLocation", "prependLocation", "setPaths"]
@@ -177,6 +181,7 @@ impl<'a> App<'a> {
             let mut files = self.index.files_with("paths");
             files.any(|path| {
                 !path.starts_with(&framework)
+                    && !self.is_elsewhere(path)
                     && (self.read)(path).is_some_and(|source| changes_view_paths(&source))
             })
         }
@@ -215,18 +220,19 @@ impl<'a> App<'a> {
 
     /// `<x-…>` の `…`。
     fn components(&self) -> Vec<Key> {
+        let is_inside = |(path, _): &(&Path, &Class)| path.starts_with(self.root);
         let classes = self.index.all_classes().filter_map(|class| {
             let name = class.name.strip_prefix(COMPONENTS)?;
-            let (path, class) = self.index.classes(&class.name).next()?;
+            let mut declared = self.index.classes(&class.name);
+            let (path, class) =
+                declared.find_map(|(path, class)| Some((path?, class)).filter(is_inside))?;
             Some(Key {
                 name: kebab(name),
-                path: path?.to_owned(),
+                path: path.to_owned(),
                 range: class.range,
             })
         });
-        let mut found: Vec<Key> = classes
-            .filter(|key| key.path.starts_with(self.root))
-            .collect();
+        let mut found: Vec<Key> = classes.collect();
         found.extend(self.views().into_iter().filter_map(|view| {
             let name = view.name.strip_prefix("components.")?;
             Some(Key {
@@ -251,11 +257,22 @@ impl<'a> App<'a> {
     /// `<x-component>` が受け取る属性。コンストラクターの引数か、テンプレートの `@props` に書いたもの。
     #[must_use]
     pub fn attributes(&self, component: &str) -> Vec<String> {
-        if let Some(class) = component_class(self.index, component) {
-            let constructor = self.index.method(&class.name, "__construct");
+        let class = component_class(self.index, component).and_then(|class| {
+            let mut declared = self.index.classes(&class.name);
+            declared.find(|(path, _)| path.is_none_or(|path| !self.is_elsewhere(path)))
+        });
+        if let Some((_, class)) = class {
+            // 名前で引くと、別のアプリの同じ名前のクラスのものになることがある。
+            let mut own = class.methods.iter();
+            let own = own.find(|method| method.name.eq_ignore_ascii_case("__construct"));
+            let constructor = own.or_else(|| {
+                let mut ancestors = class.direct_ancestors();
+                let found = ancestors.find_map(|name| self.index.method(name, "__construct"));
+                Some(found?.member)
+            });
             let parameters = constructor
                 .into_iter()
-                .flat_map(|found| &found.member.parameters);
+                .flat_map(|constructor| &constructor.parameters);
             return parameters.map(|parameter| kebab(&parameter.name)).collect();
         }
         let mut found = Vec::new();
@@ -390,6 +407,12 @@ impl<'a> App<'a> {
         }
         found
     }
+}
+
+/// ファイル `path` のあるアプリの場所。
+fn root_of<'p>(path: &'p Path, index: &Index) -> Option<&'p Path> {
+    let mut directories = path.ancestors().skip(1);
+    directories.find(|directory| index.file(&directory.join("bootstrap/app.php")).is_some())
 }
 
 /// 設定の `view.paths` を書き換えているか。読むだけのものは除く。

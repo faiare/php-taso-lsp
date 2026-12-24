@@ -91,8 +91,10 @@ struct Step {
 /// 取り消したときと、候補のファイルを読めないとき。
 pub fn moved(project: &Project, moves: &[(PathBuf, PathBuf)]) -> Result<Moved, Stopped> {
     let mut result = Moved::default();
-    let composer = (project.read)(&project.root.join("composer.json"));
-    let autoload = Autoload::read(project.root, &composer.unwrap_or_default());
+    let autoload = Autoload::read(project.folders.iter().map(|folder| {
+        let composer = (project.read)(&folder.join("composer.json"));
+        (folder, composer.unwrap_or_default())
+    }));
     let mut steps = Vec::new();
     for (from, to) in destinations(project.index, moves, &mut result) {
         if project.is_outside(&from) {

@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
 
 use mago_allocator::LocalArena;
+use php_taso_lsp::folders::Folders;
 use php_taso_lsp::index::Index;
 use php_taso_lsp::infer::{Observer, Symbol, analyze};
 use php_taso_lsp::parse::{TextRange, parse};
@@ -2041,7 +2042,7 @@ fn samples_have_the_same_answers_as_the_library() {
         let cancelled = AtomicBool::new(false);
         let project = Project {
             index: &index,
-            root: &root,
+            folders: &Folders::new([&root]),
             read: &|path| fs::read(path).ok(),
             cancelled: &cancelled,
         };
