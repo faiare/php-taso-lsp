@@ -6,6 +6,7 @@
 mod comments;
 mod lines;
 mod selection;
+pub mod template;
 
 use mago_allocator::LocalArena;
 use mago_database::file::File;
@@ -102,6 +103,18 @@ pub fn format(source: &str, range: Option<TextRange>, options: Options) -> Optio
         !parse(&arena, edited.as_bytes()).has_errors()
     };
     is_sound.then_some(edits)
+}
+
+/// Blade の `source` を整形する編集。読めないか、整形すると意味が変わるか、大きすぎるなら `None`。
+#[must_use]
+pub fn format_blade(source: &str, options: Options) -> Option<Vec<Edit>> {
+    if source.len() > MAX_SIZE {
+        return None;
+    }
+    let newlines = Newlines::of(source)?;
+    let tab_width = options.tab_width.clamp(1, MAX_TAB_WIDTH);
+    let output = template::format(source, true, tab_width, options.uses_tabs)?;
+    Some(newlines.edits(source, 0, &output))
 }
 
 /// 並べ直した `source`。改行は `\n`。

@@ -1,0 +1,5 @@
+error-section-closed
+error-session
+unclosed-error-component
+unclosed-error-nested
+unclosed-error-section

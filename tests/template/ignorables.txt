@@ -1,0 +1,7 @@
+boost/resources/boost/guidelines/core
+envoy/Envoy
+mail/resources/views/emails/message
+mail-markdown/resources/views/emails/message
+node_modules/some-pkg/lib
+plain-text-email/resources/views/emails/notification
+storage/framework/views/cached

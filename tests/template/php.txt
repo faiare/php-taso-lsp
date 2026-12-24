@@ -1,0 +1,15 @@
+block-then-directive-blank-line
+concat-spacing
+fqcn-attributes
+fqcn-directive-args
+fqcn-echoes
+fqcn-island-existing-import
+fqcn-nested-directives
+fqcn-php-block
+fqcn-sfc-class
+js-json
+not-operator
+property-wrap
+raw-tags
+use-imports
+⚡counter

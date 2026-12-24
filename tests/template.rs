@@ -1,0 +1,169 @@
+//! HTML に PHP か Blade を書いたものの整形。
+//!
+//! Pint の例のうち、通るものを `template/<分類>.txt` に並べてあり、後退すると失敗する。`UPDATE_PASSING=1` で
+//! 書き直す。違いは、`SHOW_FAILURES=<名前の一部>` と `-- --nocapture` で見る。
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use std::{env, fs};
+
+use php_taso_lsp::formatting::template::{format, is_left_alone};
+
+fn root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn entries(directory: &Path) -> Vec<PathBuf> {
+    let read = fs::read_dir(directory).unwrap_or_else(|error| panic!("{directory:?}: {error}"));
+    let mut entries: Vec<_> = read.map(|entry| entry.unwrap().path()).collect();
+    entries.sort();
+    entries
+}
+
+/// `directory` の下の、整形前の例。
+fn examples(directory: &Path) -> Vec<PathBuf> {
+    let found = entries(directory).into_iter().flat_map(|path| {
+        if path.is_dir() {
+            return examples(&path);
+        }
+        let is_example = path.extension().is_some_and(|extension| extension == "php");
+        is_example.then_some(path).into_iter().collect()
+    });
+    found.collect()
+}
+
+fn blade(source: &str) -> Option<String> {
+    format(source, true, 4, false)
+}
+
+/// 違う行だけを、`-`（期待）と `+`（結果）で並べる。
+fn differences(expected: &str, actual: &str) -> String {
+    let (expected, actual): (Vec<_>, Vec<_>) =
+        (expected.lines().collect(), actual.lines().collect());
+    let same = expected
+        .iter()
+        .zip(&actual)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut text = String::new();
+    for line in expected.iter().skip(same).take(12) {
+        writeln!(text, "- {line}").unwrap();
+    }
+    for line in actual.iter().skip(same).take(12) {
+        writeln!(text, "+ {line}").unwrap();
+    }
+    text
+}
+
+#[test]
+fn the_examples_of_pint_that_passed_still_pass() {
+    let shown = env::var("SHOW_FAILURES").ok();
+    let (mut passed, mut total) = (0, 0);
+    let mut regressions = Vec::new();
+    for group in entries(&root().join("tests/fixtures/pint/blade")) {
+        let name = group.file_name().unwrap().to_str().unwrap().to_owned();
+        let mut passing = String::new();
+        let list = root().join(format!("tests/template/{name}.txt"));
+        let before = fs::read_to_string(&list).unwrap_or_default();
+        let (mut group_passed, mut group_total) = (0, 0);
+        for path in examples(&group) {
+            let example = path.strip_prefix(&group).unwrap().to_str().unwrap();
+            let example = example.strip_suffix(".blade.php").unwrap();
+            group_total += 1;
+            let source = fs::read_to_string(&path).unwrap();
+            let expected = fs::read_to_string(path.with_extension("php.expected")).unwrap();
+            let actual = if is_left_alone(&path) {
+                Some(source)
+            } else {
+                blade(&source)
+            };
+            if actual.as_ref() == Some(&expected) {
+                group_passed += 1;
+                writeln!(passing, "{example}").unwrap();
+                continue;
+            }
+            let full = format!("{name}/{example}");
+            if shown.as_ref().is_some_and(|shown| full.contains(shown)) {
+                let actual = actual.as_deref().unwrap_or("（整形しない）");
+                println!("== {full}\n{}", differences(&expected, actual));
+            }
+            if before.lines().any(|line| line == example) {
+                regressions.push(full);
+            }
+        }
+        println!("{name}: {group_passed}/{group_total}");
+        passed += group_passed;
+        total += group_total;
+        if env::var_os("UPDATE_PASSING").is_some() {
+            fs::write(&list, passing).unwrap();
+        }
+    }
+    println!("合計: {passed}/{total}");
+    if env::var_os("UPDATE_PASSING").is_none() {
+        assert!(regressions.is_empty(), "通らなくなった: {regressions:?}");
+    }
+}
+
+#[test]
+fn formatted_examples_do_not_change_again() {
+    let mut changed = Vec::new();
+    for path in examples(&root().join("tests/fixtures/pint/blade")) {
+        let once = blade(&fs::read_to_string(&path).unwrap());
+        if once
+            .as_ref()
+            .is_some_and(|once| blade(once).as_ref() != Some(once))
+        {
+            changed.push(path);
+        }
+    }
+    assert!(changed.is_empty(), "{changed:#?}");
+}
+
+#[test]
+fn repeated_unfinished_parts_do_not_take_long() {
+    let parts = [
+        "<",
+        "</",
+        "<a ",
+        "<li>",
+        "<div>",
+        "</div>",
+        "{{",
+        "{{ $a }}",
+        "@x(",
+        "@x(1",
+        "@if(1) ",
+        "@if(1) @endif",
+        "@section('a') ",
+        "@else ",
+        "@endx ",
+        "<?php ",
+        "<?php if (1) { ?>",
+        "<?= 1",
+        "<a @x( ",
+        "<a {{ $a }}",
+        "<a b='",
+        "<script>",
+        "<{{ $a }} ",
+        "@@",
+        "@{{",
+        "<!--",
+        "a ",
+        "\n",
+        "@php ",
+        "@switch(1) @case(1) ",
+        "<b>a</b>",
+        "<p @x ",
+    ];
+    for part in parts {
+        let source = part.repeat(200_000 / part.len());
+        let began = Instant::now();
+        for is_blade in [true, false] {
+            // 答えは問わない。
+            let _ = format(&source, is_blade, 4, false);
+        }
+        let elapsed = began.elapsed();
+        assert!(elapsed < Duration::from_secs(5), "{part}: {elapsed:?}");
+    }
+}

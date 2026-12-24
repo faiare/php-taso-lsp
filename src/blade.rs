@@ -1048,7 +1048,7 @@ impl<'a> Reader<'a> {
     fn arguments(&mut self, open: usize) {
         let first = self.tokens.len();
         if self.wasted <= MAX_WASTED {
-            if let Some(end) = self.balanced(open) {
+            if let Some(end) = balanced(self.source, open, |token| self.tokens.push_back(token)) {
                 self.at = end;
                 return;
             }
@@ -1069,36 +1069,54 @@ impl<'a> Reader<'a> {
             self.mark(T::RightParenthesis, self.at);
         }
     }
+}
 
-    /// `open` の `(` と対になる `)` の終わり。PHP の式に出てこないものがあれば、閉じていない。
-    fn balanced(&mut self, open: usize) -> Option<usize> {
-        let input = Input::anchored_at(FILE, &self.source[open..], position(open));
-        let mut lexer = Lexer::scripting(input, LexerSettings::default());
-        let mut depth = 0_usize;
-        let mut previous: Option<Token> = None;
-        while let Some(Ok(token)) = lexer.advance() {
-            let touched = previous.filter(|before| end_of(before) == token.start.offset as usize);
-            match (touched.map(|token| token.kind), token.kind) {
-                (_, T::CloseTag)
-                | (Some(T::LeftBrace), T::LeftBrace)
-                | (Some(T::LessThan), T::Slash) => return None,
-                (Some(T::LeftBrace), T::Bang)
-                    if self.source[token.start.offset as usize..].starts_with(b"!!") =>
-                {
-                    return None;
-                }
-                (_, T::LeftParenthesis) => depth += 1,
-                (_, T::RightParenthesis) => depth -= 1,
-                _ => {}
+/// `open` の `(` と対になる `)` の終わり。PHP の式に出てこないものがあれば、閉じていない。読んだ字句を
+/// `seen` に渡す。
+pub(crate) fn balanced<'a>(
+    source: &'a [u8],
+    open: usize,
+    mut seen: impl FnMut(Token<'a>),
+) -> Option<usize> {
+    let input = Input::anchored_at(FILE, &source[open..], position(open));
+    let mut lexer = Lexer::scripting(input, LexerSettings::default());
+    let mut depth = 0_usize;
+    let mut previous: Option<Token> = None;
+    while let Some(Ok(token)) = lexer.advance() {
+        let touched = previous.filter(|before| end_of(before) == token.start.offset as usize);
+        match (touched.map(|token| token.kind), token.kind) {
+            (_, T::CloseTag)
+            | (Some(T::LeftBrace), T::LeftBrace)
+            | (Some(T::LessThan), T::Slash) => return None,
+            (Some(T::LeftBrace), T::Bang)
+                if source[token.start.offset as usize..].starts_with(b"!!") =>
+            {
+                return None;
             }
-            self.tokens.push_back(token);
-            if depth == 0 {
-                return Some(end_of(&token));
-            }
-            previous = Some(token);
+            (_, T::LeftParenthesis) => depth += 1,
+            (_, T::RightParenthesis) => depth -= 1,
+            _ => {}
         }
-        None
+        seen(token);
+        if depth == 0 {
+            return Some(end_of(&token));
+        }
+        previous = Some(token);
     }
+    None
+}
+
+/// `start` の `<?php` か `<?=` の後ろの、`?>` の範囲。閉じていなければ `None`。
+pub(crate) fn island_end(source: &[u8], start: usize) -> Option<(usize, usize)> {
+    let input = Input::anchored_at(FILE, &source[start..], position(start));
+    let mut lexer = Lexer::new(input, LexerSettings::default());
+    while let Some(token) = next(&mut lexer) {
+        if token.kind == T::CloseTag {
+            let at = token.start.offset as usize;
+            return Some((at, at + 2));
+        }
+    }
+    None
 }
 
 const FILE: FileId = FileId::zero();
@@ -1112,7 +1130,7 @@ fn end_of(token: &Token) -> usize {
 }
 
 /// `<?xml` などは、PHP の始まりとみなさない。
-fn is_php(rest: &[u8]) -> bool {
+pub(crate) fn is_php(rest: &[u8]) -> bool {
     let is_open = rest
         .get(..5)
         .is_some_and(|tag| tag.eq_ignore_ascii_case(b"<?php"));

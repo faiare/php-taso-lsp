@@ -1,0 +1,5 @@
+comment-only
+empty
+newlines-only
+text-only
+whitespace-only

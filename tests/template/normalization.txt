@@ -1,0 +1,4 @@
+blank-lines
+crlf
+tabs
+trailing-newline

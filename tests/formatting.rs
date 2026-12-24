@@ -645,7 +645,9 @@ fn the_server_answers_no_edits_or_null() {
     for (name, text, expected) in [
         ("tidy.php", "<?php\n\n$a = 1;\n", json!([])),
         ("broken.php", "<?php\n\n$a = ;\n", Value::Null),
-        ("view.blade.php", "<div>{{ $a }}</div>\n", Value::Null),
+        ("view.blade.php", "<div>{{ $a }}</div>\n", json!([])),
+        ("broken.blade.php", "<div>{{ $a </div>\n", Value::Null),
+        ("Envoy.blade.php", "@task('a')\nls\n@endtask\n", Value::Null),
     ] {
         let path = root.join(name);
         client.did_open(&path, text);
@@ -653,6 +655,22 @@ fn the_server_answers_no_edits_or_null() {
     }
     let missing = root.join("missing.php");
     assert_eq!(ask(&mut client, &missing, None), Value::Null);
+}
+
+#[test]
+fn the_server_formats_blade() {
+    let root = project("formatting_blade", &[]);
+    let mut client = Client::open(&root, &json!({}));
+    let path = root.join("view.blade.php");
+    let text = "<ul>\r\n@foreach($a as $b)\r\n<li>{{$b}}</li>\r\n@endforeach\r\n</ul>\r\n";
+    client.did_open(&path, text);
+    let edits = ask(&mut client, &path, None);
+    assert_eq!(
+        applied(text, &edits, false),
+        "<ul>\r\n    @foreach ($a as $b)\r\n        <li>{{ $b }}</li>\r\n    @endforeach\r\n</ul>\r\n"
+    );
+    let selected = selection(text, "<li>", "</li>");
+    assert_eq!(ask(&mut client, &path, Some(selected)), Value::Null);
 }
 
 #[test]
