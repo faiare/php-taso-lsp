@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use mago_allocator::LocalArena;
+use php_taso_lsp::folders::Folders;
 use php_taso_lsp::index::{Index, summarize};
 use php_taso_lsp::infer::Symbol;
 use php_taso_lsp::parse::{TextRange, parse};
@@ -78,7 +79,7 @@ impl Marked {
     pub fn project<T>(&self, run: impl FnOnce(&Project) -> T) -> T {
         run(&Project {
             index: &self.index,
-            root: Path::new("/p"),
+            folders: &Folders::new(["/p"]),
             read: &|path| Some(self.sources.get(path)?.clone().into_bytes()),
             cancelled: &AtomicBool::new(false),
         })

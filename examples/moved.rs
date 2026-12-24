@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 use std::{env, fs, io};
 
+use php_taso_lsp::folders::Folders;
 use php_taso_lsp::project::index_directory;
 use php_taso_lsp::references::Project;
 use php_taso_lsp::rename::moved;
@@ -33,7 +34,7 @@ fn main() -> io::Result<()> {
     let index = index_directory(root)?;
     let project = Project {
         index: &index,
-        root,
+        folders: &Folders::new([root]),
         read: &|path| fs::read(path).ok(),
         cancelled: &AtomicBool::new(false),
     };

@@ -6,6 +6,7 @@
 mod completion;
 mod diagnostics;
 mod documentation;
+mod folders;
 mod implementation;
 mod moved;
 mod php_files;
@@ -28,8 +29,9 @@ use std::thread;
 
 use lsp_server::{ErrorCode, Message, Notification, Request, RequestId, Response, ResponseError};
 use lsp_types::notification::{
-    Cancel, DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument,
-    DidOpenTextDocument, Exit, Initialized, Notification as _, Progress, ShowMessage,
+    Cancel, DidChangeTextDocument, DidChangeWatchedFiles, DidChangeWorkspaceFolders,
+    DidCloseTextDocument, DidOpenTextDocument, Exit, Initialized, Notification as _, Progress,
+    ShowMessage,
 };
 use lsp_types::request::{
     Completion, DocumentDiagnosticRequest, DocumentHighlightRequest, GotoDefinition,
@@ -46,7 +48,7 @@ use lsp_types::{
     SignatureHelpOptions, TextDocumentPositionParams, TextDocumentSyncCapability,
     TextDocumentSyncKind, TextDocumentSyncOptions, Uri, VersionedTextDocumentIdentifier, WatchKind,
     WorkDoneProgress, WorkDoneProgressBegin, WorkDoneProgressCreateParams, WorkDoneProgressEnd,
-    WorkDoneProgressOptions, WorkDoneProgressReport,
+    WorkDoneProgressOptions, WorkDoneProgressReport, WorkspaceServerCapabilities,
 };
 use mago_allocator::LocalArena;
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -54,7 +56,9 @@ use serde_json::{Value, json};
 
 use crate::index::{FileSummary, Index};
 use crate::parse::Syntax;
-use crate::project::{index_files, php_files, php_files_at, summarize_files, summarize_source};
+use crate::project::{
+    index_files, php_files_in, php_files_under, summarize_files, summarize_source,
+};
 use query::{Answer, Client, Document, Kind, Query, Snapshot};
 
 /// 深く入れ子になった式に備える。あふれるとプロセスごと落ちる。実際のメモリは、使った分だけ要る。
@@ -199,15 +203,6 @@ fn await_initialize(
     None
 }
 
-/// 索引を作るディレクトリ。最初の作業フォルダーで、なければ `rootUri`。
-///
-/// どちらもなければ、どこかを推測せず、開いたファイルだけを扱う。
-fn root(params: &Value) -> Option<PathBuf> {
-    let folder = &params["workspaceFolders"][0]["uri"];
-    let uri = folder.as_str().or(params["rootUri"].as_str())?;
-    uri::to_path(&uri.parse().ok()?)
-}
-
 /// まだ応えていない要求。
 struct Pending {
     id: RequestId,
@@ -267,6 +262,8 @@ struct Server {
 
     /// 知らせてほしいファイルの登録を、相手が受け付けるか。
     registers_watchers: bool,
+    /// 作業フォルダーを、相手が扱うか。
+    has_folders: bool,
     shows_progress: bool,
     reporting: Reporting,
     refreshing: Refreshing,
@@ -286,7 +283,7 @@ impl Server {
             searchers: pool("searcher", 0)?,
             background: pool("background", 0)?,
             snapshot: Snapshot {
-                root: root(params).map(Into::into),
+                folders: folders::initial(params),
                 ..Snapshot::default()
             },
             revision: 0,
@@ -297,6 +294,7 @@ impl Server {
             reading: None,
             changed: Vec::new(),
             registers_watchers: workspace["didChangeWatchedFiles"]["dynamicRegistration"] == true,
+            has_folders: workspace["workspaceFolders"] == true,
             shows_progress: capabilities["window"]["workDoneProgress"] == true,
             reporting: Reporting::Off,
             refreshing: if workspace["diagnostics"]["refreshSupport"] == true {
@@ -349,7 +347,10 @@ impl Server {
                 } else {
                     OneOf::Left(true)
                 }),
-                workspace: Some(moved::capabilities()),
+                workspace: Some(WorkspaceServerCapabilities {
+                    workspace_folders: folders::capabilities(self.has_folders),
+                    file_operations: Some(moved::capabilities()),
+                }),
                 ..ServerCapabilities::default()
             },
             server_info: Some(ServerInfo {
@@ -449,9 +450,9 @@ impl Server {
             }
             DocumentDiagnosticRequest::METHOD => {
                 match params::<DocumentDiagnosticRequest>(request.params) {
-                    Ok(params) => match uri::to_path(&params.text_document.uri) {
+                    Ok(params) => match self.snapshot.path(&params.text_document.uri) {
                         Some(path) => self.start(id, Kind::Diagnostics, path, Position::default()),
-                        // 保存していないファイルなど。`null` では応えられない。
+                        // 扱わない文書。`null` では応えられない。
                         None => self.respond(id, Ok(diagnostics::full(&[]))),
                     },
                     Err(error) => self.respond(id, Err(error)),
@@ -488,8 +489,8 @@ impl Server {
     }
 
     fn ask(&mut self, id: RequestId, kind: Kind, at: &TextDocumentPositionParams) {
-        let Some(path) = uri::to_path(&at.text_document.uri) else {
-            // 保存していないファイルなど。
+        let Some(path) = self.snapshot.path(&at.text_document.uri) else {
+            // 扱わない文書。
             return self.respond(id, Ok(Value::Null));
         };
         self.start(id, kind, path, at.position);
@@ -617,13 +618,15 @@ impl Server {
             }
             DidOpenTextDocument::METHOD => {
                 let document = params::<DidOpenTextDocument>(sent)?.text_document;
-                self.edit(&document.uri, document.version, |_| Some(document.text));
+                let path = uri::opened(&document.uri, &document.language_id);
+                let edit = |_: Option<&str>| Some(document.text);
+                self.edit(path, &document.uri, document.version, edit);
             }
             DidChangeTextDocument::METHOD => {
                 let params = params::<DidChangeTextDocument>(sent)?;
                 let encoding = self.client.encoding;
                 let VersionedTextDocumentIdentifier { uri, version } = &params.text_document;
-                self.edit(uri, *version, |before| {
+                self.edit(self.snapshot.path(uri), uri, *version, |before| {
                     let mut text = before?.to_owned();
                     for change in &params.content_changes {
                         encoding.apply(&mut text, change);
@@ -633,7 +636,7 @@ impl Server {
             }
             DidCloseTextDocument::METHOD => {
                 let uri = params::<DidCloseTextDocument>(sent)?.text_document.uri;
-                if let Some(path) = uri::to_path(&uri)
+                if let Some(path) = self.snapshot.path(&uri)
                     && Arc::make_mut(&mut self.snapshot.documents)
                         .remove(&path)
                         .is_some()
@@ -650,14 +653,27 @@ impl Server {
                         .filter_map(|change| uri::to_path(&change.uri)),
                 );
             }
+            DidChangeWorkspaceFolders::METHOD => {
+                let event = params::<DidChangeWorkspaceFolders>(sent)?.event;
+                self.change_folders(
+                    &folders::paths(&event.removed),
+                    &folders::paths(&event.added),
+                );
+            }
             _ => {}
         }
         Ok(())
     }
 
-    /// 開いているファイルの内容を、`edit` の返すものにする。
-    fn edit(&mut self, uri: &Uri, version: i32, edit: impl FnOnce(Option<&str>) -> Option<String>) {
-        let Some(path) = uri::to_path(uri) else {
+    /// 開いている文書 `path` の内容を、`edit` の返すものにする。`path` がなければ、扱わない文書。
+    fn edit(
+        &mut self,
+        path: Option<PathBuf>,
+        uri: &Uri,
+        version: i32,
+        edit: impl FnOnce(Option<&str>) -> Option<String>,
+    ) {
+        let Some(path) = path else {
             return;
         };
         let before = self.snapshot.documents.get(&path);
@@ -699,18 +715,13 @@ impl Server {
     // ディスクの内容。
 
     fn start_indexing(&mut self) {
-        let root = self.snapshot.root.clone();
+        let folders = self.snapshot.folders.clone();
         self.received += 1;
         self.reading = Some(self.received);
         let events = self.events.clone();
         self.background.spawn(move || {
             // 作業フォルダーがなくても、PHP の標準の宣言は要る。
-            let files = root.map_or_else(Vec::new, |root| {
-                php_files(&root).unwrap_or_else(|error| {
-                    eprintln!("{} を読めない: {error}", root.display());
-                    Vec::new()
-                })
-            });
+            let files = php_files_in(&folders);
             let total = files.len();
             let done = AtomicUsize::new(0);
             let index = index_files(files, || {
@@ -788,6 +799,19 @@ impl Server {
         ));
     }
 
+    /// 作業フォルダーを足し引きし、除いたものと加えたものの下を読み直す。
+    fn change_folders(&mut self, removed: &[PathBuf], added: &[PathBuf]) {
+        let folders = self.snapshot.folders.changed(removed, added);
+        if folders == self.snapshot.folders {
+            return;
+        }
+        self.snapshot.folders = folders;
+        self.revision += 1;
+        self.reload(removed.iter().chain(added).cloned());
+        // 索引が変わらなくても、どのファイルを調べるかは変わる。
+        self.refresh_diagnostics();
+    }
+
     /// `paths` をディスクから読み直す。
     fn reload(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         let before = self.changed.len();
@@ -804,19 +828,14 @@ impl Server {
         }
         self.reading = Some(self.received);
         let changed: HashSet<PathBuf> = self.changed.drain(..).collect();
-        let root = self.snapshot.root.clone();
+        let folders = self.snapshot.folders.clone();
         let events = self.events.clone();
         self.background.spawn(move || {
             let reloaded = changed
                 .into_iter()
                 .map(|path| {
                     // 開いたファイルがプロジェクトの外にあれば、閉じたら索引に残さない。
-                    let inside = root.as_ref().is_some_and(|root| path.starts_with(root));
-                    let files = if inside {
-                        php_files_at(&path)
-                    } else {
-                        Vec::new()
-                    };
+                    let files = php_files_under(&folders, &path);
                     Reloaded {
                         path,
                         files: summarize_files(files, || {}),
@@ -1002,28 +1021,5 @@ mod tests {
             Err(ErrorCode::InternalError as i32)
         );
         assert_eq!(results.recv().unwrap(), Ok(1));
-    }
-
-    #[test]
-    fn the_root_is_the_first_folder_or_the_root_uri() {
-        let root = |params: Value| super::root(&params);
-        let capabilities = serde_json::json!({});
-        let folders = serde_json::json!([
-            {"uri": "file:///a", "name": "a"}, {"uri": "file:///b", "name": "b"}
-        ]);
-        assert_eq!(
-            root(serde_json::json!({
-                "capabilities": capabilities, "rootUri": "file:///c", "workspaceFolders": folders
-            })),
-            Some("/a".into())
-        );
-        assert_eq!(
-            root(serde_json::json!({"capabilities": capabilities, "rootUri": "file:///c"})),
-            Some("/c".into())
-        );
-        assert_eq!(
-            root(serde_json::json!({"capabilities": capabilities, "rootUri": null})),
-            None
-        );
     }
 }

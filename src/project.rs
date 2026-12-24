@@ -1,5 +1,6 @@
 //! プロジェクトのファイルを読んで、索引を作る。
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -12,6 +13,7 @@ use rayon::Scope;
 use rayon::prelude::*;
 
 use crate::compact::Strings;
+use crate::folders::Folders;
 use crate::index::{FileSummary, Index, summarize_with};
 use crate::parse::Syntax;
 use crate::stubs;
@@ -71,9 +73,51 @@ fn collect<'scope>(
         .append(&mut files);
 }
 
-/// `path` が指す PHP のファイル。ディレクトリなら、その下のすべて。なければ空。
+/// `folders` の下の PHP のファイルすべて。フォルダーの順に並べ、重なる所のものは 1 度だけ入れる。
+///
+/// 読めないフォルダーは飛ばす。
 #[must_use]
-pub fn php_files_at(path: &Path) -> Vec<PathBuf> {
+pub fn php_files_in(folders: &Folders) -> Vec<PathBuf> {
+    merged(folders.iter().map(php_files_of))
+}
+
+/// `path` の指す PHP のファイルのうち、`folders` の下のもの。ディレクトリなら、その下のすべて。
+#[must_use]
+pub fn php_files_under(folders: &Folders, path: &Path) -> Vec<PathBuf> {
+    let found = if folders.iter().any(|folder| folder == path) {
+        php_files_of(path)
+    } else if folders.split(path).is_some() {
+        php_files_at(path)
+    } else {
+        Vec::new()
+    };
+    // 外側のフォルダーだけを除いたときは、内側のものが残る。
+    let inner = folders.iter().filter(|folder| *folder != path);
+    let inner = inner.filter(|folder| folder.starts_with(path));
+    merged([found].into_iter().chain(inner.map(php_files_of)))
+}
+
+fn php_files_of(folder: &Path) -> Vec<PathBuf> {
+    php_files(folder).unwrap_or_else(|error| {
+        eprintln!("作業フォルダー {} を開けない: {error}", folder.display());
+        Vec::new()
+    })
+}
+
+/// 重なりを除いてつなぐ。
+fn merged(lists: impl Iterator<Item = Vec<PathBuf>>) -> Vec<PathBuf> {
+    let mut lists = lists.filter(|list| !list.is_empty());
+    let mut all = lists.next().unwrap_or_default();
+    for mut list in lists {
+        let known: HashSet<&Path> = all.iter().map(PathBuf::as_path).collect();
+        list.retain(|path| !known.contains(&**path));
+        all.append(&mut list);
+    }
+    all
+}
+
+/// `path` が指す PHP のファイル。ディレクトリなら、その下のすべて。なければ空。
+fn php_files_at(path: &Path) -> Vec<PathBuf> {
     if path.iter().any(|name| name == GENERATED) {
         return Vec::new();
     }

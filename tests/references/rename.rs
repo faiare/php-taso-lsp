@@ -11,6 +11,7 @@ use crate::annotations::{SAMPLES, annotations};
 use crate::marked::{Marked, variable};
 use crate::symbol::{constant, method, parse_symbol, property};
 use mago_allocator::LocalArena;
+use php_taso_lsp::folders::Folders;
 use php_taso_lsp::index::{Index, summarize};
 use php_taso_lsp::infer::Symbol;
 use php_taso_lsp::parse::{TextRange, parse};
@@ -568,7 +569,7 @@ fn samples_survive_renaming_every_declaration() {
             |index: &Index, sources: &BTreeMap<PathBuf, String>, symbol: &Symbol, name: &str| {
                 let project = Project {
                     index,
-                    root: &root,
+                    folders: &Folders::new([&root]),
                     read: &|path| match sources.get(path) {
                         Some(source) => Some(source.clone().into_bytes()),
                         None => fs::read(path).ok(),
