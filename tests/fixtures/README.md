@@ -3,6 +3,7 @@
 - `phpactor/`: Phpactor のテスト（`phpactor/README.md`）。`eval_expected.php` と `eval_expected.tsv` は、その一部の期待値。
 - `laravel/`: 自作の小さな Laravel のアプリ。定義・参照・型の正解を、コードの下のコメントに書いてある。
 - `symfony/`: 同じ形の、小さな Symfony のアプリ。Laravel のサンプルにない PHP の書き方（交差型、プロパティフック、トレイトの別名、ジェネレーター、無名クラスなど）を中心にする。
+- `pint/`: Pint の Blade の整形のテスト（`pint/README.md`）。
 - `check/`: 2 つのサンプルに共通の検査。サンプルごとの動かし方は `check_laravel.php` と `check_symfony.php` に置く。
 
 ## 準備と検査

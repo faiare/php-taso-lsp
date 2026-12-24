@@ -1,0 +1,2 @@
+# 改行の種類も例の一部なので、変換しない。
+/tests/fixtures/pint/blade/** -text
