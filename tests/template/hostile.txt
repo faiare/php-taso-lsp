@@ -577,3 +577,8 @@ b
 <!-- a --><!-- b --><meta><link rel="a"><!-- c -->
 %%
 @if($a) a @endif<!-- b -->@if($b)c. @endif
+%%
+<?php $a = b(); ?>
+        <?php $c = d(); ?>
+        <?php $e == f(); ?>
+        <?php g(); ?>

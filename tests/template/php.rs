@@ -101,3 +101,16 @@ fn statements_are_arranged_like_a_file() {
         ),
     ]);
 }
+
+/// 代入は何も出力しないので、書かれた字下げの空白を残すために行をつなげない。
+#[test]
+fn assignments_stay_on_their_lines() {
+    assert_formats(&[
+        (
+            "<?php $a = A::b(); ?>\n    <?php $c=d(1); ?>\n    <?php $e = f(); ?>\n    <div>g</div>",
+            "<?php $a = A::b(); ?>\n<?php $c = d(1); ?>\n<?php $e = f(); ?>\n<div>g</div>",
+        ),
+        // 出力するかもしれない呼び出しの後の空白は残す。
+        ("<?php a(); ?>\n    b", "<?php a(); ?> b"),
+    ]);
+}
