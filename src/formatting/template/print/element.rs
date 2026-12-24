@@ -1,12 +1,11 @@
 //! 要素。
 
-use super::edge::Sides;
-use super::{attribute, between, is_inline, is_tall, raw};
+use super::{Edges, attribute, block, children, is_inline, is_tall, raw, space};
 use crate::formatting::template::display;
 use crate::formatting::template::layout::Layout;
 use crate::formatting::template::tree::{Children, Content, Element, Gap, Node, Tag};
 
-pub fn element<'a>(layout: &mut Layout<'a>, element: &Element<'a>, outside: Sides) {
+pub fn element<'a>(layout: &mut Layout<'a>, element: &Element<'a>) {
     let tag = &element.tag;
     match &element.content {
         Content::Void => opening(layout, tag),
@@ -26,47 +25,38 @@ pub fn element<'a>(layout: &mut Layout<'a>, element: &Element<'a>, outside: Side
             children: inside,
             close,
         } => layout.anchored(|layout| {
-            layout.group(|layout| filled(layout, tag, inside, close, outside));
+            layout.group(|layout| filled(layout, tag, inside, close));
         }),
     }
 }
 
 /// 中身のある要素。
-fn filled<'a>(
-    layout: &mut Layout<'a>,
-    tag: &Tag<'a>,
-    inside: &Children<'a>,
-    close: &'a str,
-    outside: Sides,
-) {
+fn filled<'a>(layout: &mut Layout<'a>, tag: &Tag<'a>, inside: &Children<'a>, close: &'a str) {
     opening(layout, tag);
-    if must_break(tag, inside) {
+    let trims = display::trims_inside(tag.name);
+    let edges = Edges {
+        is_line: false,
+        start: trims,
+        end: trims,
+    };
+    if must_break(tag, inside, edges) {
         layout.break_open();
     }
-    let trims = display::trims_inside(tag.name);
-    // 行の中の要素では、外の後ろにある空白を、中に移さない。
-    let sides = if trims {
-        Sides::FREE
-    } else {
-        Sides {
-            after: outside.ends_line,
-            ..outside
-        }
-    };
-    let edge = |layout: &mut Layout<'a>, gap: Gap, is_line: bool| match gap {
+    // `at` は、端の節の前（後ろの端では、節の数）。
+    let edge = |layout: &mut Layout<'a>, gap: Gap, node: &Node, at: usize| match gap {
         _ if trims => layout.soft_line(),
-        Gap::None | Gap::Eaten if is_line => layout.soft_line(),
-        Gap::None | Gap::Eaten => {}
+        Gap::None | Gap::Eaten => {
+            if is_tall(node) && space::is_free(inside, at, edges) {
+                layout.soft_line();
+            }
+        }
         _ => layout.line(),
     };
-    // いつも行を占めるものが端にあれば、画面に出ない所に改行を足す。
-    let last = inside.nodes.last();
-    let starts_line = sides.before && is_tall(&inside.nodes[0].node);
-    let ends_line = sides.after && last.is_some_and(|last| is_tall(&last.node));
+    let (count, last) = (inside.nodes.len(), &inside.nodes[inside.nodes.len() - 1]);
     let content = |layout: &mut Layout<'a>| {
-        edge(layout, inside.nodes[0].gap, starts_line);
+        edge(layout, inside.nodes[0].gap, &inside.nodes[0].node, 0);
         layout.start();
-        between(layout, inside, false, sides);
+        children(layout, inside, edges);
     };
     let content = |layout: &mut Layout<'a>| {
         if display::indents_children(tag.name) {
@@ -75,7 +65,7 @@ fn filled<'a>(
             content(layout);
         }
         if !close.is_empty() {
-            edge(layout, inside.end, ends_line);
+            edge(layout, inside.end, &last.node, count);
             closing(layout, close);
         }
     };
@@ -88,8 +78,12 @@ fn filled<'a>(
 }
 
 /// 1 行に収まっても折るか。
-fn must_break(tag: &Tag, inside: &Children) -> bool {
-    if display::breaks_children(tag.name) || inside.nodes.iter().any(|child| is_tall(&child.node)) {
+fn must_break(tag: &Tag, inside: &Children, edges: Edges) -> bool {
+    let is_always_tall = |node: &Node| is_tall(node) && !matches!(node, Node::Block(_));
+    if display::breaks_children(tag.name)
+        || inside.nodes.iter().any(|child| is_always_tall(&child.node))
+        || block::breaks_around(inside, edges)
+    {
         return true;
     }
     let has_deep_child = inside.nodes.iter().any(|child| match &child.node {

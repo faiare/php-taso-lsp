@@ -88,7 +88,7 @@ fn a_block_that_touches_text_stays_there() {
     );
     check(
         "<p>{{ $a }}@if($b)<sup>1</sup> <i>x</i>@endif c</p>",
-        "<p>\n    {{ $a }}@if ($b)<sup>1</sup> <i>x</i>\n    @endif\n    c\n</p>\n",
+        "<p>{{ $a }}@if ($b)<sup>1</sup> <i>x</i> @endif c</p>\n",
     );
     // 繰り返しの中身どうしの間にも、空白を足さない。
     check(
