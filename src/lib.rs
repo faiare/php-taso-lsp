@@ -22,4 +22,5 @@ pub mod references;
 pub mod rename;
 pub mod server;
 pub mod stubs;
+pub mod symbols;
 pub mod types;

@@ -14,6 +14,7 @@ mod pointed;
 mod position;
 mod query;
 mod search;
+mod symbols;
 mod uri;
 mod writer;
 
@@ -34,10 +35,11 @@ use lsp_types::notification::{
     ShowMessage,
 };
 use lsp_types::request::{
-    Completion, DocumentDiagnosticRequest, DocumentHighlightRequest, GotoDefinition,
-    GotoImplementation, HoverRequest, Initialize, PrepareRenameRequest, References,
+    Completion, DocumentDiagnosticRequest, DocumentHighlightRequest, DocumentSymbolRequest,
+    GotoDefinition, GotoImplementation, HoverRequest, Initialize, PrepareRenameRequest, References,
     RegisterCapability, Rename, Request as _, ResolveCompletionItem, Shutdown,
     SignatureHelpRequest, WillRenameFiles, WorkDoneProgressCreate, WorkspaceDiagnosticRefresh,
+    WorkspaceSymbolRequest,
 };
 use lsp_types::{
     CompletionOptions, DiagnosticOptions, DiagnosticServerCapabilities,
@@ -338,6 +340,8 @@ impl Server {
                 )),
                 references_provider: Some(OneOf::Left(true)),
                 document_highlight_provider: Some(OneOf::Left(true)),
+                document_symbol_provider: Some(OneOf::Left(true)),
+                workspace_symbol_provider: Some(OneOf::Left(true)),
                 // 相手が使わないなら、`prepareRename` のことは書けない。
                 rename_provider: Some(if self.client.prepares_rename {
                     OneOf::Right(RenameOptions {
@@ -455,6 +459,23 @@ impl Server {
                         // 扱わない文書。`null` では応えられない。
                         None => self.respond(id, Ok(diagnostics::full(&[]))),
                     },
+                    Err(error) => self.respond(id, Err(error)),
+                }
+                return;
+            }
+            DocumentSymbolRequest::METHOD => {
+                params::<DocumentSymbolRequest>(request.params).map(|params| {
+                    let start = Position::default();
+                    let at = TextDocumentPositionParams::new(params.text_document, start);
+                    (Kind::Outline, at)
+                })
+            }
+            WorkspaceSymbolRequest::METHOD => {
+                match params::<WorkspaceSymbolRequest>(request.params) {
+                    Ok(params) => {
+                        let kind = Kind::Symbols(params.query);
+                        self.start(id, kind, PathBuf::new(), Position::default());
+                    }
                     Err(error) => self.respond(id, Err(error)),
                 }
                 return;
@@ -700,14 +721,15 @@ impl Server {
 
     /// 開いているファイルの内容が変わった。前の内容の位置を尋ねた要求には、もう答えられない。
     ///
-    /// 診断は位置を尋ねないので、いまの内容で作り直す。
+    /// 診断とアウトラインは位置を尋ねないので、いまの内容で作り直す。
     fn content_changed(&mut self, path: &Path) {
         self.revision += 1;
         self.abandon(
             ErrorCode::ContentModified,
             "内容が変わった",
             |request| {
-                request.query.path == path && !matches!(request.query.kind, Kind::Diagnostics)
+                request.query.path == path
+                    && !matches!(request.query.kind, Kind::Diagnostics | Kind::Outline)
             },
         );
     }

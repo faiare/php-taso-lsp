@@ -183,10 +183,49 @@ fn the_checker_accepts_samples_and_rejects_mistakes() {
             json!({}),
             json!({"kind": "full", "items": [{"range": range(0, 1), "message": "", "tags": [1]}]}),
         ),
+        (
+            "textDocument/documentSymbol",
+            json!({}),
+            json!([{
+                "name": "a", "kind": 5, "range": range(0, 1), "selectionRange": range(0, 1),
+            }]),
+        ),
+        (
+            "textDocument/documentSymbol",
+            json!({}),
+            json!([{
+                "name": "a", "kind": 22, "location": {"uri": "file:///a", "range": range(0, 1)},
+            }]),
+        ),
+        (
+            "workspace/symbol",
+            json!({}),
+            json!([{
+                "name": " ", "kind": 5, "location": {"uri": "file:///a", "range": range(0, 1)},
+            }]),
+        ),
+        (
+            "workspace/symbol",
+            json!({}),
+            json!([{"name": "a", "kind": 5, "location": {"uri": "file:///a"}}]),
+        ),
     ] {
         let response = json!({"id": 1, "result": result});
         let checked = spec::check_response(method, &params, &response, &nothing);
         assert!(checked.is_err(), "{method}: {result}");
+    }
+    let nests = json!({"textDocument": {
+        "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
+    }});
+    let symbol = |name: Value| {
+        json!({"id": 1, "result": [{
+            "name": "a", "kind": 5, "range": range(1, 2), "selectionRange": name,
+        }]})
+    };
+    for (name, holds) in [(range(1, 2), true), (range(0, 2), false)] {
+        let method = "textDocument/documentSymbol";
+        let checked = spec::check_response(method, &nothing, &symbol(name), &nests);
+        assert_eq!(checked.is_ok(), holds, "{checked:?}");
     }
     for response in [
         json!({}),
@@ -262,12 +301,14 @@ fn announced_requests_are_answered_and_others_are_refused() {
         "textDocument/definition",
         "textDocument/diagnostic",
         "textDocument/documentHighlight",
+        "textDocument/documentSymbol",
         "textDocument/hover",
         "textDocument/implementation",
         "textDocument/prepareRename",
         "textDocument/references",
         "textDocument/rename",
         "textDocument/signatureHelp",
+        "workspace/symbol",
         "workspace/willRenameFiles",
     ];
     assert!(answered.iter().eq(&expected), "{answered:?}");
@@ -509,6 +550,17 @@ fn answers_fit_what_the_client_declared() {
             has_tags,
             "{capabilities}"
         );
+
+        // 入れ子で受け取れるかと、`EnumMember` を知っているか。
+        let is_everything = capabilities == everything();
+        let symbols = client.request("textDocument/documentSymbol", &document);
+        let symbols = symbols.as_array().unwrap();
+        assert_eq!(symbols.len(), if is_everything { 1 } else { 6 });
+        assert_eq!(symbols[0]["name"], "App");
+        assert_eq!(symbols[0].get("children").is_some(), is_everything);
+        let found = client.request("workspace/symbol", &json!({"query": "hearts"}));
+        assert_eq!(found[0]["name"], "Hearts");
+        assert_eq!(found[0]["kind"], if is_everything { 22 } else { 14 });
 
         let mut references = class.clone();
         references["context"] = json!({"includeDeclaration": true});

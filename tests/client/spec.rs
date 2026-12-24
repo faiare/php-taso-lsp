@@ -400,6 +400,19 @@ fn check_use(method: &str, params: &Value, result: &Value, capabilities: &Value)
             )?;
             list(&result["items"]).try_for_each(|item| check_diagnostic(item, document))
         }
+        "textDocument/documentSymbol" => check_symbols(result, &document["documentSymbol"]),
+        "workspace/symbol" => {
+            let support = at_path(capabilities, "workspace.symbol");
+            let resolves = at_path(support, "resolveSupport.properties");
+            list(result).try_for_each(|symbol| {
+                ensure(
+                    symbol["location"].get("range").is_some()
+                        || includes(resolves, &json!("location.range")),
+                    "範囲のない location を受け取れない",
+                )?;
+                check_symbol(symbol, support)
+            })
+        }
         "textDocument/rename" | "workspace/willRenameFiles" => {
             check_edit(result, at_path(capabilities, "workspace.workspaceEdit"))
         }
@@ -565,6 +578,44 @@ fn check_signatures(help: &Value, support: &Value) -> Checked {
             check_markup(&parameter["documentation"], &support["documentationFormat"])
         })
     })
+}
+
+fn check_symbols(symbols: &Value, support: &Value) -> Checked {
+    // `DocumentSymbol` だけが持つ項目。
+    let is_nested = |symbol: &Value| symbol.get("selectionRange").is_some();
+    ensure(
+        support["hierarchicalDocumentSymbolSupport"] == true || !list(symbols).any(is_nested),
+        "DocumentSymbol を受け取れない",
+    )?;
+    list(symbols).try_for_each(|symbol| {
+        check_symbol(symbol, support)?;
+        if is_nested(symbol) {
+            let (whole, name) = (&symbol["range"], &symbol["selectionRange"]);
+            ensure(
+                position(&whole["start"]) <= position(&name["start"])
+                    && position(&name["end"]) <= position(&whole["end"]),
+                "selectionRange が range の外にある",
+            )?;
+        }
+        check_symbols(&symbol["children"], support)
+    })
+}
+
+fn check_symbol(symbol: &Value, support: &Value) -> Checked {
+    let kinds = &support["symbolKind"]["valueSet"];
+    // `valueSet` のない相手は、`File` から `Array` までしか知らない。
+    ensure(
+        kinds.is_array() || symbol["kind"].as_u64().is_some_and(|kind| kind <= 18),
+        "相手の知らない kind",
+    )?;
+    ensure(
+        symbol.get("tags").is_none() || is_supported(support, "tagSupport"),
+        "tags を受け取れない",
+    )?;
+    ensure(
+        !symbol["name"].as_str().unwrap().trim().is_empty(),
+        "名前が空",
+    )
 }
 
 fn check_diagnostic(diagnostic: &Value, document: &Value) -> Checked {

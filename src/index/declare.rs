@@ -263,20 +263,8 @@ impl<'a> Collector<'a> {
 
     /// `define('NAME', 値)` の定数。
     fn define(&self, call: &FunctionCall, names: &Arc<NameScope>) -> Option<Constant> {
-        let Expression::Identifier(function) = call.function else {
-            return None;
-        };
-        if !written(function).eq_ignore_ascii_case("define") {
-            return None;
-        }
-        let mut arguments = call.argument_list.arguments.iter().map(Argument::value);
-        let (name, value) = (arguments.next()?, arguments.next()?);
-        let Expression::Literal(Literal::String(literal)) = name else {
-            return None;
-        };
-        let defined = text(literal.value?);
-        let defined = defined.strip_prefix('\\').unwrap_or(&defined).to_owned();
-        Some(self.constant(defined, TextRange::of(name), value, names))
+        let (name, range, value) = defined(call)?;
+        Some(self.constant(name, range, value, names))
     }
 
     /// 関数かメソッド。`local` は、外側のクラスの docblock で通じる名前。
@@ -578,6 +566,26 @@ impl<'a> Collector<'a> {
             properties.push(property);
         }
     }
+}
+
+/// `define('NAME', 値)` の、定数の完全な名前・文字列の範囲（引用符を含む）・値。
+pub(crate) fn defined<'a>(
+    call: &FunctionCall<'a>,
+) -> Option<(String, TextRange, &'a Expression<'a>)> {
+    let Expression::Identifier(function) = call.function else {
+        return None;
+    };
+    if !written(function).eq_ignore_ascii_case("define") {
+        return None;
+    }
+    let mut arguments = call.argument_list.arguments.iter().map(Argument::value);
+    let (name, value) = (arguments.next()?, arguments.next()?);
+    let Expression::Literal(Literal::String(literal)) = name else {
+        return None;
+    };
+    let defined = text(literal.value?);
+    let defined = defined.strip_prefix('\\').unwrap_or(&defined).to_owned();
+    Some((defined, TextRange::of(name), value))
 }
 
 fn visibility(modifier: &Modifier) -> Option<Visibility> {
