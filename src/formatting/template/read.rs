@@ -74,9 +74,9 @@ impl<'a> Builder<'a> {
                     }
                     None => alone(head),
                 },
-                Piece::Raw(tag, text) => Node::Element(Element {
+                Piece::Raw(tag, raw) => Node::Element(Element {
                     tag,
-                    content: Content::Raw(text),
+                    content: Content::Raw(raw),
                 }),
                 Piece::Open(tag) if tag.is_closed || display::is_void(tag.name) => {
                     Node::Element(Element {

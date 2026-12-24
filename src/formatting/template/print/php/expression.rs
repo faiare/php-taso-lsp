@@ -118,7 +118,7 @@ fn wrapped(before: &str, inside: &str, after: &str, place: Place) -> Option<Vec<
         &written[first..=last],
         output,
         &printed[first..],
-        place != Place::Attribute,
+        place == Place::Echo,
     )?;
     let ends_line =
         place == Place::Arguments && inside.trim_end_matches([' ', '\t']).ends_with('\n');
@@ -146,13 +146,14 @@ struct Aligned<'a> {
     text: &'a str,
 }
 
-/// 書かれた字句を、整形したものと突き合わせる。`keeps_dots` なら、`.` の前後の空白は書かれたままにする。
+/// 書かれた字句を、整形したものと突き合わせる。`keeps_operators` なら、`.` の前後と `!` の後ろの
+/// 空白は、書かれたままにする。
 fn align<'a>(
     code: &'a str,
     written: &[Token<'a>],
     output: &'a str,
     printed: &[Token<'a>],
-    keeps_dots: bool,
+    keeps_operators: bool,
 ) -> Option<Vec<Aligned<'a>>> {
     let mut printed = printed
         .iter()
@@ -260,10 +261,13 @@ fn align<'a>(
             continue;
         };
         let is_dot = |kind| kind == T::Dot;
-        let previous = aligned.last().map(|before| before.kind);
+        let is_kept = is_dot(token.kind)
+            || aligned
+                .last()
+                .is_some_and(|before| is_dot(before.kind) || before.kind == T::Bang);
         let between = match (between, matched) {
             (Between::Line(_), _) => between,
-            _ if keeps_dots && (is_dot(token.kind) || previous.is_some_and(is_dot)) => between,
+            _ if keeps_operators && is_kept => between,
             (_, Some(before)) => {
                 let gap = &output[before.end()..same.start];
                 if gap.contains('\n') {

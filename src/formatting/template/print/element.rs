@@ -9,7 +9,7 @@ pub fn element<'a>(layout: &mut Layout<'a>, element: &Element<'a>) {
     let tag = &element.tag;
     match &element.content {
         Content::Void => opening(layout, tag),
-        Content::Raw(text) => raw::raw(layout, tag, text),
+        Content::Raw(inside) => raw::raw(layout, tag, *inside),
         Content::Children {
             children: inside,
             close,

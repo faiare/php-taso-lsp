@@ -1,6 +1,7 @@
 //! PHP の断片。
 //!
 //! 式（`{{ … }}` とディレクティブの引数）は、書かれた改行を残して、行の中だけを整える（[`expression`]）。
+//! 演算子の書き方は PHP のファイルと同じで、`{{ … }}` の `.` と `!` の空白だけは書かれたままにする。
 //! 文（`@php` と `<?php … ?>`）は、PHP のファイルと同じに並べる（[`statements`]）。整形すると字句が変わるものと
 //! 読めないものは、書かれたまま残す。
 
@@ -17,7 +18,7 @@ use crate::formatting::template::tokens::scripting;
 use crate::formatting::template::tree::{Echo, Island};
 use expression::Place;
 
-/// 属性の値の `code` を整形した式。`.` の前後も、PHP のファイルと同じに詰める。1 行に書いたものは、長くても 1 行のまま。複数行なら、2 行目からの字下げは、最初の行から
+/// 属性の値の `code` を整形した式。1 行に書いたものは、長くても 1 行のまま。複数行なら、2 行目からの字下げは、最初の行から
 /// 数えて 4 桁ずつ。引用符の種類が変わることがある。
 pub fn expression(code: &str) -> Cow<'_, str> {
     if ends_in_comment(code) {
