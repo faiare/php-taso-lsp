@@ -19,7 +19,10 @@ use serde_json::{Value, json};
 use super::pointed::{Pointed, declarations, documented_members};
 use super::position::Encoding;
 use super::search::Search;
-use super::{completion, diagnostics, documentation, formatting, moved, php_files, symbols, uri};
+use super::tokens::{self, Legend};
+use super::{
+    completion, diagnostics, documentation, formatting, hints, moved, php_files, symbols, uri,
+};
 use crate::folders::Folders;
 use crate::index::{ClassKind, Found, Function, Index, summarize};
 use crate::infer::Symbol;
@@ -112,6 +115,8 @@ pub struct Client {
     pub document_changes: bool,
     /// 編集と一緒に、ファイルの名前を変えられる。
     pub renames_files: bool,
+    /// 色分けに使える種類と修飾。
+    pub legend: Option<Legend>,
     /// ファイルの宣言を、入れ子で受け取る。
     pub nests_symbols: bool,
     /// ファイルの宣言と検索の答えで、`Array` より後に加わった種類を知っている。
@@ -151,6 +156,7 @@ impl Client {
             // 名前の変更は `documentChanges` にしか書けない。
             renames_files: document_changes
                 && includes(&edit["resourceOperations"], &json!("rename")),
+            legend: Legend::new(&document["semanticTokens"]),
             nests_symbols: symbols["hierarchicalDocumentSymbolSupport"] == true,
             knows_enum_members: symbols["symbolKind"]["valueSet"].is_array(),
             finds_enum_members: capabilities["workspace"]["symbol"]["symbolKind"]["valueSet"]
@@ -188,6 +194,10 @@ pub enum Kind {
     Signature,
     /// ファイル全体の誤り。位置は使わない。
     Diagnostics,
+    /// 範囲（`None` なら全体）の色分け。位置は使わない。
+    Tokens(Option<Range>),
+    /// 範囲の、コードの間に見せるもの。位置は使わない。
+    Hints(Range),
     /// 候補に説明を足す。位置は使わない。
     Resolve(Value),
     /// 移すファイルの、前と後のパス。位置は使わない。
@@ -291,6 +301,26 @@ impl Query {
         }
         let arena = LocalArena::new();
         let program = syntax.parse(&arena, text.as_bytes());
+        let within = |range: &Range| {
+            let start = client.encoding.offset(text, range.start);
+            let end = client.encoding.offset(text, range.end);
+            TextRange::at(start, end.saturating_sub(start))
+        };
+        let whole = match &self.kind {
+            Kind::Tokens(range) => {
+                proceed()?;
+                let range = range.as_ref().map(within);
+                Some(tokens::answer(program, index, client, range))
+            }
+            Kind::Hints(range) => {
+                proceed()?;
+                Some(hints::answer(program, index, client, within(range)))
+            }
+            _ => None,
+        };
+        if let Some(answer) = whole {
+            return Some(Ok(answer.into()));
+        }
         let offset = u32::try_from(offset).unwrap_or(u32::MAX);
         let pointed = Pointed::at(program, index, offset);
         proceed()?;
@@ -320,6 +350,8 @@ impl Query {
             Kind::Completion { .. }
             | Kind::Signature
             | Kind::Diagnostics
+            | Kind::Tokens(_)
+            | Kind::Hints(_)
             | Kind::Resolve(_)
             | Kind::WillRename(_)
             | Kind::Outline

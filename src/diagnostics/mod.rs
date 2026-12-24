@@ -152,7 +152,7 @@ impl Observer for Missing<'_> {
 
     fn received(&mut self, received: Received) {
         self.mismatches.received(received);
-        for (argument, parameter) in arguments::pairs(&received) {
+        for (argument, parameter) in received.pairs() {
             let start = TextRange::of(argument.value()).start;
             if parameter.is_some_and(|parameter| parameter.by_reference) {
                 self.references.insert(start);

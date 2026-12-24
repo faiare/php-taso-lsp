@@ -33,6 +33,14 @@ fn everything() -> Value {
     // 名前は仕様で決まっていて、型からは作れない。
     capabilities["textDocument"]["completion"]["completionItem"]["resolveSupport"] =
         json!({"properties": ["documentation", "detail"]});
+    let names = |list| {
+        let names = spec::named("enumerations", "name", list).unwrap()["values"].as_array();
+        let names = names.unwrap().iter().map(|value| value["value"].clone());
+        Value::Array(names.collect())
+    };
+    let tokens = &mut capabilities["textDocument"]["semanticTokens"];
+    tokens["tokenTypes"] = names("SemanticTokenTypes");
+    tokens["tokenModifiers"] = names("SemanticTokenModifiers");
     capabilities
 }
 
@@ -183,6 +191,22 @@ fn the_checker_accepts_samples_and_rejects_mistakes() {
             json!({}),
             json!({"kind": "full", "items": [{"range": range(0, 1), "message": "", "tags": [1]}]}),
         ),
+        // 相手は、どの種類も知らない。
+        (
+            "textDocument/semanticTokens/full",
+            json!({}),
+            json!({"data": [0, 0, 1, 0, 0]}),
+        ),
+        (
+            "textDocument/inlayHint",
+            json!({"range": range(0, 1)}),
+            json!([{"position": {"line": 0, "character": 2}, "label": "a"}]),
+        ),
+        (
+            "textDocument/inlayHint",
+            json!({"range": range(0, 1)}),
+            json!([{"position": {"line": 0, "character": 1}, "label": ""}]),
+        ),
         (
             "textDocument/documentSymbol",
             json!({}),
@@ -318,10 +342,13 @@ fn announced_requests_are_answered_and_others_are_refused() {
         "textDocument/formatting",
         "textDocument/hover",
         "textDocument/implementation",
+        "textDocument/inlayHint",
         "textDocument/prepareRename",
         "textDocument/rangeFormatting",
         "textDocument/references",
         "textDocument/rename",
+        "textDocument/semanticTokens/full",
+        "textDocument/semanticTokens/range",
         "textDocument/signatureHelp",
         "workspace/symbol",
         "workspace/willRenameFiles",

@@ -369,7 +369,7 @@ impl Scope {
 }
 
 /// 文字列の中の `${name}` と `${name[0]}` の名前。`$name` と同じ変数を指す。
-pub(super) fn braced_name<'a>(variable: &IndirectVariable<'a>) -> Option<&'a Identifier<'a>> {
+pub(crate) fn braced_name<'a>(variable: &IndirectVariable<'a>) -> Option<&'a Identifier<'a>> {
     let inner = match variable.expression {
         Expression::ArrayAccess(access) => access.array,
         other => other,
