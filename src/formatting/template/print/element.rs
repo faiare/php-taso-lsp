@@ -91,7 +91,7 @@ pub fn opening<'a>(layout: &mut Layout<'a>, tag: &Tag<'a>) {
     layout.group(|layout| {
         layout.text("<");
         layout.text(tag.name);
-        attribute::attributes(layout, &tag.attributes, is_closed);
+        attribute::attributes(layout, tag, is_closed);
         layout.text(if is_closed { "/>" } else { ">" });
     });
 }

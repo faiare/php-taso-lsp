@@ -9,6 +9,7 @@ mod pieces;
 use super::display;
 use super::tree::{Block, Branch, Child, Children, Content, Element, Gap, Head, Node, Tag};
 use pairs::Pairs;
+pub use pairs::closes;
 use pieces::Piece;
 
 /// 要素とブロックの入れ子の上限。木は再帰でたどる。

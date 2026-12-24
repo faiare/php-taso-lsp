@@ -1,6 +1,7 @@
 //! ソースを、前から順に区切る。
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 use mago_syntax::token::TokenKind as T;
 use memchr::memmem;
@@ -8,7 +9,7 @@ use memchr::memmem;
 use crate::blade::{self, balanced, is_php, island_end};
 use crate::formatting::template::display;
 use crate::formatting::template::tree::{
-    Attribute, Comment, Directive, Echo, Gap, Head, Island, Node, Raw, Tag, Value,
+    Attribute, Comment, Directive, Echo, Gap, Head, Island, Node, Part, Raw, Tag, Value,
 };
 
 /// 閉じていない引数を探して、無駄に読んでよい字句の数。同じ所を何度も読んで、時間がかかり続けないようにする。
@@ -486,15 +487,14 @@ impl<'a> Reader<'a> {
             .filter(|next| "\"'".contains(*next));
         let start = self.at + usize::from(quote.is_some());
         self.at = start;
-        match quote {
-            Some(quote) => self.skip(|next| next == quote)?,
-            None => self.skip(|next| next.is_ascii_whitespace() || next == '>')?,
-        }
-        let text = &self.source[start..self.at];
+        let parts = match quote {
+            Some(quote) => self.parts(|next| next == quote)?,
+            None => self.parts(|next| next.is_ascii_whitespace() || next == '>')?,
+        };
         self.at += usize::from(quote.is_some());
         Some(Attribute::Plain {
             name,
-            value: Some(Value { quote, text }),
+            value: Some(Value { quote, parts }),
         })
     }
 
@@ -508,35 +508,89 @@ impl<'a> Reader<'a> {
     /// 属性が、ここで終わるか。
     fn ends_attribute(&self) -> bool {
         let rest = self.rest();
-        let is_blade = ["{{", "{!!", "@"].iter().any(|next| rest.starts_with(next));
-        is_blade || rest.starts_with(|next: char| next.is_ascii_whitespace() || "/>".contains(next))
+        // `{{ $a }}{{ $b }}` は、1 つの名前かもしれないので、分けない。
+        rest.starts_with('@')
+            || rest.starts_with(|next: char| next.is_ascii_whitespace() || "/>".contains(next))
+    }
+
+    /// [`Self::skip`] で読み飛ばすものを、部分に分けて返す。
+    fn parts(&mut self, is_end: impl Fn(char) -> bool) -> Option<Vec<Part<'a>>> {
+        let mut parts = Vec::new();
+        let mut start = self.at;
+        self.walk(is_end, |source, range, part| {
+            if start < range.start {
+                parts.push(Part::Text(&source[start..range.start]));
+            }
+            start = range.end;
+            parts.push(part);
+        })?;
+        if start < self.at {
+            parts.push(Part::Text(&self.source[start..self.at]));
+        }
+        Some(parts)
     }
 
     /// `is_end` の文字の手前まで進む。`{{ … }}`・PHP・ディレクティブの引数の中は見ない。
     fn skip(&mut self, is_end: impl Fn(char) -> bool) -> Option<()> {
+        self.walk(is_end, |_, _, _| {})
+    }
+
+    /// [`Self::skip`] と同じに進み、中を見ないものを、その範囲と一緒に `seen` に渡す。
+    fn walk(
+        &mut self,
+        is_end: impl Fn(char) -> bool,
+        mut seen: impl FnMut(&'a str, Range<usize>, Part<'a>),
+    ) -> Option<()> {
+        let source = self.source;
         loop {
             let rest = self.rest();
+            let start = self.at;
             if is_php(rest.as_bytes()) {
-                self.at = island_end(self.bytes, self.at)?.1;
+                let (stop, end) = island_end(self.bytes, start)?;
+                self.at = end;
+                let part = if rest.starts_with("<?=") {
+                    Part::Echo(Echo {
+                        open: "<?=",
+                        body: &source[start + 3..stop],
+                        close: "?>",
+                    })
+                } else {
+                    Part::Other(&source[start..end])
+                };
+                seen(source, start..end, part);
                 continue;
             }
             if self.is_blade {
                 if rest.starts_with("{{--") {
-                    self.through(4, "--}}")?;
+                    let comment = self.through(4, "--}}")?;
+                    seen(source, start..self.at, Part::Other(comment));
                     continue;
                 }
                 if rest.starts_with("{{") || rest.starts_with("{!!") {
-                    self.echo()?;
+                    let echo = self.echo()?;
+                    // `@{{ … }}` は、書かれたまま出力される。
+                    let is_escaped = source[..start].ends_with('@');
+                    let part = if is_escaped {
+                        Part::Other(&source[start..self.at])
+                    } else {
+                        Part::Echo(echo)
+                    };
+                    seen(source, start..self.at, part);
                     continue;
                 }
                 if self.is_directive() {
                     let name = word(&rest[1..]);
-                    let open = self.at + 1 + name.len();
+                    let after = &rest[1 + name.len()..];
+                    let spaces = after.len() - after.trim_start_matches([' ', '\t']).len();
                     let is_known = blade::DIRECTIVES
                         .iter()
                         .any(|known| known.eq_ignore_ascii_case(name));
-                    if is_known && self.source[open..].starts_with('(') {
+                    if is_known && after[spaces..].starts_with('(') {
+                        let open = start + 1 + name.len() + spaces;
                         self.at = balanced(self.bytes, open, |_| {})?;
+                        let arguments = Some(&source[open + 1..self.at - 1]);
+                        let directive = Directive { name, arguments };
+                        seen(source, start..self.at, Part::Directive(directive));
                         continue;
                     }
                 }

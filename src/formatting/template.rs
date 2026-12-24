@@ -5,6 +5,7 @@
 
 mod check;
 mod display;
+mod kind;
 mod layout;
 mod print;
 mod read;
@@ -45,7 +46,7 @@ pub fn is_left_alone(path: &Path) -> bool {
 pub fn format(source: &str, is_blade: bool, tab_width: usize, uses_tabs: bool) -> Option<String> {
     let source = source.replace("\r\n", "\n");
     let root = read::read(&source, is_blade)?;
-    let mut layout = Layout::default();
+    let mut layout = Layout::new(tab_width);
     print::document(&mut layout, &root);
     let shape = Shape {
         width: WIDTH,

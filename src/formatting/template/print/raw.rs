@@ -12,7 +12,7 @@ use std::ops::Range;
 use super::element;
 use crate::formatting::template::display;
 use crate::formatting::template::layout::Layout;
-use crate::formatting::template::tree::{Attribute, Raw, Tag};
+use crate::formatting::template::tree::{Attribute, Part, Raw, Tag};
 use scan::Scanner;
 pub use style::is_plain;
 
@@ -96,9 +96,12 @@ fn language(tag: &Tag) -> Option<Language> {
     let mut written = None;
     for attribute in &tag.attributes {
         if let Attribute::Plain { name, value } = attribute {
-            let value = value.map_or("", |value| value.text);
             if name.eq_ignore_ascii_case("type") {
-                written = Some(value.trim().to_ascii_lowercase());
+                written = match value.as_ref().map(|value| value.parts.as_slice()) {
+                    None | Some([]) => None,
+                    Some([Part::Text(text)]) => Some(text.trim().to_ascii_lowercase()),
+                    Some(_) => return None,
+                };
             } else if name.eq_ignore_ascii_case("lang") {
                 return None;
             }

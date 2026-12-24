@@ -1,5 +1,10 @@
 blank-lines-between-children
+deeply-nested
 empty-else
+fragments
 if-in-element
 inline
+loop-controls
+loop-variable
 section-extends
+stacks-push

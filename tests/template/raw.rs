@@ -93,6 +93,7 @@ fn a_script_that_cannot_be_read_is_left_alone() {
     ] {
         unchanged(&format!("<script>{script}</script>\n"));
     }
+    unchanged("<script type=\"{{ $type }}\">\n# a\n    b\n</script>\n");
     unchanged("<script type=\"text/markdown\">\n# a\n    b\n</script>\n");
 }
 
