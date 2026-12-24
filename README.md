@@ -181,7 +181,7 @@ requests each, measured by a client from sending the request to parsing the resp
 | Formatting | 0.17 ms | 0.29 ms |
 
 These are small applications and small open files; times grow with the size of the open file and
-the number of files that mention a name. The executable of version 0.3.0 is
+the number of files that mention a name. The executable of version 0.3.1 is
 6.6 MB (macOS, arm64).
 
 To measure indexing and inference on your own code:
