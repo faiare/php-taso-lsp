@@ -59,6 +59,8 @@ fn only_what_is_used_is_announced() {
                 "documentHighlightProvider": true,
                 "documentSymbolProvider": true,
                 "workspaceSymbolProvider": true,
+                "documentFormattingProvider": true,
+                "documentRangeFormattingProvider": true,
                 "hoverProvider": true,
                 "implementationProvider": true,
                 "completionProvider": {
@@ -829,7 +831,8 @@ fn broken_input_does_not_stop_the_server() {
     for (method, params, code) in [
         ("textDocument/hover", json!({"position": "x"}), -32602),
         ("textDocument/completion", json!({}), -32602),
-        ("textDocument/formatting", json!({}), -32601),
+        ("textDocument/formatting", json!({}), -32602),
+        ("textDocument/codeLens", json!({}), -32601),
     ] {
         let id = client.send(method, &params);
         assert_eq!(client.response(id)["error"]["code"], code, "{method}");
