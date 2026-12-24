@@ -64,26 +64,21 @@ enum Kind {
     },
 }
 
-/// 字句だけを読み、文字列の範囲を返す。読み違えているかもしれなければ `None`。
-pub fn strings(scanner: &mut Scanner) -> Option<Vec<Range<usize>>> {
-    let mut strings = Vec::new();
+/// 字句だけを読む。読み違えているかもしれなければ `None`。
+pub fn words(scanner: &mut Scanner) -> Option<()> {
     while let Some(byte) = scanner.peek() {
         if scanner.embedded()?.is_some() {
             continue;
         }
-        let start = scanner.at;
         match byte {
-            b'"' | b'\'' => {
-                scanner.string()?;
-                strings.push(start..scanner.at);
-            }
+            b'"' | b'\'' => scanner.string()?,
             b'/' if scanner.starts_with("/*") => scanner.comment()?,
             b'(' if is_plain_url(scanner) => plain_url(scanner)?,
             b'\\' => scanner.escape(),
             _ => scanner.at += 1,
         }
     }
-    Some(strings)
+    Some(())
 }
 
 /// `(` の前が `url` で、中に引用符がないか。
@@ -116,8 +111,6 @@ fn plain_url(scanner: &mut Scanner) -> Option<()> {
 
 /// 規則と宣言に分ける。確かに分けられなければ `None`。
 pub fn read(raw: Raw) -> Option<Sheet> {
-    // 整形した後に確かめられるものだけを並べる。
-    strings(&mut Scanner::new(raw))?;
     let ends = memmem::find_iter(raw.text.as_bytes(), b"@end");
     let scanner = Scanner::new(raw);
     let mut reader = Reader {
@@ -401,7 +394,7 @@ impl<'a> Reader<'a> {
 }
 
 /// どちらの引用符で囲んでも、同じ文字列になるか。
-pub fn is_plain(inside: &str) -> bool {
+fn is_plain(inside: &str) -> bool {
     let is_special = |text: &str| text.contains(['"', '\'', '\\', '{', '<', '@']);
     // `@@` は、`@` の文字になる。
     !is_special(&inside.replace("@@", ""))
@@ -410,6 +403,65 @@ pub fn is_plain(inside: &str) -> bool {
 impl<'a> Sheet<'a> {
     pub fn print(&self, layout: &mut Layout<'a>) {
         self.items(layout, &self.items);
+    }
+
+    /// 整形の前後で同じでなければならないもの。[`Self::print`] が決める、宣言の `:` やセレクターの `,` などの隣の
+    /// 空白と、行の両端の空白は含まない。ほかの空白は、1 つでも違えば違うものになる。
+    pub fn parts(&self) -> Vec<Cow<'a, str>> {
+        let mut parts = Vec::new();
+        self.collect(&mut parts, &self.items);
+        parts
+    }
+
+    fn collect(&self, parts: &mut Vec<Cow<'a, str>>, items: &[Item]) {
+        for item in items {
+            match &item.kind {
+                Kind::Comment(range) | Kind::Embedded(range) | Kind::PhpBlock(range, _) => {
+                    self.collect_lines(parts, range.clone());
+                }
+                Kind::Statement {
+                    range,
+                    colon,
+                    is_ended,
+                } => {
+                    let mut start = range.start;
+                    if let Some(colon) = *colon {
+                        self.collect_lines(parts, start..colon);
+                        parts.push(":".into());
+                        start = colon + 1;
+                    }
+                    self.collect_lines(parts, start..range.end);
+                    if *is_ended {
+                        parts.push(";".into());
+                    }
+                }
+                Kind::Rule {
+                    prelude,
+                    commas,
+                    items,
+                } => {
+                    let mut start = prelude.start;
+                    for &comma in commas {
+                        self.collect_lines(parts, start..comma);
+                        parts.push(",".into());
+                        start = comma + 1;
+                    }
+                    self.collect_lines(parts, start..prelude.end);
+                    parts.push("{".into());
+                    self.collect(parts, items);
+                    parts.push("}".into());
+                }
+            }
+        }
+    }
+
+    fn collect_lines(&self, parts: &mut Vec<Cow<'a, str>>, range: Range<usize>) {
+        let lines = self.scanned.lines(range).into_iter().map(scan::trim);
+        parts.extend(
+            lines
+                .filter(|line| !line.is_empty())
+                .map(|line| self.written(line)),
+        );
     }
 
     fn items(&self, layout: &mut Layout<'a>, items: &[Item]) {
