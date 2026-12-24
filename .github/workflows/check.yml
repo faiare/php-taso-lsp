@@ -5,7 +5,7 @@ on:
   workflow_call:
     inputs:
       macos:
-        description: macOS でも確かめて、バンドルを作る。Intel の Mac は遅い（テストだけで約 20 分）。
+        description: macOS のバンドルも作る。Intel の Mac は遅い（約 12 分）。
         type: boolean
         required: true
 
@@ -91,28 +91,7 @@ jobs:
           retention-days: 7
 
   # arm64 の Mac は混んでいて、割り当てられないまま 15 分で打ち切られることが多い。Intel の Mac で
-  # 両方を作る。arm64 のテストは、手元の Mac で動かす。遅いので、テストとバンドルを並べて動かす。
-  macos-test:
-    if: inputs.macos
-    needs: fixtures
-    name: x86_64-apple-darwin (test)
-    runs-on: macos-26-intel
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: fixtures
-      - run: tar -xzf fixtures.tar.gz
-      - name: Install Rust
-        run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal
-          rustup default "$RUST_VERSION"
-          test "$(rustc -vV | sed -n 's/^host: //p')" = x86_64-apple-darwin
-      - run: cargo test --locked --no-fail-fast
-
+  # 両方を作る。テストは、Intel の Mac ごと固まることがあるので、手元の Mac で両方の CPU 向けを動かす。
   macos-bundle:
     if: inputs.macos
     strategy:
