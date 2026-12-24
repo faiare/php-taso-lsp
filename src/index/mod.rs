@@ -10,6 +10,7 @@ mod members;
 mod narrow;
 mod passed;
 mod templates;
+mod users;
 mod views;
 mod words;
 
@@ -326,6 +327,7 @@ pub struct Index {
     children: hierarchy::Children,
     makers: passed::Makers,
     views: views::Views,
+    users: users::Users,
     constants: HashMap<Box<str>, Vec<Location>>,
     php: Arc<Php>,
 }
@@ -388,6 +390,7 @@ impl Index {
         self.children.add(file, &summary);
         self.makers.add(file, &summary);
         self.views.add(file, &summary);
+        self.users.add(file, &summary);
         self.files[file] = Some((path, Arc::new(summary)));
     }
 
@@ -418,6 +421,7 @@ impl Index {
         self.children.forget(file, &summary);
         self.makers.forget(file, &summary);
         self.views.forget(file, &summary);
+        self.users.forget(file, &summary);
     }
 
     #[must_use]
