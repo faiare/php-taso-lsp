@@ -121,12 +121,22 @@ pub fn format_blade(source: &str, options: Options) -> Option<Vec<Edit>> {
 fn arranged(source: &str, settings: FormatSettings) -> Option<String> {
     let arena = LocalArena::new();
     let program = parse(&arena, source.as_bytes());
-    let file = File::ephemeral(b"".into(), source.as_bytes().to_vec().into());
-    // `(new A)->b()` の括弧を外すと、8.3 までの PHP では動かない。版が関わるのは、ここだけ。
-    let formatter = Formatter::new(&arena, PHPVersion::PHP83, settings);
-    let output = str::from_utf8(formatter.format(&file, program)).ok()?;
+    let output = printed(&arena, source, program, settings)?;
     let formatted = parse(&arena, output.as_bytes());
     (!formatted.has_errors()).then(|| restored((source, program), (output, formatted)))
+}
+
+/// `mago-formatter` の出力そのもの。
+fn printed<'a>(
+    arena: &'a LocalArena,
+    source: &str,
+    program: &'a Program<'a>,
+    settings: FormatSettings,
+) -> Option<&'a str> {
+    let file = File::ephemeral(b"".into(), source.as_bytes().to_vec().into());
+    // `(new A)->b()` の括弧を外すと、8.3 までの PHP では動かない。版が関わるのは、ここだけ。
+    let formatter = Formatter::new(arena, PHPVersion::PHP83, settings);
+    str::from_utf8(formatter.format(&file, program)).ok()
 }
 
 /// 整形に、とても長い時間とメモリがかかるか。

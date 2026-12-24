@@ -1,9 +1,10 @@
 //! 整形の前後で、意味が変わっていないこと。
 
 use super::display;
+use super::tokens::is_same_program;
 use super::tree::{Attribute, Child, Children, Content, Directive, Head, Island, Node, Tag};
 
-/// 空白と、決まった書き直し（引用符、`<br>` の `/`）のほかが同じか。
+/// 空白と、決まった書き直し（引用符、`<br>` の `/`、[`is_same_program`] の許すもの）のほかが同じか。
 pub fn is_same(before: &Children, after: &Children) -> bool {
     parts(before) == parts(after)
 }
@@ -21,6 +22,8 @@ enum Part<'a> {
     Exact(&'a str),
     /// 空白のほかが同じならよい。
     Loose(&'a str),
+    /// 同じプログラムならよい。
+    Php(&'a str),
     /// 表示に影響する空白があるか。
     Space(bool),
     End,
@@ -36,6 +39,7 @@ impl PartialEq for Part<'_> {
                 };
                 one == other || solid(one) == solid(other)
             }
+            (Self::Php(one), Self::Php(other)) => is_same_program(one, other),
             (Self::Space(one), Self::Space(other)) => one == other,
             (Self::End, Self::End) => true,
             _ => false,
@@ -74,10 +78,10 @@ fn node<'a>(parts: &mut Vec<Part<'a>>, node: &Node<'a>) {
             parts.push(Part::Loose(text));
         }
         Node::Echo(echo) => {
-            parts.extend([Part::Exact(echo.open), Part::Loose(echo.body)]);
+            parts.extend([Part::Exact(echo.open), Part::Php(echo.body)]);
         }
         Node::Php(written) => island(parts, *written),
-        Node::PhpBlock(body) => parts.push(Part::Loose(body)),
+        Node::PhpBlock(body) => parts.push(Part::Php(body)),
         Node::Directive(written) => directive(parts, *written),
         Node::Block(block) => {
             for branch in &block.branches {
@@ -109,12 +113,12 @@ fn node<'a>(parts: &mut Vec<Part<'a>>, node: &Node<'a>) {
 }
 
 fn island<'a>(parts: &mut Vec<Part<'a>>, island: Island<'a>) {
-    parts.extend([Part::Exact("<?php"), Part::Loose(island.body)]);
+    parts.extend([Part::Exact("<?php"), Part::Php(island.body)]);
 }
 
 fn directive<'a>(parts: &mut Vec<Part<'a>>, directive: Directive<'a>) {
     parts.extend([Part::Exact("@"), Part::Exact(directive.name)]);
-    parts.extend(directive.arguments.map(Part::Loose));
+    parts.extend(directive.arguments.map(Part::Php));
 }
 
 fn head<'a>(parts: &mut Vec<Part<'a>>, head: Head<'a>) {
@@ -132,7 +136,7 @@ fn tag<'a>(parts: &mut Vec<Part<'a>>, tag: &Tag<'a>) {
                 parts.push(Part::Loose(name));
                 parts.extend(value.map(|value| Part::Loose(value.text)));
             }
-            Attribute::Echo(echo) => parts.extend([Part::Exact(echo.open), Part::Loose(echo.body)]),
+            Attribute::Echo(echo) => parts.extend([Part::Exact(echo.open), Part::Php(echo.body)]),
             Attribute::Comment(text) => parts.push(Part::Loose(text)),
             Attribute::Directive(written) => directive(parts, *written),
             Attribute::Php(written) => island(parts, *written),

@@ -11,6 +11,8 @@ enum Step<'a> {
     Text(Cow<'a, str>),
     /// 改行を含んでもよい。2 行目からは字下げしない。
     Verbatim(Cow<'a, str>),
+    /// 字下げしてある行の並び。
+    Lines(Vec<Line>),
     /// 囲むまとまりを折るときだけ改行し、折らないときは空白（`true`）か何もなし。
     Line(bool),
     /// 次の区切りまでが収まらないときだけ改行し、収まれば空白。
@@ -22,6 +24,15 @@ enum Step<'a> {
     Close,
     Indent,
     Dedent,
+}
+
+/// 整形してある 1 行。
+#[derive(Debug, PartialEq, Eq)]
+pub struct Line {
+    /// 字下げの深さ。
+    pub level: usize,
+    /// 改行を含むなら、その後ろは文字列かコメントの中で、字下げしない。
+    pub text: String,
 }
 
 /// 並べるものを、前から足していく。
@@ -58,6 +69,11 @@ impl<'a> Layout<'a> {
     /// 囲むまとまりを折らない [`Self::verbatim`]。
     pub fn hugged(&mut self, text: impl Into<Cow<'a, str>>) {
         self.steps.push(Step::Verbatim(text.into()));
+    }
+
+    /// 整形してある行。字下げは、最初の行を置いた行から数える。囲むまとまりを折らない。
+    pub fn lines(&mut self, lines: Vec<Line>) {
+        self.steps.push(Step::Lines(lines));
     }
 
     /// 折るときは改行、折らないときは空白。
@@ -117,6 +133,8 @@ impl<'a> Layout<'a> {
             text: String::with_capacity(capacity),
             column: 0,
             indent: 0,
+            line_indent: 0,
+            has_started: false,
             shape,
         };
         // 開いているまとまりを折るか。
@@ -125,6 +143,7 @@ impl<'a> Layout<'a> {
             let is_broken = broken.last().copied().unwrap_or(true);
             match step {
                 Step::Text(text) | Step::Verbatim(text) => output.write(text),
+                Step::Lines(lines) => output.write_lines(lines),
                 Step::Line(_) if is_broken => output.newline(false),
                 Step::Line(true) => output.write(" "),
                 Step::Line(false) => {}
@@ -158,6 +177,13 @@ impl<'a> Layout<'a> {
                     Some((first, _)) => return width(first) <= left,
                     None => width(text),
                 },
+                Step::Lines(lines) => {
+                    let first = lines[0].text.split('\n').next().unwrap_or_default();
+                    if lines.len() > 1 || first.len() < lines[0].text.len() {
+                        return width(first) <= left;
+                    }
+                    width(first)
+                }
                 Step::Break(_) => return true,
                 Step::Line(_) | Step::Fill if depth == 0 => return true,
                 Step::Line(true) | Step::Fill => 1,
@@ -197,6 +223,10 @@ struct Output {
     text: String,
     column: usize,
     indent: usize,
+    /// 書いている行の字下げ。
+    line_indent: usize,
+    /// 書いている行に、字下げか文字を置いたか。
+    has_started: bool,
     shape: Shape,
 }
 
@@ -211,7 +241,7 @@ impl Output {
     }
 
     fn is_at_start(&self) -> bool {
-        self.column == 0 && (self.text.is_empty() || self.text.ends_with('\n'))
+        !self.has_started
     }
 
     fn write(&mut self, text: &str) {
@@ -220,19 +250,48 @@ impl Output {
         }
         // 字下げは、書くものがあるときに置く。空の行に空白を残さない。
         if self.is_at_start() && !text.starts_with('\n') {
-            let (unit, count) = if self.shape.uses_tabs {
-                ('\t', self.indent)
-            } else {
-                (' ', self.indent * self.shape.tab_width)
-            };
-            self.text.extend(std::iter::repeat_n(unit, count));
-            self.column = self.indent * self.shape.tab_width;
+            self.start();
         }
         self.text.push_str(text);
+        self.has_started = !text.ends_with('\n');
         match text.rsplit_once('\n') {
             Some((_, last)) => self.column = width(last),
             None => self.column += width(text),
         }
+    }
+
+    /// 行の始まりに、字下げを置く。
+    fn start(&mut self) {
+        let (unit, count) = if self.shape.uses_tabs {
+            ('\t', self.indent)
+        } else {
+            (' ', self.indent * self.shape.tab_width)
+        };
+        self.text.extend(std::iter::repeat_n(unit, count));
+        self.column = self.indent * self.shape.tab_width;
+        self.line_indent = self.indent;
+        self.has_started = true;
+    }
+
+    fn write_lines(&mut self, lines: &[Line]) {
+        let around = self.indent;
+        let base = if self.is_at_start() {
+            self.indent
+        } else {
+            self.line_indent
+        };
+        for (at, line) in lines.iter().enumerate() {
+            if at > 0 {
+                self.newline(false);
+            }
+            self.indent = base + line.level;
+            self.write(&line.text);
+            // 最後の行には、閉じる括弧が続く。
+            if at > 0 && at + 1 == lines.len() && line.text.is_empty() {
+                self.start();
+            }
+        }
+        self.indent = around;
     }
 
     fn newline(&mut self, is_blank: bool) {
@@ -243,6 +302,7 @@ impl Output {
         if is_blank {
             self.text.push('\n');
         }
+        self.has_started = false;
         self.column = 0;
     }
 }

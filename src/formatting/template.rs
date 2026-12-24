@@ -8,6 +8,7 @@ mod display;
 mod layout;
 mod print;
 mod read;
+mod tokens;
 mod tree;
 
 use std::path::{Component, Path};
