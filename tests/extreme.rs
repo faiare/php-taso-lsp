@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use mago_allocator::LocalArena;
+use php_taso_lsp::actions;
 use php_taso_lsp::completion::{complete, signature};
 use php_taso_lsp::diagnostics::diagnose;
 use php_taso_lsp::folders::Folders;
@@ -78,6 +79,13 @@ fn visit_source(path: &str, source: &str) -> Option<Type> {
     let _ = diagnose(program, Path::new("a.php"), &index, &|_| None, &|| true);
     let _ = tokens(program, &index);
     let _ = hints(program, &index, TextRange::at(0, source.len()));
+
+    // クラス・関数の名前と `$end` の所と、ファイル全体。
+    let whole = TextRange::at(0, source.len());
+    for range in [whole, TextRange::at(source.len(), 0)] {
+        let read = |_: &Path| Some(source.as_bytes().to_vec());
+        let _ = actions::find(&index, path, source, range, &read, &|_| true, true);
+    }
 
     let project = Project {
         index: &index,
@@ -326,6 +334,41 @@ fn unfinished_templates_are_read_once() {
                 let source = [part, line].concat().repeat(REPEATED / 2);
                 visit_source("/a.blade.php", &format!("{{{{ $a }}}} {source}"));
                 write_source(Syntax::of(Path::new("/a.blade.php")), &source);
+            }
+        }
+    });
+}
+
+/// 長い継承と、極端に長い既定値と型を持つメソッドを足す。
+#[test]
+fn extreme_declarations_are_implemented_or_left() {
+    with_stack(|| {
+        let interfaces: String = (1..1000)
+            .map(|n| format!("interface I{n} extends I{} {{ function m{n}(); }} ", n - 1))
+            .collect();
+        let mut declarations = vec![format!("interface I0 {{}} {interfaces}")];
+        for value in [
+            format!("1{}", " + 1".repeat(REPEATED)),
+            format!("{}1{}", "[".repeat(NESTED), "]".repeat(NESTED)),
+        ] {
+            declarations.push(format!("interface I999 {{ function m($a = {value}); }}"));
+        }
+        for hint in ["?", "A|", "("] {
+            let hint = hint.repeat(NESTED);
+            declarations.push(format!("interface I999 {{ function m({hint}A $a); }}"));
+        }
+        for (number, declared) in declarations.iter().enumerate() {
+            let source = format!("<?php class A implements I999 {{}} {declared}");
+            let path = Path::new("/a.php");
+            let mut index = Index::default();
+            let summary =
+                summarize_source(&LocalArena::new(), source.as_bytes(), Syntax::Php).unwrap();
+            index.set(path.into(), summary);
+            let read = |_: &Path| Some(source.clone().into_bytes());
+            let at = TextRange::at(12, 0);
+            let found = actions::find(&index, path, &source, at, &read, &|_| true, false);
+            if number == 0 {
+                assert!(found[0].title.contains("999"), "{}", found[0].title);
             }
         }
     });

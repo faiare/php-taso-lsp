@@ -141,6 +141,38 @@ impl Header {
         }
     }
 
+    /// `name` を `alias` として取り込んだものとする。`use` 文は [`Self::import_all`] で書く。
+    pub(crate) fn assume(&mut self, kind: ImportKind, name: &str, alias: &str) {
+        self.imports.push(Import {
+            kind,
+            alias: alias.to_owned(),
+            name: name.to_owned(),
+        });
+    }
+
+    /// `added`（種類・完全な名前・ここでの名前）の `use` 文をすべて足す編集。同じ位置のものは、書く順。
+    pub(crate) fn import_all(
+        &self,
+        source: &str,
+        mut added: Vec<(ImportKind, String, String)>,
+    ) -> Vec<Edit> {
+        added.sort_by_cached_key(|(kind, name, _)| sort_key(*kind, name));
+        let added = added.iter();
+        if self.has_uses() {
+            return added
+                .filter_map(|(kind, name, alias)| self.import(source, *kind, name, alias))
+                .collect();
+        }
+        let lines: Vec<String> = added
+            .map(|(kind, name, alias)| import_statement(*kind, name, alias))
+            .collect();
+        if lines.is_empty() {
+            return Vec::new();
+        }
+        let lines = lines.join(newline(source));
+        self.open(source, &lines).into_iter().collect()
+    }
+
     /// 範囲が `gone` にある `use` 文を、ないものとする。
     pub fn forget_uses(&mut self, gone: &[TextRange]) {
         self.uses.retain(|(range, _)| !gone.contains(range));
@@ -229,8 +261,62 @@ fn body_start(namespace: &Namespace) -> usize {
 }
 
 /// `at` のある行の、`at` までの空白。
-fn indent(source: &str, at: usize) -> &str {
+pub(crate) fn indent(source: &str, at: usize) -> &str {
     let line = source[..at].rfind('\n').map_or(0, |newline| newline + 1);
     let before = &source[line..at];
     &before[..before.len() - before.trim_start().len()]
+}
+
+/// 並べた名前 `items` から `stays` でないものを、区切りの `,` と一緒に除く範囲。残るものがなければ `None`。
+pub(crate) fn without(items: &[TextRange], stays: &[bool]) -> Option<Vec<TextRange>> {
+    let last = stays.iter().rposition(|stays| *stays)?;
+    let mut gone: Vec<TextRange> = (0..last)
+        .filter(|number| !stays[*number])
+        .map(|number| TextRange {
+            start: items[number].start,
+            end: items[number + 1].start,
+        })
+        .collect();
+    if let Some(end) = items.last().filter(|_| last + 1 < items.len()) {
+        gone.push(TextRange {
+            start: items[last].end,
+            end: end.end,
+        });
+    }
+    Some(gone)
+}
+
+/// 文を除くための範囲。文だけの行は行ごと除き、前後の空行が続くなら 1 つにする。
+pub(crate) fn whole_lines(source: &str, statements: &[TextRange]) -> Vec<TextRange> {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for statement in statements {
+        let (mut start, mut end) = (statement.start as usize, statement.end as usize);
+        let line = source[..start].rfind('\n').map_or(0, |at| at + 1);
+        let next = source[end..]
+            .find('\n')
+            .map_or(source.len(), |at| end + at + 1);
+        if source[line..start].trim().is_empty() && source[end..next].trim().is_empty() {
+            (start, end) = (line, next);
+        }
+        match ranges.last_mut() {
+            Some((_, last)) if *last == start => *last = end,
+            _ => ranges.push((start, end)),
+        }
+    }
+    let blank = |line: &str| line.trim().is_empty();
+    ranges
+        .into_iter()
+        .map(|(start, mut end)| {
+            let before = source[..start].strip_suffix('\n');
+            let above = before.map(|before| before.rsplit('\n').next().unwrap_or(before));
+            let next = source[end..].find('\n').map(|at| end + at + 1);
+            if above.is_some_and(blank)
+                && let Some(next) = next
+                && blank(&source[end..next])
+            {
+                end = next;
+            }
+            TextRange::at(start, end - start)
+        })
+        .collect()
 }

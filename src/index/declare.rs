@@ -6,12 +6,12 @@ use std::sync::Arc;
 use mago_span::HasSpan;
 use mago_syntax::comments::docblock::get_docblock_before_position;
 use mago_syntax::cst::{
-    Access, Argument, AttributeList, BinaryOperator, Call, ClassLikeConstantSelector,
-    ClassLikeMember, EnumCaseItem, Expression, FunctionCall, FunctionLikeParameterList,
-    FunctionLikeReturnTypeHint, Hint, Identifier, IfBody, Literal, LocalIdentifier, Method,
-    MethodBody, Modifier, PartialArgument, Program, Property as PropertySyntax, PropertyItem,
-    Sequence, Statement, TraitUse, TraitUseAdaptation, TraitUseMethodReference,
-    TraitUseSpecification, Trivia,
+    Access, AnonymousClass, Argument, AttributeList, BinaryOperator, Call,
+    ClassLikeConstantSelector, ClassLikeMember, EnumCaseItem, Expression, FunctionCall,
+    FunctionLikeParameterList, FunctionLikeReturnTypeHint, Hint, Identifier, IfBody, Literal,
+    LocalIdentifier, Method, MethodBody, Modifier, PartialArgument, Program,
+    Property as PropertySyntax, PropertyItem, Sequence, Statement, TraitUse, TraitUseAdaptation,
+    TraitUseMethodReference, TraitUseSpecification, Trivia,
 };
 
 use super::narrow::narrow;
@@ -63,6 +63,32 @@ pub(crate) fn summarize_with(program: &Program, strings: &Strings) -> FileSummar
     }
     summary.compact(strings);
     summary
+}
+
+/// 無名クラスの宣言。索引には入れない。`names` は、その場所で通じる名前。
+pub(crate) fn anonymous_class(
+    program: &Program,
+    syntax: &AnonymousClass,
+    names: &NameScope,
+) -> Class {
+    let collector = Collector {
+        source: program.source_text,
+        trivia: program.trivia.as_slice(),
+        summary: FileSummary::default(),
+    };
+    let name = LocalIdentifier {
+        span: syntax.class.span,
+        value: b"class@anonymous",
+    };
+    let names = Arc::new(names.clone());
+    let members = syntax.members.as_slice();
+    let mut class = collector.class(ClassKind::Class, &name, members, None, &names);
+    class.parents = resolve(syntax.extends.iter().flat_map(|e| e.types.iter()), &names);
+    class.interfaces = resolve(
+        syntax.implements.iter().flat_map(|i| i.types.iter()),
+        &names,
+    );
+    class
 }
 
 struct Collector<'a> {

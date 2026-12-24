@@ -187,6 +187,11 @@ fn the_checker_accepts_samples_and_rejects_mistakes() {
             json!({"changes": {"file:///a": [edit(0, 2), edit(1, 3)]}}),
         ),
         (
+            "textDocument/codeAction",
+            json!({"context": {"diagnostics": []}}),
+            json!([{"title": "a", "kind": "quickfix"}]),
+        ),
+        (
             "textDocument/diagnostic",
             json!({}),
             json!({"kind": "full", "items": [{"range": range(0, 1), "message": "", "tags": [1]}]}),
@@ -321,6 +326,7 @@ fn announced_requests_are_answered_and_others_are_refused() {
     }
     let expected = [
         "completionItem/resolve",
+        "textDocument/codeAction",
         "textDocument/completion",
         "textDocument/definition",
         "textDocument/diagnostic",

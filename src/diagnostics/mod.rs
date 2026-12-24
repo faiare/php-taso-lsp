@@ -91,6 +91,17 @@ pub fn diagnose(
     found
 }
 
+/// 使っていない `use` の範囲。1 つだけを取り込む文では文の全体、並べて取り込む文では名前 1 つずつ。
+///
+/// 構文の誤りがあれば、読み違えていることがあるので、何も返さない。
+pub(crate) fn unused_imports(program: &Program) -> Vec<TextRange> {
+    if program.has_errors() {
+        return Vec::new();
+    }
+    let unused = imports::unused(program).into_iter();
+    unused.map(|diagnostic| diagnostic.range).collect()
+}
+
 /// 推論が、見つからないと知らせたもの。
 struct Missing<'a> {
     names: Vec<(TextRange, Wanted)>,

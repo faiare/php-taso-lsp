@@ -3017,6 +3017,160 @@ fn names_in_strings_lead_to_their_files() {
     assert_eq!(closing, [("card.blade.php".to_owned(), 0)]);
 }
 
+/// 範囲を選んで、コードアクションを尋ねる。`context` に診断がなければ、ないものとする。
+fn code_actions(
+    client: &mut Client,
+    path: &Path,
+    text: &str,
+    needle: &str,
+    context: &Value,
+) -> Value {
+    let (line, character) = place(text, needle);
+    let mut context = context.clone();
+    if context["diagnostics"].is_null() {
+        context["diagnostics"] = json!([]);
+    }
+    client.request(
+        "textDocument/codeAction",
+        &json!({
+            "textDocument": {"uri": uri(path)},
+            "range": {
+                "start": {"line": line, "character": character},
+                "end": {"line": line, "character": character},
+            },
+            "context": context,
+        }),
+    )
+}
+
+fn kinds_and_titles(actions: &Value) -> Vec<(&str, &str)> {
+    let actions = actions.as_array().unwrap().iter();
+    actions
+        .map(|action| {
+            (
+                action["kind"].as_str().unwrap(),
+                action["title"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn code_actions_follow_the_client() {
+    let composer = r#"{"autoload": {"psr-4": {"App\\": "app/"}}}"#;
+    let text =
+        "<?php\nnamespace App;\n\nuse Lib\\Gone;\nuse Lib\\Left;\n\nclass A implements Shape {}\n";
+    let root = project(
+        "code-actions",
+        &[
+            ("composer.json", composer),
+            ("vendor/autoload.php", "<?php\n"),
+            (
+                "vendor/lib/Shape.php",
+                "<?php\nnamespace Lib;\ninterface Shape { public function area(Shape $a): int; }\n",
+            ),
+            ("app/A.php", text),
+        ],
+    );
+    let path = root.join("app/A.php");
+    let literal = json!({"codeActionKind": {"valueSet": ["quickfix"]}});
+    let open = |action: Value, edit: Value| {
+        let capabilities = json!({
+            "textDocument": {"codeAction": action},
+            "workspace": {"workspaceEdit": edit},
+        });
+        let mut client = Client::start();
+        let result = client.initialize(&root, &capabilities);
+        (client, result["capabilities"]["codeActionProvider"].clone())
+    };
+
+    let (mut client, announced) = open(
+        json!({"codeActionLiteralSupport": literal, "isPreferredSupport": true}),
+        json!({"documentChanges": true}),
+    );
+    assert_eq!(
+        announced,
+        json!({"codeActionKinds": ["quickfix", "source.organizeImports"]})
+    );
+    client.did_open(&path, text);
+    let report = client.request(
+        "textDocument/diagnostic",
+        &json!({"textDocument": {"uri": uri(&path)}}),
+    );
+    let diagnostics = &report["items"];
+    assert_eq!(diagnostics.as_array().unwrap().len(), 3, "{report}");
+
+    let found = code_actions(
+        &mut client,
+        &path,
+        text,
+        "Shape",
+        &json!({"diagnostics": diagnostics}),
+    );
+    assert_eq!(
+        kinds_and_titles(&found),
+        [("quickfix", "`use Lib\\Shape` を追加")]
+    );
+    assert_eq!(found[0]["isPreferred"], true);
+    let fixed = found[0]["diagnostics"].as_array().unwrap();
+    assert_eq!(fixed.len(), 1);
+    assert_eq!(fixed[0]["code"], "undefined-class");
+    let change = &found[0]["edit"]["documentChanges"][0];
+    assert_eq!(
+        change["textDocument"],
+        json!({"uri": uri(&path), "version": 1})
+    );
+    assert_eq!(change["edits"][0]["newText"], "\nuse Lib\\Shape;");
+
+    // 使っていない `use` の上では、1 つずつとすべての両方。
+    let on_use = |client: &mut Client, only: Value| {
+        let context = json!({"diagnostics": diagnostics, "only": only});
+        code_actions(client, &path, text, "Lib\\Gone", &context)
+    };
+    let remove = ("quickfix", "使っていない `use Lib\\Gone` を削除");
+    let organize = ("source.organizeImports", "使っていない `use` をすべて削除");
+    let found = code_actions(&mut client, &path, text, "Lib\\Gone", &json!({}));
+    assert_eq!(kinds_and_titles(&found), [remove, organize]);
+    assert!(found[0].get("diagnostics").is_none());
+    let found = on_use(&mut client, json!(["quickfix"]));
+    assert_eq!(kinds_and_titles(&found), [remove]);
+    for only in ["source", "source.organizeImports"] {
+        let found = on_use(&mut client, json!([only]));
+        assert_eq!(kinds_and_titles(&found), [organize]);
+        assert_eq!(found[0]["diagnostics"].as_array().unwrap().len(), 2);
+        assert!(found[0].get("isPreferred").is_none());
+    }
+    for only in [json!(["refactor"]), json!([]), json!(["source.organize"])] {
+        assert_eq!(on_use(&mut client, only), json!([]));
+    }
+    // 全体への提案は、はっきり求めれば、どこからでも出す。
+    let everywhere = json!({"only": ["source.organizeImports"]});
+    let found = code_actions(&mut client, &path, text, "class", &everywhere);
+    assert_eq!(kinds_and_titles(&found), [organize]);
+
+    // 保存していない内容から答える。
+    let edited = text.replace("implements Shape", "implements \\Lib\\Shape");
+    client.did_change(&path, &json!([{"text": edited}]));
+    let found = code_actions(&mut client, &path, &edited, "class", &json!({}));
+    assert_eq!(
+        kinds_and_titles(&found),
+        [("quickfix", "未実装のメソッド `area` を追加")]
+    );
+    client.finish();
+
+    // 受け取れない項目は書かない。
+    let (mut client, _) = open(json!({"codeActionLiteralSupport": literal}), json!({}));
+    let found = code_actions(&mut client, &path, text, "Shape", &json!({}));
+    assert!(found[0].get("isPreferred").is_none());
+    assert!(found[0]["edit"]["changes"].is_object(), "{found}");
+    client.finish();
+
+    // `CodeAction` を受け取れない相手には、扱うと言わない。
+    let (client, announced) = open(json!({}), json!({}));
+    assert_eq!(announced, Value::Null);
+    client.finish();
+}
+
 /// 種類と範囲を付けた、宣言の名前。
 fn symbol_lines(symbols: &Value, depth: usize, lines: &mut Vec<String>) {
     for symbol in symbols.as_array().into_iter().flatten() {

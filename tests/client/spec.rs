@@ -400,6 +400,10 @@ fn check_use(method: &str, params: &Value, result: &Value, capabilities: &Value)
             )?;
             list(&result["items"]).try_for_each(|item| check_diagnostic(item, document))
         }
+        "textDocument/codeAction" => {
+            let edit = at_path(capabilities, "workspace.workspaceEdit");
+            list(result).try_for_each(|action| check_action(action, params, document, edit))
+        }
         "textDocument/semanticTokens/full" | "textDocument/semanticTokens/range" => {
             check_tokens(result, &document["semanticTokens"])
         }
@@ -443,6 +447,15 @@ fn check_announced(announced: &Value, capabilities: &Value) -> Checked {
         !announced["renameProvider"].is_object()
             || at_path(capabilities, "textDocument.rename.prepareSupport") == true,
         "RenameOptions は prepareSupport のある相手だけ",
+    )?;
+    ensure(
+        !announced["codeActionProvider"].is_object()
+            || at_path(
+                capabilities,
+                "textDocument.codeAction.codeActionLiteralSupport",
+            )
+            .is_object(),
+        "CodeActionOptions は codeActionLiteralSupport のある相手だけ",
     )?;
     ensure(
         announced["workspace"].get("workspaceFolders").is_none()
@@ -714,6 +727,43 @@ fn check_diagnostic(diagnostic: &Value, document: &Value) -> Checked {
         diagnostic["message"].is_string() || document["diagnostic"]["markupMessageSupport"] == true,
         "文字列でない message を受け取れない",
     )
+}
+
+/// `edit` は、相手の受け取れる編集。
+fn check_action(action: &Value, params: &Value, document: &Value, edit: &Value) -> Checked {
+    let support = &document["codeAction"];
+    let context = &params["context"];
+    let is_command = action["command"].is_string();
+    ensure(
+        is_command || support["codeActionLiteralSupport"].is_object(),
+        "Command のほかを受け取れない",
+    )?;
+    for (name, declared) in [
+        ("isPreferred", "isPreferredSupport"),
+        ("disabled", "disabledSupport"),
+        ("data", "dataSupport"),
+        ("tags", "tagSupport"),
+    ] {
+        ensure(
+            action.get(name).is_none() || is_supported(support, declared),
+            &format!("{name} を受け取れない"),
+        )?;
+    }
+    // 種類は `.` で区切った階層で、上のものは下のものを含む。
+    let kind = action["kind"].as_str().unwrap_or_default();
+    let is_wanted = |only: &Value| {
+        let only = only.as_str().unwrap_or_default();
+        only.is_empty() || kind == only || kind.starts_with(&format!("{only}."))
+    };
+    ensure(
+        context["only"].is_null() || list(&context["only"]).any(is_wanted),
+        "求められていない種類",
+    )?;
+    ensure(
+        list(&action["diagnostics"]).all(|fixed| includes(&context["diagnostics"], fixed)),
+        "相手の知らない誤りを直すとした",
+    )?;
+    check_edit(&action["edit"], edit)
 }
 
 fn check_edit(edit: &Value, support: &Value) -> Checked {

@@ -3,6 +3,7 @@
 //! 状態を変えるのはメインループだけで、入力と裏の仕事の結果を 1 本の列（[`Event`]）で受け取る。
 //! 要求には、その時点の写し（[`Snapshot`]）を渡し、専用のスレッドで答えを作る。
 
+mod actions;
 mod completion;
 mod diagnostics;
 mod documentation;
@@ -37,12 +38,12 @@ use lsp_types::notification::{
     ShowMessage,
 };
 use lsp_types::request::{
-    Completion, DocumentDiagnosticRequest, DocumentHighlightRequest, DocumentSymbolRequest,
-    GotoDefinition, GotoImplementation, HoverRequest, Initialize, InlayHintRefreshRequest,
-    InlayHintRequest, PrepareRenameRequest, References, RegisterCapability, Rename, Request as _,
-    ResolveCompletionItem, SemanticTokensFullRequest, SemanticTokensRangeRequest,
-    SemanticTokensRefresh, Shutdown, SignatureHelpRequest, WillRenameFiles, WorkDoneProgressCreate,
-    WorkspaceDiagnosticRefresh, WorkspaceSymbolRequest,
+    CodeActionRequest, Completion, DocumentDiagnosticRequest, DocumentHighlightRequest,
+    DocumentSymbolRequest, GotoDefinition, GotoImplementation, HoverRequest, Initialize,
+    InlayHintRefreshRequest, InlayHintRequest, PrepareRenameRequest, References,
+    RegisterCapability, Rename, Request as _, ResolveCompletionItem, SemanticTokensFullRequest,
+    SemanticTokensRangeRequest, SemanticTokensRefresh, Shutdown, SignatureHelpRequest,
+    WillRenameFiles, WorkDoneProgressCreate, WorkspaceDiagnosticRefresh, WorkspaceSymbolRequest,
 };
 use lsp_types::{
     CompletionOptions, DiagnosticOptions, DiagnosticServerCapabilities,
@@ -348,6 +349,7 @@ impl Server {
                         ..DiagnosticOptions::default()
                     },
                 )),
+                code_action_provider: actions::capabilities(self.client),
                 semantic_tokens_provider: self.client.legend.map(|legend| legend.capabilities()),
                 inlay_hint_provider: Some(OneOf::Left(true)),
                 references_provider: Some(OneOf::Left(true)),
@@ -472,6 +474,22 @@ impl Server {
                         None => self.respond(id, Ok(diagnostics::full(&[]))),
                     },
                     Err(error) => self.respond(id, Err(error)),
+                }
+                return;
+            }
+            CodeActionRequest::METHOD if self.client.code_actions => {
+                match actions::Asked::read(&request.params) {
+                    Ok((uri, asked)) => match self.snapshot.path(&uri) {
+                        Some(path) => {
+                            let start = asked.range.start;
+                            self.start(id, Kind::Actions(asked), path, start);
+                        }
+                        None => self.respond(id, Ok(Value::Null)),
+                    },
+                    Err(cause) => {
+                        let error = error(ErrorCode::InvalidParams, &cause.to_string());
+                        self.respond(id, Err(error));
+                    }
                 }
                 return;
             }
