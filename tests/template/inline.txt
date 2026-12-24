@@ -1,3 +1,4 @@
+option-collapse
 paragraph-reflow
 prose-intact
 slot-padding-components

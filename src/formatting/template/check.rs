@@ -1,8 +1,11 @@
 //! 整形の前後で、意味が変わっていないこと。
 
 use super::display;
+use super::kind::{Kind, Language, kind};
 use super::tokens::is_same_program;
-use super::tree::{Attribute, Child, Children, Content, Directive, Head, Island, Node, Tag};
+use super::tree::{
+    self, Attribute, Child, Children, Content, Directive, Echo, Head, Island, Node, Tag, Value,
+};
 
 /// 空白と、決まった書き直し（引用符、`<br>` の `/`、[`is_same_program`] の許すもの）のほかが同じか。
 pub fn is_same(before: &Children, after: &Children) -> bool {
@@ -78,9 +81,7 @@ fn node<'a>(parts: &mut Vec<Part<'a>>, node: &Node<'a>) {
             parts.push(Part::Loose(comment.text));
         }
         Node::Declaration(text) => parts.push(Part::Loose(text)),
-        Node::Echo(echo) => {
-            parts.extend([Part::Exact(echo.open), Part::Php(echo.body)]);
-        }
+        Node::Echo(written) => echo(parts, *written),
         Node::Php(written) => island(parts, *written),
         Node::PhpBlock(body) => parts.push(Part::Php(body)),
         Node::Directive(written) => directive(parts, *written),
@@ -113,6 +114,10 @@ fn node<'a>(parts: &mut Vec<Part<'a>>, node: &Node<'a>) {
     }
 }
 
+fn echo<'a>(parts: &mut Vec<Part<'a>>, echo: Echo<'a>) {
+    parts.extend([Part::Exact(echo.open), Part::Php(echo.body)]);
+}
+
 fn island<'a>(parts: &mut Vec<Part<'a>>, island: Island<'a>) {
     parts.extend([Part::Exact("<?php"), Part::Php(island.body)]);
 }
@@ -135,12 +140,43 @@ fn tag<'a>(parts: &mut Vec<Part<'a>>, tag: &Tag<'a>) {
         match attribute {
             Attribute::Plain { name, value } => {
                 parts.push(Part::Loose(name));
-                parts.extend(value.map(|value| Part::Loose(value.text)));
+                if let Some(written) = value {
+                    value_parts(parts, kind(tag, name, written), written);
+                }
             }
-            Attribute::Echo(echo) => parts.extend([Part::Exact(echo.open), Part::Php(echo.body)]),
+            Attribute::Echo(written) => echo(parts, *written),
             Attribute::Comment(text) => parts.push(Part::Loose(text)),
             Attribute::Directive(written) => directive(parts, *written),
             Attribute::Php(written) => island(parts, *written),
+        }
+    }
+    parts.push(Part::End);
+}
+
+fn value_parts<'a>(parts: &mut Vec<Part<'a>>, kind: Kind, value: &Value<'a>) {
+    let last = value.parts.len().saturating_sub(1);
+    for (at, part) in value.parts.iter().enumerate() {
+        match *part {
+            tree::Part::Text(text) => match kind {
+                Kind::Text => parts.push(Part::Exact(text)),
+                Kind::Code(_) if text.trim().is_empty() => {}
+                Kind::Code(Language::Php) if last == 0 => parts.push(Part::Php(text)),
+                Kind::Code(_) => parts.push(Part::Loose(text)),
+                Kind::Names => {
+                    let is_space = |next: char| next.is_ascii_whitespace();
+                    // 端の空白は、あってもなくてもよい。
+                    if at > 0 && !(at == last && text.trim_ascii().is_empty()) {
+                        parts.push(Part::Space(text.starts_with(is_space)));
+                    }
+                    parts.extend(text.split_ascii_whitespace().map(Part::Exact));
+                    if at < last && !(at == 0 && text.trim_ascii().is_empty()) {
+                        parts.push(Part::Space(text.ends_with(is_space)));
+                    }
+                }
+            },
+            tree::Part::Echo(written) => echo(parts, written),
+            tree::Part::Directive(written) => directive(parts, written),
+            tree::Part::Other(text) => parts.push(Part::Exact(text)),
         }
     }
     parts.push(Part::End);

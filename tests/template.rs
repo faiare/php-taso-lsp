@@ -14,6 +14,8 @@ use rayon::prelude::*;
 #[path = "template/php.rs"]
 mod php;
 
+#[path = "template/attributes.rs"]
+mod attributes;
 #[path = "template/blocks.rs"]
 mod blocks;
 

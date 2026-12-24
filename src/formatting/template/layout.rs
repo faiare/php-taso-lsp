@@ -13,6 +13,8 @@ enum Step<'a> {
     Verbatim(Cow<'a, str>),
     /// 字下げしてある行の並び。
     Lines(Vec<Line>),
+    /// 改行で終わっても、後ろを字下げしない [`Self::Verbatim`]。
+    Literal(&'a str),
     /// 改行を含む文字列。2 行目からの字下げを、最も浅いものが今の字下げになるように、同じだけ動かす。2 つ目が
     /// あれば、それも行の字下げの 1 つとみなす。
     Shifted(&'a str, Option<&'a str>),
@@ -44,6 +46,7 @@ pub struct Layout<'a> {
     steps: Vec<Step<'a>>,
     /// 閉じていないまとまりの、始まりの位置。
     open: Vec<usize>,
+    tab_width: usize,
 }
 
 /// 字下げと幅。
@@ -55,6 +58,18 @@ pub struct Shape {
 }
 
 impl<'a> Layout<'a> {
+    pub fn new(tab_width: usize) -> Self {
+        Self {
+            tab_width,
+            ..Self::default()
+        }
+    }
+
+    /// 1 段の桁。
+    pub fn tab_width(&self) -> usize {
+        self.tab_width
+    }
+
     /// 改行を含まない文字列。
     pub fn text(&mut self, text: impl Into<Cow<'a, str>>) {
         self.steps.push(Step::Text(text.into()));
@@ -88,6 +103,14 @@ impl<'a> Layout<'a> {
     /// 整形してある行。字下げは、最初の行を置いた行から数える。囲むまとまりを折らない。
     pub fn lines(&mut self, lines: Vec<Line>) {
         self.steps.push(Step::Lines(lines));
+    }
+
+    /// 前後も含めて、空白を足してはならない文字列。改行があれば、囲むまとまりを折る。
+    pub fn literal(&mut self, text: &'a str) {
+        if text.contains('\n') {
+            self.break_open();
+        }
+        self.steps.push(Step::Literal(text));
     }
 
     /// 折るときは改行、折らないときは空白。
@@ -158,6 +181,10 @@ impl<'a> Layout<'a> {
             match step {
                 Step::Text(text) | Step::Verbatim(text) => output.write(text),
                 Step::Lines(lines) => output.write_lines(lines),
+                Step::Literal(text) => {
+                    output.write(text);
+                    output.has_started = true;
+                }
                 Step::Shifted(text, indent) => output.shifted(text, *indent),
                 Step::Line(_) if is_broken => output.newline(false),
                 Step::Line(true) => output.write(" "),
@@ -187,6 +214,10 @@ impl<'a> Layout<'a> {
         let mut depth = 0_usize;
         for step in &self.steps[from..] {
             let used = match step {
+                Step::Literal(text) => match text.split_once('\n') {
+                    Some((first, _)) => return width(first) <= left,
+                    None => width(text),
+                },
                 Step::Text(text) => width(text),
                 Step::Verbatim(text) => match text.split_once('\n') {
                     Some((first, _)) => return width(first) <= left,

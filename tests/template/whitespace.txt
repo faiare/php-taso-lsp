@@ -3,3 +3,4 @@ blank-lines-element-boundary
 sensitive-inline-directive
 sensitive
 textarea-inline-protect
+textarea-wrapped-directive

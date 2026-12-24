@@ -1,6 +1,8 @@
 body-deindent
+doctype-document
 entities
 head-body-tags
 structure
 table
 void-wrap
+web-component

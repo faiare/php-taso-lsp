@@ -19,7 +19,6 @@ use expression::Place;
 
 /// `code` を整形した式。1 行に書いたものは、長くても 1 行のまま。複数行なら、2 行目からの字下げは、最初の行から
 /// 数えて 4 桁ずつ。引用符の種類が変わることがある。
-#[expect(dead_code, reason = "属性の値の `:name=\"式\"` に使う")]
 pub fn expression(code: &str) -> Cow<'_, str> {
     if ends_in_comment(code) {
         return Cow::Borrowed(code);
