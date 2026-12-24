@@ -16,6 +16,9 @@ use crate::formatting::template::tree::Raw;
 /// 字下げと、行の終わりの空白。全角の空白などは、文字として残す。
 const BLANK: [char; 4] = [' ', '\t', '\r', '\x0c'];
 
+/// 名前のすぐ後に `(` を書ける、CSS の規則。Blade は、知らない名前を書かれたまま出力する。
+const CSS_RULES: [&str; 4] = ["container", "media", "scope", "supports"];
+
 pub fn trim(line: &str) -> &str {
     line.trim_matches(BLANK)
 }
@@ -265,7 +268,9 @@ impl<'a> Scanner<'a> {
             .iter()
             .any(|known| known.eq_ignore_ascii_case(name));
         let open = end + spaces;
-        let has_arguments = self.bytes.get(open) == Some(&b'(') && (is_known || spaces == 0);
+        let is_rule = CSS_RULES.contains(&name);
+        let has_arguments =
+            self.bytes.get(open) == Some(&b'(') && (is_known || spaces == 0 && !is_rule);
         if !is_known && !has_arguments {
             return Some(None);
         }

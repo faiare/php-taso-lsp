@@ -157,6 +157,22 @@ fn formatted_examples_show_the_same_spaces() {
     }
 }
 
+/// 1 か所の読み違いで、ファイルの全体が整形されなくなる。字下げのないものでも確かめる。
+#[test]
+fn every_example_is_formatted() {
+    for path in examples(&root().join("tests/fixtures/pint/blade")) {
+        let source = fs::read_to_string(&path).unwrap();
+        let flat: String = source
+            .lines()
+            .map(|line| line.trim_start().to_owned() + "\n")
+            .collect();
+        for source in [source, flat] {
+            let once = blade(&source).unwrap_or_else(|| panic!("{}", path.display()));
+            assert_eq!(blade(&once), Some(once), "{}", path.display());
+        }
+    }
+}
+
 #[test]
 fn repeated_unfinished_parts_do_not_take_long() {
     let parts = [
