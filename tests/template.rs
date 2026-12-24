@@ -10,6 +10,9 @@ use std::{env, fs};
 
 use php_taso_lsp::formatting::template::{format, is_left_alone};
 
+#[path = "template/raw.rs"]
+mod raw;
+
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
@@ -157,13 +160,85 @@ fn repeated_unfinished_parts_do_not_take_long() {
         "<p @x ",
     ];
     for part in parts {
-        let source = part.repeat(200_000 / part.len());
-        let began = Instant::now();
-        for is_blade in [true, false] {
-            // 答えは問わない。
-            let _ = format(&source, is_blade, 4, false);
-        }
-        let elapsed = began.elapsed();
-        assert!(elapsed < Duration::from_secs(5), "{part}: {elapsed:?}");
+        does_not_take_long(part, &part.repeat(200_000 / part.len()));
     }
+}
+
+#[test]
+fn repeated_parts_in_scripts_and_styles_do_not_take_long() {
+    let parts = [
+        "`",
+        "`${",
+        "${`",
+        "'",
+        "\"a\" ",
+        "/",
+        ")/",
+        ")/[",
+        ")/\\/",
+        "/*",
+        "/* a\n*/",
+        "//",
+        "//\n",
+        "{",
+        "}",
+        "{{",
+        "{{ $a }}",
+        "{{ 'a\n' }}\n",
+        "@if(1) ",
+        "@if(1) @endif ",
+        "@endif ",
+        "@x(",
+        "@php ",
+        "@verbatim ",
+        "<?= 1 ?>\n",
+        "<?php ",
+        "a{",
+        "a{}",
+        "a:b;",
+        "a:b\n",
+        "a,",
+        "a,\n",
+        "a{b:url(",
+        "url(a)",
+        "(",
+        "\\\n",
+        "<a ",
+        "<a b='",
+        "<a :b='`\n`'>",
+        "<pre>",
+        "<pre></pre>",
+        "<!--",
+        "\n",
+        " ",
+        " a\n",
+        "@media{",
+        "é",
+    ];
+    for open in [
+        "<script>",
+        "<script type='text/x-template'>",
+        "<style>",
+        "<style>a{",
+    ] {
+        let close = if open.starts_with("<style") {
+            "</style>"
+        } else {
+            "</script>"
+        };
+        for part in parts {
+            let inside = part.repeat(50_000 / part.len());
+            does_not_take_long(&format!("{open}{part}"), &format!("{open}{inside}{close}"));
+        }
+    }
+}
+
+fn does_not_take_long(name: &str, source: &str) {
+    let began = Instant::now();
+    for is_blade in [true, false] {
+        // 答えは問わない。
+        let _ = format(source, is_blade, 4, false);
+    }
+    let elapsed = began.elapsed();
+    assert!(elapsed < Duration::from_secs(5), "{name}: {elapsed:?}");
 }
