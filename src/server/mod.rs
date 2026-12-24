@@ -7,6 +7,7 @@ mod completion;
 mod diagnostics;
 mod documentation;
 mod folders;
+mod hints;
 mod implementation;
 mod moved;
 mod php_files;
@@ -15,6 +16,7 @@ mod position;
 mod query;
 mod search;
 mod symbols;
+mod tokens;
 mod uri;
 mod writer;
 
@@ -36,10 +38,11 @@ use lsp_types::notification::{
 };
 use lsp_types::request::{
     Completion, DocumentDiagnosticRequest, DocumentHighlightRequest, DocumentSymbolRequest,
-    GotoDefinition, GotoImplementation, HoverRequest, Initialize, PrepareRenameRequest, References,
-    RegisterCapability, Rename, Request as _, ResolveCompletionItem, Shutdown,
-    SignatureHelpRequest, WillRenameFiles, WorkDoneProgressCreate, WorkspaceDiagnosticRefresh,
-    WorkspaceSymbolRequest,
+    GotoDefinition, GotoImplementation, HoverRequest, Initialize, InlayHintRefreshRequest,
+    InlayHintRequest, PrepareRenameRequest, References, RegisterCapability, Rename, Request as _,
+    ResolveCompletionItem, SemanticTokensFullRequest, SemanticTokensRangeRequest,
+    SemanticTokensRefresh, Shutdown, SignatureHelpRequest, WillRenameFiles, WorkDoneProgressCreate,
+    WorkspaceDiagnosticRefresh, WorkspaceSymbolRequest,
 };
 use lsp_types::{
     CompletionOptions, DiagnosticOptions, DiagnosticServerCapabilities,
@@ -72,8 +75,12 @@ const RESPONDERS: usize = 2;
 /// 打つと補完を始める文字。名前の文字は、相手が自分で始める。
 const COMPLETION_TRIGGERS: [&str; 9] = [">", ":", "$", "\\", "@", "'", "\"", ".", "-"];
 
-/// 診断を尋ね直すように頼む要求の番号。
-const REFRESHING: &str = "php-taso-lsp/refreshing";
+/// 索引が変わったら、相手に尋ね直してもらうもの。相手の宣言（`workspace` の下）と、頼む要求。
+const REFRESHED: [(&str, &str); 3] = [
+    ("diagnostics", WorkspaceDiagnosticRefresh::METHOD),
+    ("semanticTokens", SemanticTokensRefresh::METHOD),
+    ("inlayHint", InlayHintRefreshRequest::METHOD),
+];
 
 /// 索引作りの進み具合の印。知らせる前の要求の番号にも使う。
 const INDEXING: &str = "php-taso-lsp/indexing";
@@ -216,7 +223,7 @@ struct Pending {
     cancelled: Arc<AtomicBool>,
 }
 
-/// 診断を尋ね直すように頼むこと。
+/// 答えを尋ね直すように頼むこと。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Refreshing {
     /// 相手が受け付けない。
@@ -268,7 +275,8 @@ struct Server {
     has_folders: bool,
     shows_progress: bool,
     reporting: Reporting,
-    refreshing: Refreshing,
+    /// [`REFRESHED`] のそれぞれ。
+    refreshing: [Refreshing; REFRESHED.len()],
     shut_down: bool,
 }
 
@@ -299,11 +307,13 @@ impl Server {
             has_folders: workspace["workspaceFolders"] == true,
             shows_progress: capabilities["window"]["workDoneProgress"] == true,
             reporting: Reporting::Off,
-            refreshing: if workspace["diagnostics"]["refreshSupport"] == true {
-                Refreshing::Idle
-            } else {
-                Refreshing::Off
-            },
+            refreshing: REFRESHED.map(|(feature, _)| {
+                if workspace[feature]["refreshSupport"] == true {
+                    Refreshing::Idle
+                } else {
+                    Refreshing::Off
+                }
+            }),
             shut_down: false,
         })
     }
@@ -338,6 +348,8 @@ impl Server {
                         ..DiagnosticOptions::default()
                     },
                 )),
+                semantic_tokens_provider: self.client.legend.map(|legend| legend.capabilities()),
+                inlay_hint_provider: Some(OneOf::Left(true)),
                 references_provider: Some(OneOf::Left(true)),
                 document_highlight_provider: Some(OneOf::Left(true)),
                 document_symbol_provider: Some(OneOf::Left(true)),
@@ -470,6 +482,25 @@ impl Server {
                     (Kind::Outline, at)
                 })
             }
+            SemanticTokensFullRequest::METHOD if self.client.legend.is_some() => {
+                params::<SemanticTokensFullRequest>(request.params).map(|params| {
+                    let start = Position::default();
+                    let at = TextDocumentPositionParams::new(params.text_document, start);
+                    (Kind::Tokens(None), at)
+                })
+            }
+            SemanticTokensRangeRequest::METHOD if self.client.legend.is_some() => {
+                params::<SemanticTokensRangeRequest>(request.params).map(|params| {
+                    let start = Position::default();
+                    let at = TextDocumentPositionParams::new(params.text_document, start);
+                    (Kind::Tokens(Some(params.range)), at)
+                })
+            }
+            InlayHintRequest::METHOD => params::<InlayHintRequest>(request.params).map(|params| {
+                let start = Position::default();
+                let at = TextDocumentPositionParams::new(params.text_document, start);
+                (Kind::Hints(params.range), at)
+            }),
             WorkspaceSymbolRequest::METHOD => {
                 match params::<WorkspaceSymbolRequest>(request.params) {
                     Ok(params) => {
@@ -721,7 +752,8 @@ impl Server {
 
     /// 開いているファイルの内容が変わった。前の内容の位置を尋ねた要求には、もう答えられない。
     ///
-    /// 診断とアウトラインは位置を尋ねないので、いまの内容で作り直す。
+    /// 診断・アウトライン・全体の色分けは位置を尋ねないので、いまの内容で作り直す。範囲の色分けと、コードの間に
+    /// 見せるものは、前の内容の行と列で範囲を尋ねているので、作り直さない。
     fn content_changed(&mut self, path: &Path) {
         self.revision += 1;
         self.abandon(
@@ -729,7 +761,10 @@ impl Server {
             "内容が変わった",
             |request| {
                 request.query.path == path
-                    && !matches!(request.query.kind, Kind::Diagnostics | Kind::Outline)
+                    && !matches!(
+                        request.query.kind,
+                        Kind::Diagnostics | Kind::Outline | Kind::Tokens(None)
+                    )
             },
         );
     }
@@ -771,23 +806,25 @@ impl Server {
             self.end_report();
         }
         self.finish_reading();
-        self.refresh_diagnostics();
+        self.refresh();
     }
 
-    /// 開いたファイルの編集のほかで索引が変わったので、診断を尋ね直すように頼む。
+    /// 開いたファイルの編集のほかで索引が変わったので、[`REFRESHED`] を尋ね直すように頼む。
+    fn refresh(&mut self) {
+        (0..REFRESHED.len()).for_each(|at| self.ask_again(at));
+    }
+
+    /// `REFRESHED[at]` を尋ね直すように頼む。
     ///
     /// 相手が答えるまでに続けて変わったら、答えの後に 1 度だけ頼む。
-    fn refresh_diagnostics(&mut self) {
-        match self.refreshing {
+    fn ask_again(&mut self, at: usize) {
+        match self.refreshing[at] {
             Refreshing::Idle if !self.shut_down => {
-                self.refreshing = Refreshing::Asked;
-                self.send(Request::new(
-                    REFRESHING.to_owned().into(),
-                    WorkspaceDiagnosticRefresh::METHOD.into(),
-                    (),
-                ));
+                self.refreshing[at] = Refreshing::Asked;
+                let (_, method) = REFRESHED[at];
+                self.send(Request::new(refresh_id(method), method.into(), ()));
             }
-            Refreshing::Asked => self.refreshing = Refreshing::Outdated,
+            Refreshing::Asked => self.refreshing[at] = Refreshing::Outdated,
             Refreshing::Off | Refreshing::Idle | Refreshing::Outdated => {}
         }
     }
@@ -831,7 +868,7 @@ impl Server {
         self.revision += 1;
         self.reload(removed.iter().chain(added).cloned());
         // 索引が変わらなくても、どのファイルを調べるかは変わる。
-        self.refresh_diagnostics();
+        self.refresh();
     }
 
     /// `paths` をディスクから読み直す。
@@ -907,7 +944,7 @@ impl Server {
         }
         self.finish_reading();
         if is_changed {
-            self.refresh_diagnostics();
+            self.refresh();
         }
     }
 
@@ -937,13 +974,14 @@ impl Server {
     }
 
     fn answered_by_client(&mut self, response: &Response) {
-        if response.id == REFRESHING.to_owned().into() {
-            let before = self.refreshing;
+        let mut refreshed = REFRESHED.iter();
+        if let Some(at) = refreshed.position(|(_, method)| response.id == refresh_id(method)) {
+            let before = self.refreshing[at];
             if matches!(before, Refreshing::Asked | Refreshing::Outdated) {
-                self.refreshing = Refreshing::Idle;
+                self.refreshing[at] = Refreshing::Idle;
             }
             if before == Refreshing::Outdated {
-                self.refresh_diagnostics();
+                self.ask_again(at);
             }
             return;
         }
@@ -980,6 +1018,11 @@ impl Server {
             },
         ));
     }
+}
+
+/// 尋ね直すように頼む要求 `method` の番号。
+fn refresh_id(method: &str) -> RequestId {
+    format!("php-taso-lsp/{method}").into()
 }
 
 fn pool(name: &'static str, threads: usize) -> io::Result<ThreadPool> {

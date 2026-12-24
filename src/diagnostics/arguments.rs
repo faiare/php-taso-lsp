@@ -24,26 +24,6 @@ pub(super) fn missing<'a>(received: &Received<'a>) -> Option<&'a Parameter> {
     })
 }
 
-/// 引数のそれぞれと、受け取る宣言。展開（`...$list`）からは、位置が分からないので含まない。
-pub(super) fn pairs<'a>(
-    received: &Received<'a>,
-) -> impl Iterator<Item = (&'a Argument<'a>, Option<&'a Parameter>)> {
-    let parameters = received.parameters;
-    let variadic = parameters.last().filter(|last| last.variadic);
-    let arguments = received.arguments.iter().enumerate();
-    arguments.map_while(move |(at, argument)| {
-        let parameter = match argument {
-            Argument::Positional(argument) if argument.ellipsis.is_some() => return None,
-            Argument::Positional(_) => parameters.get(at),
-            Argument::Named(argument) => {
-                let name = text(argument.name.value);
-                parameters.iter().find(|p| *p.name == *name)
-            }
-        };
-        Some((argument, parameter.or(variadic)))
-    })
-}
-
 /// 宣言にない名前を付けた引数。
 pub(super) fn unknown<'a>(received: &Received<'a>) -> Option<&'a NamedArgument<'a>> {
     let mut arguments = received.arguments.iter();

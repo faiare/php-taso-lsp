@@ -9,6 +9,7 @@ use mago_allocator::LocalArena;
 use php_taso_lsp::completion::{complete, signature};
 use php_taso_lsp::diagnostics::diagnose;
 use php_taso_lsp::folders::Folders;
+use php_taso_lsp::hints::hints;
 use php_taso_lsp::index::Index;
 use php_taso_lsp::infer::{Observer, Symbol, analyze};
 use php_taso_lsp::parse::{Syntax, TextRange, parse};
@@ -16,6 +17,7 @@ use php_taso_lsp::project::summarize_source;
 use php_taso_lsp::references::{Project, find};
 use php_taso_lsp::symbols::outline::outline;
 use php_taso_lsp::symbols::search::{locate, select};
+use php_taso_lsp::tokens::tokens;
 use php_taso_lsp::types::Type;
 use serde_json::json;
 
@@ -74,6 +76,8 @@ fn visit_source(path: &str, source: &str) -> Option<Type> {
     let program = syntax.parse(&arena, source.as_bytes());
     analyze(program, &index, &mut end);
     let _ = diagnose(program, Path::new("a.php"), &index, &|_| None, &|| true);
+    let _ = tokens(program, &index);
+    let _ = hints(program, &index, TextRange::at(0, source.len()));
 
     let project = Project {
         index: &index,

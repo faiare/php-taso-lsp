@@ -6,6 +6,7 @@ use std::sync::Arc;
 use mago_syntax::cst::Argument;
 
 use crate::index::{MemberKind, Parameter};
+use crate::names::text;
 use crate::parse::TextRange;
 use crate::types::Type;
 
@@ -120,6 +121,28 @@ pub struct Received<'a> {
     pub parameters: &'a [Parameter],
     /// 子クラスのものが代わりに呼ばれることはない。
     pub is_exact: bool,
+}
+
+impl<'a> Received<'a> {
+    /// 引数のそれぞれと、受け取る宣言。展開（`...$list`）からは、位置が分からないので含まない。
+    pub fn pairs(
+        &self,
+    ) -> impl Iterator<Item = (&'a Argument<'a>, Option<&'a Parameter>)> + use<'a> {
+        let parameters = self.parameters;
+        let variadic = parameters.last().filter(|last| last.variadic);
+        let arguments = self.arguments.iter().enumerate();
+        arguments.map_while(move |(at, argument)| {
+            let parameter = match argument {
+                Argument::Positional(argument) if argument.ellipsis.is_some() => return None,
+                Argument::Positional(_) => parameters.get(at),
+                Argument::Named(argument) => {
+                    let name = text(argument.name.value);
+                    parameters.iter().find(|p| *p.name == *name)
+                }
+            };
+            Some((argument, parameter.or(variadic)))
+        })
+    }
 }
 
 /// テンプレートに渡すもの。

@@ -211,6 +211,83 @@ fn unsaved_documents_are_answered() {
     }
 }
 
+/// 色分けとヒントも、プロジェクトの宣言を使って答える。Blade かは、開いたときの言語で決まる。
+#[test]
+fn unsaved_documents_have_tokens_and_hints() {
+    let root = project(
+        "unsaved_tokens",
+        &[
+            ("composer.json", COMPOSER),
+            ("app/Post.php", POST),
+            (
+                "app/pair.php",
+                "<?php\nfunction pair(int $first, int $second) {}\n",
+            ),
+        ],
+    );
+    let capabilities = json!({"textDocument": {"semanticTokens": {
+        "requests": {"full": true, "range": true},
+        "tokenTypes": ["class", "function", "method", "variable"],
+        "tokenModifiers": [],
+        "formats": ["relative"],
+    }}});
+    let mut client = Client::open(&root, &capabilities);
+    let php = "<?php\n$post = new App\\Post; $post->send('a');\npair(1, 2);\n";
+    let blade = "\n{{ $post }}\n{{ pair(1, 2) }}\n";
+    for (name, language, text, tokens, columns) in [
+        (
+            "untitled:Untitled-1",
+            "php",
+            php,
+            json!([
+                1, 0, 5, 3, 0, 0, 16, 4, 0, 0, 0, 6, 5, 3, 0, 0, 7, 4, 2, 0, 1, 0, 4, 1, 0
+            ]),
+            [5, 8],
+        ),
+        (
+            "memo://x/a?b#c",
+            "blade",
+            blade,
+            json!([1, 3, 5, 3, 0, 1, 3, 4, 1, 0]),
+            [8, 11],
+        ),
+    ] {
+        client.notify(
+            "textDocument/didOpen",
+            &json!({"textDocument": {
+                "uri": name, "languageId": language, "version": 1, "text": text,
+            }}),
+        );
+        let document = json!({"uri": name});
+        let full = client.request(
+            "textDocument/semanticTokens/full",
+            &json!({"textDocument": document}),
+        );
+        assert_eq!(full["data"], tokens, "{name}");
+        let range = json!({
+            "start": {"line": 2, "character": 0},
+            "end": {"line": 3, "character": 0},
+        });
+        let asked = json!({"textDocument": document, "range": range});
+        let part = client.request("textDocument/semanticTokens/range", &asked);
+        assert_eq!(part["data"].as_array().unwrap().len(), 5, "{name}");
+        let hints = client.request("textDocument/inlayHint", &asked);
+        let hints = hints.as_array().unwrap().iter();
+        let shown: Vec<_> = hints
+            .map(|hint| (&hint["label"], &hint["position"]))
+            .collect();
+        let at = |column: u32| json!({"line": 2, "character": column});
+        assert_eq!(
+            shown,
+            [
+                (&json!("first:"), &at(columns[0])),
+                (&json!("second:"), &at(columns[1])),
+            ],
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn unsaved_documents_follow_edits_until_they_are_closed() {
     let root = project("unsaved_edits", &[("app/Post.php", POST)]);

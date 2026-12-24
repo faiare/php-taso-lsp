@@ -133,15 +133,16 @@ impl Positions {
     }
 
     /// `new` に渡していない位置は、渡したもののうちすぐ後のものになる。
+    pub fn position(&self, offset: u32) -> Position {
+        let at = self.0.partition_point(|(known, _)| *known < offset);
+        self.0
+            .get(at)
+            .map(|(_, position)| *position)
+            .unwrap_or_default()
+    }
+
     pub fn range(&self, range: TextRange) -> Range {
-        let position = |offset| {
-            let at = self.0.partition_point(|(known, _)| *known < offset);
-            self.0.get(at).map(|(_, position)| *position)
-        };
-        Range::new(
-            position(range.start).unwrap_or_default(),
-            position(range.end).unwrap_or_default(),
-        )
+        Range::new(self.position(range.start), self.position(range.end))
     }
 }
 
