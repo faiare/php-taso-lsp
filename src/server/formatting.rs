@@ -26,7 +26,7 @@ pub fn edits(
     client: Client,
 ) -> Value {
     let is_blade = Syntax::of(path).is_blade();
-    if php_files::contains(path) || is_blade && (range.is_some() || is_left_alone(path)) {
+    if php_files::contains(path) || is_blade && is_left_alone(path) {
         return Value::Null;
     }
     let source = snapshot.source(path);
@@ -44,7 +44,7 @@ pub fn edits(
         uses_tabs: !asked.insert_spaces,
     };
     let edits = if is_blade {
-        format_blade(text, options)
+        format_blade(text, range, options)
     } else {
         format(text, range, options)
     };

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use std::{env, fs};
 
 use php_taso_lsp::formatting::template::{format, is_left_alone};
+use php_taso_lsp::formatting::{Options, Style};
 use rayon::prelude::*;
 
 #[path = "template/php.rs"]
@@ -48,8 +49,19 @@ fn examples(directory: &Path) -> Vec<PathBuf> {
     found.collect()
 }
 
+const PINT: Options = Options {
+    style: Style::Pint,
+    tab_width: 4,
+    uses_tabs: false,
+};
+
+const TABS: Options = Options {
+    uses_tabs: true,
+    ..PINT
+};
+
 fn blade(source: &str) -> Option<String> {
-    format(source, true, 4, false)
+    format(source, true, PINT)
 }
 
 /// 違う行だけを、`-`（期待）と `+`（結果）で並べる。
@@ -279,7 +291,7 @@ fn does_not_take_long(name: &str, source: &str) {
     let began = Instant::now();
     for is_blade in [true, false] {
         // 答えは問わない。
-        let _ = format(source, is_blade, 4, false);
+        let _ = format(source, is_blade, PINT);
     }
     let elapsed = began.elapsed();
     assert!(elapsed < Duration::from_secs(5), "{name}: {elapsed:?}");

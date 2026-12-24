@@ -27,7 +27,7 @@ pub enum Place {
 }
 
 /// 整形した `body`。読めないか、整形すると字句が変わるなら `None`。
-pub fn format(body: &str, place: Place) -> Option<Vec<Line>> {
+pub fn format(body: &str, place: Place, style: Style) -> Option<Vec<Line>> {
     let code = body.trim();
     if code.is_empty() {
         return None;
@@ -61,7 +61,7 @@ pub fn format(body: &str, place: Place) -> Option<Vec<Line>> {
     wrappers
         .iter()
         .filter(|(before, after)| suits(code, before, after))
-        .find_map(|(before, after)| wrapped(before, inside, after, place))
+        .find_map(|(before, after)| wrapped((before, after), inside, place, style))
 }
 
 /// 無駄に解析しないための、大まかな見分け方。
@@ -80,7 +80,12 @@ fn suits(code: &str, before: &str, after: &str) -> bool {
     }
 }
 
-fn wrapped(before: &str, inside: &str, after: &str, place: Place) -> Option<Vec<Line>> {
+fn wrapped(
+    (before, after): (&str, &str),
+    inside: &str,
+    place: Place,
+    style: Style,
+) -> Option<Vec<Line>> {
     let start = "<?php\n\n".len() + before.len();
     let code = format!("<?php\n\n{before}{inside}{after}");
     let arena = LocalArena::new();
@@ -89,7 +94,7 @@ fn wrapped(before: &str, inside: &str, after: &str, place: Place) -> Option<Vec<
         return None;
     }
     let shared = settings(Options {
-        style: Style::Pint,
+        style,
         tab_width: 4,
         uses_tabs: false,
     });
@@ -106,6 +111,10 @@ fn wrapped(before: &str, inside: &str, after: &str, place: Place) -> Option<Vec<
     let written: Vec<Token> = tokens(&code)?;
     let first = written.iter().position(|token| token.start >= start)?;
     let last = written.iter().rposition(|token| token.end() <= end)?;
+    // 行末のコメントだけなら、補ったものまでコメントになる。
+    if last < first {
+        return None;
+    }
     if written[first..=last]
         .iter()
         .any(|token| token.kind == T::CloseTag)
@@ -118,7 +127,7 @@ fn wrapped(before: &str, inside: &str, after: &str, place: Place) -> Option<Vec<
         &written[first..=last],
         output,
         &printed[first..],
-        place == Place::Echo,
+        place == Place::Echo && style == Style::Pint,
     )?;
     let ends_line =
         place == Place::Arguments && inside.trim_end_matches([' ', '\t']).ends_with('\n');

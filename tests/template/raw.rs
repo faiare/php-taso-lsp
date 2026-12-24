@@ -3,6 +3,8 @@
 use super::blade;
 use php_taso_lsp::formatting::template::format;
 
+use super::{PINT, TABS};
+
 /// 整形した結果と、もう 1 度整形しても変わらないことを確かめる。
 #[track_caller]
 fn check(source: &str, expected: &str) {
@@ -31,12 +33,7 @@ fn a_script_moves_as_a_whole() {
 
 #[test]
 fn tabs_follow_the_setting() {
-    let printed = format(
-        "<script>\n\tif (a) {\n\t\tb();\n\t}\n</script>",
-        true,
-        4,
-        true,
-    );
+    let printed = format("<script>\n\tif (a) {\n\t\tb();\n\t}\n</script>", true, TABS);
     assert_eq!(
         printed.as_deref(),
         Some("<script>\n\tif (a) {\n\t\tb();\n\t}\n</script>\n")
@@ -202,7 +199,7 @@ fn other_languages_in_a_style_are_left_alone() {
 #[test]
 fn double_braces_outside_blade_are_text() {
     let source = "<style>@media print{a{top:0}}</style><script>\na = '{{';\n</script>";
-    let printed = format(source, false, 4, false);
+    let printed = format(source, false, PINT);
     assert_eq!(
         printed.as_deref(),
         Some(

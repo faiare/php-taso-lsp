@@ -1,7 +1,7 @@
 //! PHP の断片。
 //!
 //! 式（`{{ … }}` とディレクティブの引数）は、書かれた改行を残して、行の中だけを整える（[`expression`]）。
-//! 演算子の書き方は PHP のファイルと同じで、`{{ … }}` の `.` と `!` の空白だけは書かれたままにする。
+//! 演算子の書き方は PHP のファイルと同じで、Pint では、`{{ … }}` の `.` と `!` の空白だけは書かれたままにする。
 //! 文（`@php` と `<?php … ?>`）は、PHP のファイルと同じに並べる（[`statements`]）。整形すると字句が変わるものと
 //! 読めないものは、書かれたまま残す。
 
@@ -13,6 +13,7 @@ use std::borrow::Cow;
 
 use mago_syntax::token::TokenKind as T;
 
+use crate::formatting::Style;
 use crate::formatting::template::layout::Layout;
 use crate::formatting::template::tokens::scripting;
 use crate::formatting::template::tree::{Echo, Island};
@@ -20,12 +21,12 @@ use expression::Place;
 
 /// 属性の値の `code` を整形した式。1 行に書いたものは、長くても 1 行のまま。複数行なら、2 行目からの字下げは、最初の行から
 /// 数えて 4 桁ずつ。引用符の種類が変わることがある。
-pub fn expression(code: &str) -> Cow<'_, str> {
+pub fn expression(code: &str, style: Style) -> Cow<'_, str> {
     if ends_in_comment(code) {
         return Cow::Borrowed(code);
     }
     let code = code.trim();
-    let Some(lines) = expression::format(code, Place::Attribute) else {
+    let Some(lines) = expression::format(code, Place::Attribute, style) else {
         return Cow::Borrowed(code);
     };
     let mut text = String::new();
@@ -47,7 +48,7 @@ pub fn echo<'a>(layout: &mut Layout<'a>, echo: Echo<'a>) {
         return;
     }
     let body = echo.body.trim();
-    let lines = expression::format(echo.body, Place::Echo);
+    let lines = expression::format(echo.body, Place::Echo, layout.style());
     match lines {
         Some(lines) if lines.len() > 1 => {
             layout.indent(|layout| {
@@ -92,7 +93,7 @@ fn ends_in_comment(code: &str) -> bool {
 
 /// ディレクティブの引数。括弧は含まない。
 pub fn arguments<'a>(layout: &mut Layout<'a>, arguments: &'a str) {
-    match expression::format(arguments, Place::Arguments) {
+    match expression::format(arguments, Place::Arguments, layout.style()) {
         Some(lines) => layout.lines(lines),
         // 行末のコメントの後ろの改行を消すと、`)` までコメントになる。
         None if arguments.contains('\n') => layout.hugged(arguments),
@@ -109,7 +110,7 @@ pub fn island<'a>(layout: &mut Layout<'a>, island: Island<'a>) {
     if is_line && island.is_closed {
         if !body.is_empty() {
             layout.text(" ");
-            match expression::format(body, Place::Statement) {
+            match expression::format(body, Place::Statement, layout.style()) {
                 Some(lines) => layout.lines(lines),
                 None => layout.text(body),
             }
@@ -117,7 +118,7 @@ pub fn island<'a>(layout: &mut Layout<'a>, island: Island<'a>) {
         layout.text(" ?>");
         return;
     }
-    let Some(lines) = statements::format(body) else {
+    let Some(lines) = statements::format(body, layout.style()) else {
         // 最初の行の改行も含めて、書かれたまま残す。
         if island.is_closed {
             layout.verbatim(island.body);
@@ -148,13 +149,13 @@ pub fn block<'a>(layout: &mut Layout<'a>, body: &'a str) {
     if code.is_empty() {
         layout.text(" ");
     } else if !body.contains('\n')
-        && let Some(lines) = expression::format(code, Place::Statement)
+        && let Some(lines) = expression::format(code, Place::Statement, layout.style())
     {
         layout.text(" ");
         layout.lines(lines);
         layout.text(" ");
     } else if body.contains('\n')
-        && let Some(lines) = statements::format(code)
+        && let Some(lines) = statements::format(code, layout.style())
     {
         layout.indent(|layout| {
             layout.hard_line();

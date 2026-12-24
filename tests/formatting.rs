@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use mago_allocator::LocalArena;
-use php_taso_lsp::formatting::{Edit, Options, Style, apply, format};
+use php_taso_lsp::formatting::{Edit, Options, Style, apply, format, format_blade};
 use php_taso_lsp::parse::{TextRange, parse};
 use php_taso_lsp::project::php_files;
 use rayon::prelude::*;
@@ -239,19 +239,144 @@ fn indentation_follows_the_editor() {
     }
 }
 
+/// HTML に PHP を書いた `source` を整形した結果。もう 1 度整形しても変わらないことも確かめる。
+fn markup(source: &str, options: Options) -> String {
+    let once = formatted(source, options);
+    assert_eq!(formatted(&once, options), once, "{source}");
+    once
+}
+
 #[test]
-fn contents_of_strings_comments_and_html_are_kept() {
-    let html = "?>\n<div   class=\"a\">\n      <p>  x  </p>\n</div>\n";
+fn html_with_php_is_laid_out_as_html() {
+    let source = "<div>\n<?php if($a){ ?>\n<p><?=$a.'b'?></p>\n<?php } ?>\n</div>\n";
+    let laid = |echo: &str| {
+        format!(
+            "<div>\n    <?php if ($a) {{ ?>\n        <p><?= {echo} ?></p>\n    <?php }} ?>\n</div>\n"
+        )
+    };
+    assert_eq!(markup(source, PER), laid("$a . 'b'"));
+    // Pint の例は、出力する式の `.` の空白を書かれたままにする。
+    assert_eq!(markup(source, PINT), laid("$a.'b'"));
+}
+
+#[test]
+fn only_html_is_laid_out_as_html() {
+    // 平文・XML と、関数やクラスの中の HTML は、書かれたまま残す。
+    for text in [
+        "Hello   <?= $a ?>,\n\n    bye\n",
+        "<?= '<?xml version=\"1.0\"?>' ?>\n<a>\n<title>b</title>\n</a>\n",
+    ] {
+        assert!(
+            markup(text, PER).ends_with(text.split_once("?>").unwrap().1),
+            "{text}"
+        );
+    }
+    let html = "?>\n<div>\n<p>  a  </p>\n</div>\n";
+    for text in [
+        format!("<?php\n\nfunction a()\n{{\n    {html}<?php\n}}\n"),
+        format!("<?php\n\n$a = function () {{\n    {html}<?php\n}};\n"),
+    ] {
+        assert!(markup(&text, PER).contains(html), "{text}");
+    }
+}
+
+/// `?>` のすぐ後の改行は PHP が消すので、字下げがなくなると、出力の空白も消える。
+#[test]
+fn spaces_after_echo_tags_stay_in_the_output() {
+    for (source, expected) in [
+        (
+            "<?= $a ?>\n<?= $b ?>\n<p>c</p>\n",
+            "<?= $a ?>\n<?= $b ?>\n<p>c</p>\n",
+        ),
+        (
+            "<?= $a ?>\n  <?= $b ?>\n<p>c</p>\n",
+            "<?= $a ?> <?= $b ?>\n<p>c</p>\n",
+        ),
+        ("  <a>\n    <?= $a ?>\n  </a>\n", "<a> <?= $a ?> </a>\n"),
+    ] {
+        assert_eq!(markup(source, PER), expected);
+    }
+}
+
+#[test]
+fn php_comments_in_html_are_kept() {
+    let source = "<div>\n    <?php // it isn't ?>\n    <p>a</p>\n</div>\n";
+    assert_eq!(markup(source, PER), source);
+}
+
+/// 実際のテンプレートのどの行を選んでも、選んだ行の外は変わらず、全体の整形と食い違わない。
+#[test]
+fn only_the_selected_lines_of_templates_change() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut files = Vec::new();
+    for directory in [
+        "pint",
+        "symfony/vendor/symfony/error-handler/Resources/views",
+    ] {
+        let found = php_files(&fixtures.join(directory)).expect("先に composer install を実行する");
+        assert!(!found.is_empty(), "{directory}");
+        files.extend(found);
+    }
+    let changed: usize = files
+        .par_iter()
+        .map(|path| {
+            let Ok(source) = fs::read_to_string(path) else {
+                return 0;
+            };
+            let is_blade = path.to_string_lossy().ends_with(".blade.php");
+            let ask = |source: &str, range| {
+                if is_blade {
+                    format_blade(source, range, PINT)
+                } else {
+                    format(source, range, PINT)
+                }
+            };
+            if ask(&source, None).is_none() {
+                return 0;
+            }
+            let mut starts = vec![0];
+            starts.extend(source.match_indices('\n').map(|(at, _)| at + 1));
+            let mut changed = 0;
+            for (at, &start) in starts.iter().enumerate().step_by(3) {
+                for length in [1, 4, 15] {
+                    let end = *starts.get(at + length).unwrap_or(&source.len());
+                    let range = TextRange::at(start, end - start);
+                    let Some(edits) = ask(&source, Some(range)) else {
+                        continue;
+                    };
+                    assert_ordered(&source, &edits);
+                    for edit in &edits {
+                        assert!(
+                            range.start <= edit.range.start && edit.range.end <= range.end,
+                            "{path:?} {range:?} {edits:?}"
+                        );
+                    }
+                    if !edits.is_empty() {
+                        changed += 1;
+                        let edited = apply(&source, &edits);
+                        assert!(ask(&edited, None).is_some(), "{path:?} {range:?}");
+                    }
+                }
+            }
+            changed
+        })
+        .sum();
+    assert!(changed > 1000, "{changed}");
+}
+
+#[test]
+fn contents_of_strings_comments_and_plain_text_are_kept() {
+    let text = "?>\n  a   b:\n      c  d\n";
     let kept = ["'  keep   this  '", "// a  =  b", "/* c  =  d */"];
     let [string, line, block] = kept;
     let heredoc = "<<<TXT\n  x   =   y\n    \"q\"\nTXT";
     let source = format!(
-        "<p>  before  </p>\n<?php\n\n$a={string};\n$b={heredoc};\n{line}\n{block}\n$c=1;\n{html}"
+        "  before   it\n<?php\n\n$a={string};\n$b={heredoc};\n{line}\n{block}\n$c=1;\n{text}"
     );
     for options in [PER, PINT] {
         let result = formatted(&source, options);
-        for text in kept {
-            assert!(result.contains(text), "{text}\n{result}");
+        for part in kept {
+            assert!(result.contains(part), "{part}\n{result}");
         }
         // ヒアドキュメントは、終わりの字下げの分を除けば同じ。
         let body = &result[result.find("<<<TXT\n").unwrap() + 7..];
@@ -260,8 +385,8 @@ fn contents_of_strings_comments_and_html_are_kept() {
         let value = |line: &str| line.strip_prefix(indent).unwrap().to_owned();
         assert_eq!(value(lines[0]), "  x   =   y", "{result}");
         assert_eq!(value(lines[1]), "    \"q\"", "{result}");
-        assert!(result.starts_with("<p>  before  </p>\n"), "{result}");
-        assert!(result.ends_with(html), "{result}");
+        assert!(result.starts_with("  before   it\n"), "{result}");
+        assert!(result.ends_with(text), "{result}");
         assert!(result.contains("$c = 1;"), "{result}");
     }
 }
@@ -670,7 +795,26 @@ fn the_server_formats_blade() {
         "<ul>\r\n    @foreach ($a as $b)\r\n        <li>{{ $b }}</li>\r\n    @endforeach\r\n</ul>\r\n"
     );
     let selected = selection(text, "<li>", "</li>");
-    assert_eq!(ask(&mut client, &path, Some(selected)), Value::Null);
+    let edits = ask(&mut client, &path, Some(selected));
+    assert_eq!(
+        applied(text, &edits, false),
+        text.replace("<li>{{$b}}", "        <li>{{ $b }}")
+    );
+}
+
+#[test]
+fn the_server_formats_html_with_php() {
+    let root = project("formatting_markup", &[]);
+    let mut client = Client::open(&root, &json!({}));
+    let path = root.join("view.php");
+    let text =
+        "<ul>\n<?php foreach($a as $b): ?>\n<li><?=$b.'c'?></li>\n<?php endforeach ?>\n</ul>\n";
+    client.did_open(&path, text);
+    let edits = ask(&mut client, &path, None);
+    assert_eq!(
+        applied(text, &edits, false),
+        "<ul>\n    <?php foreach ($a as $b): ?>\n        <li><?= $b . 'c' ?></li>\n    <?php endforeach ?>\n</ul>\n"
+    );
 }
 
 #[test]

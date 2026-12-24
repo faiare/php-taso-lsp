@@ -87,12 +87,16 @@ fn node<'a>(layout: &mut Layout<'a>, node: &Node<'a>) {
 fn separate<'a>(layout: &mut Layout<'a>, before: &Child<'a>, after: &Child<'a>, is_line: bool) {
     let is_free = is_block(&before.node) || is_block(&after.node);
     let is_directive = is_tall(&before.node) || is_tall(&after.node);
+    if is_echo_tag(&before.node) && after.gap >= Gap::Space && !is_free && !is_directive {
+        layout.keep_space();
+    }
     match after.gap {
         Gap::Blank => layout.blank_line(),
         _ if is_directive => layout.hard_line(),
         Gap::Line | Gap::Eaten if is_free => layout.hard_line(),
         Gap::None | Gap::Space if is_free => layout.soft_line(),
-        Gap::None | Gap::Eaten => {}
+        Gap::None => {}
+        Gap::Eaten => layout.eaten_line(),
         Gap::Line if is_line || ends_line(&before.node) || takes_arguments(before, after) => {
             layout.hard_line();
         }
@@ -124,6 +128,11 @@ fn is_block(node: &Node) -> bool {
         | Node::Php(_)
         | Node::Directive(_) => false,
     }
+}
+
+/// `<?= … ?>` か。すぐ後の改行は、PHP が消す。
+fn is_echo_tag(node: &Node) -> bool {
+    matches!(node, Node::Echo(echo) if echo.close == "?>")
 }
 
 /// いつも 1 つの行から始まり、行の終わりで終わるか。

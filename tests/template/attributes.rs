@@ -5,12 +5,14 @@ use std::time::{Duration, Instant};
 
 use php_taso_lsp::formatting::template::format;
 
+use super::{PINT, TABS};
+
 /// `source` が `expected` になり、もう 1 度整形しても変わらないこと。
 #[track_caller]
 fn check(source: &str, expected: &str) {
-    let once = format(source, true, 4, false);
+    let once = format(source, true, PINT);
     assert_eq!(once.as_deref(), Some(expected));
-    let twice = format(expected, true, 4, false);
+    let twice = format(expected, true, PINT);
     assert_eq!(twice.as_deref(), Some(expected), "もう 1 度変わる");
 }
 
@@ -33,8 +35,8 @@ fn echoes_in_values_have_one_space_inside() {
 #[test]
 fn only_php_is_read_outside_blade() {
     let source = "<a b=\"{{c}}\" d=\"@if($e)\"></a>\n";
-    assert_eq!(format(source, false, 4, false).as_deref(), Some(source));
-    let formatted = format("<a b=\"<?=$c?>\"></a>\n", false, 4, false);
+    assert_eq!(format(source, false, PINT).as_deref(), Some(source));
+    let formatted = format("<a b=\"<?=$c?>\"></a>\n", false, PINT);
     assert_eq!(formatted.as_deref(), Some("<a b=\"<?= $c ?>\"></a>\n"));
 }
 
@@ -174,12 +176,11 @@ fn tabs_are_used_in_values_too() {
     let formatted = format(
         "<a @b=\"\n    c({\n        d\n    })\n\"></a>\n",
         true,
-        4,
-        true,
+        TABS,
     );
     let expected = "<a\n\t@b=\"\n\t\tc({\n\t\t\td\n\t\t})\n\t\"\n></a>\n";
     assert_eq!(formatted.as_deref(), Some(expected));
-    let again = format(expected, true, 4, true);
+    let again = format(expected, true, TABS);
     assert_eq!(again.as_deref(), Some(expected));
 }
 
@@ -235,7 +236,7 @@ fn long_tags_do_not_take_long() {
     for source in sources {
         let began = Instant::now();
         // 答えは問わない。
-        let _ = format(&source, true, 4, false);
+        let _ = format(&source, true, PINT);
         let elapsed = began.elapsed();
         assert!(
             elapsed < Duration::from_secs(5),

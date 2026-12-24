@@ -190,6 +190,15 @@ fn is_in(names: &[&str], name: &str) -> bool {
     names.iter().any(|known| known.eq_ignore_ascii_case(name))
 }
 
+/// HTML の要素の名前か。よく使うものだけを見る。
+pub fn is_known(name: &str) -> bool {
+    let inline = [
+        "a", "b", "code", "em", "i", "iframe", "input", "img", "br", "label", "small", "span",
+        "strong", "svg", "textarea",
+    ];
+    is_in(&BLOCK, name) || is_in(&INLINE_BLOCK, name) || is_in(&inline, name)
+}
+
 pub fn is_void(name: &str) -> bool {
     is_in(&VOID, name)
 }

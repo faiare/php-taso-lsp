@@ -14,11 +14,11 @@ use crate::parse::parse;
 const OPEN: &str = "<?php\n\n";
 
 /// 整形した `body`。読めないか、整形すると字句が変わるなら `None`。
-pub fn format(body: &str) -> Option<Vec<Line>> {
+pub fn format(body: &str, style: Style) -> Option<Vec<Line>> {
     if body.is_empty() {
         return None;
     }
-    let mut code = prepared(body)?;
+    let mut code = prepared(body, style)?;
     // 最後の `;` は省ける。
     let is_open = !is_whole(&code);
     if is_open {
@@ -34,7 +34,7 @@ pub fn format(body: &str) -> Option<Vec<Line>> {
         .map(|token| token.text.to_owned())
         .collect();
     let shared = settings(Options {
-        style: Style::Pint,
+        style,
         tab_width: 4,
         uses_tabs: false,
     });
@@ -68,8 +68,8 @@ fn is_whole(code: &str) -> bool {
 
 /// `mago-formatter` の扱わない書き換えをした、PHP のファイル。
 ///
-/// `use \A;` の先頭の `\` を除き、変数も `\` も読まないヒアドキュメントを `<<<'A'` にする。
-fn prepared(body: &str) -> Option<String> {
+/// Pint では、`use \A;` の先頭の `\` を除き、変数も `\` も読まないヒアドキュメントを `<<<'A'` にする。
+fn prepared(body: &str, style: Style) -> Option<String> {
     let code = format!("{OPEN}{body}");
     let tokens = tokens(&code)?;
     let mut prepared = String::with_capacity(code.len());
@@ -81,12 +81,15 @@ fn prepared(body: &str) -> Option<String> {
             T::LeftBrace => depth += 1,
             T::RightBrace => depth = depth.saturating_sub(1),
             T::FullyQualifiedIdentifier
-                if depth == 0 && at > 0 && tokens[at - 1].kind == T::Use =>
+                if style == Style::Pint
+                    && depth == 0
+                    && at > 0
+                    && tokens[at - 1].kind == T::Use =>
             {
                 prepared.push_str(&code[copied..token.start]);
                 copied = token.start + 1;
             }
-            T::DocumentStart(_) if !token.text.contains(['$', '\\']) => {
+            T::DocumentStart(_) if style == Style::Pint && !token.text.contains(['$', '\\']) => {
                 let label = token.text["<<<".len()..].lines().next()?.trim();
                 if !label.starts_with('\'') {
                     prepared.push_str(&code[copied..token.start]);

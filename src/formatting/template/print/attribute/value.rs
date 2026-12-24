@@ -27,7 +27,7 @@ pub fn value<'a>(layout: &mut Layout<'a>, tag: &Tag<'a>, name: &str, value: &Val
                 && !text.trim().is_empty()
                 && !text.trim().contains('\n') =>
         {
-            layout.text(php::expression(text.trim()));
+            layout.text(php::expression(text.trim(), layout.style()));
         }
         Kind::Code(language) => {
             if !is_changeable(&value.parts, language) {

@@ -5,6 +5,8 @@
 
 use std::borrow::Cow;
 
+use crate::formatting::{Options, Style};
+
 #[derive(Debug)]
 enum Step<'a> {
     /// 改行を含まない。
@@ -22,6 +24,10 @@ enum Step<'a> {
     Line(bool),
     /// 次の区切りまでが収まらないときだけ改行し、収まれば空白。
     Fill,
+    /// `?>` のすぐ後の、PHP が消す改行。次の行に字下げが要るなら、空白が出てしまうので何も置かない。
+    Eaten,
+    /// 次の区切りの空白は、表示に影響する。`?>` のすぐ後の改行は PHP が消すので、字下げのない所では改行しない。
+    Keep,
     /// いつも改行する。`true` なら空行も置く。
     Break(bool),
     /// まとまりの始まり。`true` なら、必ず折る。
@@ -49,12 +55,13 @@ pub struct Line {
 }
 
 /// 並べるものを、前から足していく。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Layout<'a> {
     steps: Vec<Step<'a>>,
     /// 閉じていないまとまりの、始まりの位置。
     open: Vec<usize>,
     tab_width: usize,
+    style: Style,
 }
 
 /// 字下げと幅。
@@ -66,11 +73,18 @@ pub struct Shape {
 }
 
 impl<'a> Layout<'a> {
-    pub fn new(tab_width: usize) -> Self {
+    pub fn new(options: Options) -> Self {
         Self {
-            tab_width,
-            ..Self::default()
+            steps: Vec::new(),
+            open: Vec::new(),
+            tab_width: options.tab_width,
+            style: options.style,
         }
+    }
+
+    /// PHP の書き方。
+    pub fn style(&self) -> Style {
+        self.style
     }
 
     /// 1 段の桁。
@@ -134,6 +148,16 @@ impl<'a> Layout<'a> {
     /// 次の区切りまでが収まらないときだけ改行する空白。
     pub fn fill(&mut self) {
         self.steps.push(Step::Fill);
+    }
+
+    /// `?>` のすぐ後の、PHP が消す改行。
+    pub fn eaten_line(&mut self) {
+        self.steps.push(Step::Eaten);
+    }
+
+    /// `?>` のすぐ後に置く次の区切りで、空白が出るようにする。
+    pub fn keep_space(&mut self) {
+        self.steps.push(Step::Keep);
     }
 
     pub fn hard_line(&mut self) {
@@ -201,6 +225,7 @@ impl<'a> Layout<'a> {
             indent: 0,
             line_indent: 0,
             has_started: false,
+            keeps_space: false,
             shape,
         };
         let mut anchored: Vec<usize> = Vec::new();
@@ -228,6 +253,9 @@ impl<'a> Layout<'a> {
                     output.newline(false);
                 }
                 Step::Fill => output.write(" "),
+                Step::Eaten if is_broken && output.indent == 0 => output.newline(false),
+                Step::Eaten => {}
+                Step::Keep => output.keeps_space = true,
                 Step::Break(is_blank) => output.newline(*is_blank),
                 Step::Open(must_break) => {
                     let breaks = is_broken && (*must_break || !self.fits(at, output.left()));
@@ -310,6 +338,8 @@ impl<'a> Layout<'a> {
                     0
                 }
                 Step::Line(false)
+                | Step::Eaten
+                | Step::Keep
                 | Step::Indent
                 | Step::Dedent
                 | Step::Anchor
@@ -373,6 +403,8 @@ struct Output {
     line_indent: usize,
     /// 書いている行に、字下げか文字を置いたか。
     has_started: bool,
+    /// 次の改行の代わりに、出力される空白を置くか。
+    keeps_space: bool,
     shape: Shape,
 }
 
@@ -394,6 +426,7 @@ impl Output {
         if text.is_empty() {
             return;
         }
+        self.keeps_space = false;
         // 字下げは、書くものがあるときに置く。空の行に空白を残さない。
         if self.is_at_start() && !text.starts_with('\n') {
             self.start();
@@ -490,6 +523,10 @@ impl Output {
         if self.text.is_empty() {
             return;
         }
+        if std::mem::take(&mut self.keeps_space) && !is_blank && self.indent == 0 {
+            self.write(" ");
+            return;
+        }
         self.text.push('\n');
         if is_blank {
             self.text.push('\n');
@@ -506,7 +543,11 @@ mod tests {
     use super::*;
 
     fn print(width: usize, build: impl FnOnce(&mut Layout<'static>)) -> String {
-        let mut layout = Layout::default();
+        let mut layout = Layout::new(Options {
+            style: Style::Pint,
+            tab_width: 4,
+            uses_tabs: false,
+        });
         build(&mut layout);
         layout.print(
             Shape {

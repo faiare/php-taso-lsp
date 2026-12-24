@@ -1,6 +1,6 @@
 //! 要素。
 
-use super::{Edges, attribute, block, children, is_inline, is_tall, raw, space};
+use super::{Edges, attribute, block, children, is_echo_tag, is_inline, is_tall, raw, space};
 use crate::formatting::template::display;
 use crate::formatting::template::layout::Layout;
 use crate::formatting::template::tree::{Children, Content, Element, Gap, Node, Tag};
@@ -65,6 +65,9 @@ fn filled<'a>(layout: &mut Layout<'a>, tag: &Tag<'a>, inside: &Children<'a>, clo
             content(layout);
         }
         if !close.is_empty() {
+            if !trims && is_echo_tag(&last.node) {
+                layout.keep_space();
+            }
             edge(layout, inside.end, &last.node, count);
             closing(layout, close);
         }

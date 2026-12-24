@@ -2,10 +2,12 @@
 
 use php_taso_lsp::formatting::template::format;
 
+use super::{PINT, TABS};
+
 /// `source` が `expected` になり、もう 1 度整形しても変わらない。
 #[track_caller]
 fn check(source: &str, expected: &str) {
-    let blade = |source: &str| format(source, true, 4, false);
+    let blade = |source: &str| format(source, true, PINT);
     assert_eq!(blade(source).as_deref(), Some(expected));
     assert_eq!(
         blade(expected).as_deref(),
@@ -131,7 +133,7 @@ fn a_comment_moves_as_a_whole() {
 fn a_comment_is_indented_with_tabs() {
     let source = "<div>\n    <!--\n        a\n          b\n    -->\n</div>";
     let expected = "<div>\n\t<!--\n\t\ta\n\t\t  b\n\t-->\n</div>\n";
-    let tabs = |source| format(source, true, 4, true);
+    let tabs = |source| format(source, true, TABS);
     assert_eq!(tabs(source).as_deref(), Some(expected));
     assert_eq!(tabs(expected).as_deref(), Some(expected));
 }

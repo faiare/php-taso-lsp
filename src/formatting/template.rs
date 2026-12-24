@@ -14,6 +14,7 @@ mod tree;
 
 use std::path::{Component, Path};
 
+use super::Options;
 use layout::{Layout, Shape};
 
 /// 1 行の幅。Pint と同じ。
@@ -44,15 +45,15 @@ pub fn is_left_alone(path: &Path) -> bool {
 
 /// 整形した `source`。改行は `\n`。読めないか、整形すると意味が変わるなら `None`。
 #[must_use]
-pub fn format(source: &str, is_blade: bool, tab_width: usize, uses_tabs: bool) -> Option<String> {
+pub fn format(source: &str, is_blade: bool, options: Options) -> Option<String> {
     let source = source.replace("\r\n", "\n");
     let root = read::read(&source, is_blade)?;
-    let mut layout = Layout::new(tab_width);
+    let mut layout = Layout::new(options);
     print::document(&mut layout, &root);
     let shape = Shape {
         width: WIDTH,
-        tab_width,
-        uses_tabs,
+        tab_width: options.tab_width,
+        uses_tabs: options.uses_tabs,
     };
     let mut output = layout.print(shape, source.len() * 5 / 4);
     if !output.is_empty() && !output.ends_with('\n') {
@@ -60,4 +61,22 @@ pub fn format(source: &str, is_blade: bool, tab_width: usize, uses_tabs: bool) -
     }
     let is_same = check::is_same(&root, &read::read(&output, is_blade)?);
     is_same.then_some(output)
+}
+
+/// 整形の前後で、意味が変わっていないか。
+pub(super) fn is_same(before: &str, after: &str, is_blade: bool) -> bool {
+    let (before, after) = (before.replace("\r\n", "\n"), after.replace("\r\n", "\n"));
+    let trees = read::read(&before, is_blade).zip(read::read(&after, is_blade));
+    trees.is_some_and(|(before, after)| check::is_same(&before, &after))
+}
+
+/// `html` に、HTML の要素の開始タグか閉じタグがあるか。平文や XML と見分ける。
+pub(super) fn has_element(html: &str) -> bool {
+    memchr::memchr_iter(b'<', html.as_bytes()).any(|at| {
+        let rest = &html[at + 1..];
+        let rest = rest.strip_prefix('/').unwrap_or(rest);
+        let is_name = |next: char| next.is_ascii_alphanumeric();
+        let name = &rest[..rest.find(|next| !is_name(next)).unwrap_or(rest.len())];
+        display::is_known(name)
+    })
 }

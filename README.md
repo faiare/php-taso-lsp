@@ -74,6 +74,18 @@ The layout is produced by [`mago-formatter`](https://github.com/carthage-softwar
 preset equivalent to the defaults of Pint in Laravel projects, and PER-CS elsewhere. Configuration
 files such as `pint.json` are not read.
 
+Blade templates, and PHP files that are mostly HTML, are laid out by this server itself, following
+the style of Pint's Blade formatting with lines of up to 120 columns. HTML, directives, attributes,
+CSS in `<style>` and the PHP inside are formatted.
+
+- JavaScript is only re-indented, and Tailwind classes are not sorted.
+- After formatting, the result is read again. If anything but the layout has changed, no edits are
+  returned.
+- PHP files whose HTML is inside functions or classes, and files that output XML or plain text, keep
+  that part as written.
+- As in Pint, templates in `resources/views/emails` and `resources/views/mail`, and `Envoy.blade.php`,
+  are not formatted.
+
 ## Installation
 
 Download an archive from the [releases](https://github.com/faiare/php-taso-lsp/releases).
@@ -182,7 +194,8 @@ cargo run --release --example analyze -- path/to/project
 - Messages, such as diagnostics and code action titles, are in Japanese.
 - Only `\n` ends a line. The specification also allows a lone `\r`.
 - Files larger than 4 MB are not indexed. Files larger than 512 KB are not formatted.
-- Blade templates are not formatted.
+- Space around a directive can change slightly in the output, because PHP removes a line break that
+  directly follows `?>`. This is accounted for only after `<?= … ?>`.
 - Laravel names that exist only at run time, such as config entries and routes added by packages,
   are not known.
 - Anonymous classes do not appear among implementations and workspace symbols.

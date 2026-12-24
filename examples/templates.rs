@@ -9,23 +9,35 @@ use std::time::{Duration, Instant};
 use std::{env, fs, io};
 
 use php_taso_lsp::formatting::template::format;
+use php_taso_lsp::formatting::{Options, Style};
 
 #[path = "../tests/template/rendered.rs"]
 mod rendered;
+
+const PINT: Options = Options {
+    style: Style::Pint,
+    tab_width: 4,
+    uses_tabs: false,
+};
 
 fn templates(directory: &Path, found: &mut Vec<PathBuf>) -> io::Result<()> {
     for entry in fs::read_dir(directory)? {
         let path = entry?.path();
         if path.is_dir() {
             templates(&path, found)?;
-        } else if path.to_string_lossy().ends_with(".blade.php") {
+        } else if path.extension().is_some_and(|extension| extension == "php") {
             found.push(path);
         }
     }
     Ok(())
 }
 
+/// `text` の文字。`use` 文は名前の順に並べ替えるので、後ろにまとめる。
 fn solid(text: &str) -> String {
+    let (mut imports, lines): (Vec<&str>, Vec<&str>) =
+        text.lines().partition(|line| line.starts_with("use "));
+    imports.sort_unstable();
+    let text = [lines, imports].concat().concat();
     let mut solid = String::with_capacity(text.len());
     let kept = text
         .chars()
@@ -51,8 +63,10 @@ fn main() -> io::Result<()> {
                 continue;
             };
             bytes += source.len();
+            // ほかの `.php` は、HTML に PHP を書いたものとして読む。
+            let is_blade = path.to_string_lossy().ends_with(".blade.php");
             let start = Instant::now();
-            let formatted = format(&source, true, 4, false);
+            let formatted = format(&source, is_blade, PINT);
             times.push((start.elapsed(), source.len()));
             let Some(formatted) = formatted else {
                 refused += 1;
@@ -67,7 +81,7 @@ fn main() -> io::Result<()> {
                 respaced += 1;
                 println!("画面の空白が変わる\t{}\t{difference}", path.display());
             }
-            if format(&formatted, true, 4, false).as_ref() != Some(&formatted) {
+            if format(&formatted, is_blade, PINT).as_ref() != Some(&formatted) {
                 unstable += 1;
                 println!("もう 1 度変わる\t{}", path.display());
             }
