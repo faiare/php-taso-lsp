@@ -17,14 +17,14 @@ use crate::formatting::template::tokens::scripting;
 use crate::formatting::template::tree::{Echo, Island};
 use expression::Place;
 
-/// `code` を整形した式。1 行に書いたものは、長くても 1 行のまま。複数行なら、2 行目からの字下げは、最初の行から
+/// 属性の値の `code` を整形した式。`.` の前後も、PHP のファイルと同じに詰める。1 行に書いたものは、長くても 1 行のまま。複数行なら、2 行目からの字下げは、最初の行から
 /// 数えて 4 桁ずつ。引用符の種類が変わることがある。
 pub fn expression(code: &str) -> Cow<'_, str> {
     if ends_in_comment(code) {
         return Cow::Borrowed(code);
     }
     let code = code.trim();
-    let Some(lines) = expression::format(code, Place::Own) else {
+    let Some(lines) = expression::format(code, Place::Attribute) else {
         return Cow::Borrowed(code);
     };
     let mut text = String::new();
@@ -46,7 +46,7 @@ pub fn echo<'a>(layout: &mut Layout<'a>, echo: Echo<'a>) {
         return;
     }
     let body = echo.body.trim();
-    let lines = expression::format(echo.body, Place::Own);
+    let lines = expression::format(echo.body, Place::Echo);
     match lines {
         Some(lines) if lines.len() > 1 => {
             layout.indent(|layout| {

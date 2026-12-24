@@ -16,8 +16,10 @@ use crate::parse::parse;
 /// 断片のある所。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
-    /// 1 つの式だけ。
-    Own,
+    /// `{{` と `}}` の間。
+    Echo,
+    /// 属性の値。
+    Attribute,
     /// `(` と `)` の間。
     Arguments,
     /// 1 行に書いた文。
@@ -38,7 +40,7 @@ pub fn format(body: &str, place: Place) -> Option<Vec<Line>> {
         }]);
     }
     let wrappers: &[(&str, &str)] = match place {
-        Place::Own => &[("f(", ");")],
+        Place::Echo | Place::Attribute => &[("f(", ");")],
         Place::Arguments => &[("f(", ");"), ("foreach (", ") {}"), ("for (", ") {}")],
         // `<?php if ($a): ?>` のように、ブロックを始めるか終えるだけのものは、残りを補う。
         Place::Statement => &[
@@ -54,7 +56,7 @@ pub fn format(body: &str, place: Place) -> Option<Vec<Line>> {
     // 式の始まりまでの改行も、書かれたまま残す。
     let inside = match place {
         Place::Arguments => body,
-        Place::Own | Place::Statement => code,
+        Place::Echo | Place::Attribute | Place::Statement => code,
     };
     wrappers
         .iter()
@@ -111,7 +113,13 @@ fn wrapped(before: &str, inside: &str, after: &str, place: Place) -> Option<Vec<
         return None;
     }
     let printed = tokens(output)?;
-    let aligned = align(&code, &written[first..=last], output, &printed[first..])?;
+    let aligned = align(
+        &code,
+        &written[first..=last],
+        output,
+        &printed[first..],
+        place != Place::Attribute,
+    )?;
     let ends_line =
         place == Place::Arguments && inside.trim_end_matches([' ', '\t']).ends_with('\n');
     let starts_line =
@@ -138,12 +146,13 @@ struct Aligned<'a> {
     text: &'a str,
 }
 
-/// 書かれた字句を、整形したものと突き合わせる。
+/// 書かれた字句を、整形したものと突き合わせる。`keeps_dots` なら、`.` の前後の空白は書かれたままにする。
 fn align<'a>(
     code: &'a str,
     written: &[Token<'a>],
     output: &'a str,
     printed: &[Token<'a>],
+    keeps_dots: bool,
 ) -> Option<Vec<Aligned<'a>>> {
     let mut printed = printed
         .iter()
@@ -254,8 +263,7 @@ fn align<'a>(
         let previous = aligned.last().map(|before| before.kind);
         let between = match (between, matched) {
             (Between::Line(_), _) => between,
-            // `.` の前後は、書かれたままにする。
-            _ if is_dot(token.kind) || previous.is_some_and(is_dot) => between,
+            _ if keeps_dots && (is_dot(token.kind) || previous.is_some_and(is_dot)) => between,
             (_, Some(before)) => {
                 let gap = &output[before.end()..same.start];
                 if gap.contains('\n') {
