@@ -32,9 +32,9 @@ pub enum Node<'a> {
     /// `{{ … }}`・`{!! … !!}`・`<?= … ?>`。
     Echo(Echo<'a>),
     /// `{{-- … --}}`。
-    BladeComment(&'a str),
+    BladeComment(Comment<'a>),
     /// `<!-- … -->`。
-    HtmlComment(&'a str),
+    HtmlComment(Comment<'a>),
     /// `<!DOCTYPE html>` など。
     Declaration(&'a str),
     /// 流れを変えない `<?php … ?>`。
@@ -51,6 +51,13 @@ pub enum Node<'a> {
     Opening(Tag<'a>),
     /// 対になるタグが、同じブロックの中にない閉じタグの名前。
     Closing(&'a str),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Comment<'a> {
+    pub text: &'a str,
+    /// 複数行のものの、始まる行の字下げ。
+    pub indent: &'a str,
 }
 
 #[derive(Clone, Copy, Debug)]
