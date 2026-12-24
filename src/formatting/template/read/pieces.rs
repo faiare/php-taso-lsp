@@ -686,8 +686,20 @@ pub fn php_control(body: &str) -> Option<Control> {
     }
 }
 
-/// 何も出力しないと言える PHP か。呼び出しは出力することがあるので、1 行のものでは、ないときだけ。
+/// 何も出力しないと言える PHP か。呼び出しは出力することがあるので、1 行のものでは、代入のほかにないときだけ。
 fn is_silent(body: &str) -> bool {
     let prints = ["echo", "print", "include", "require", "render"];
-    !prints.iter().any(|name| body.contains(name)) && (body.contains('\n') || !body.contains('('))
+    !prints.iter().any(|name| body.contains(name))
+        && (body.contains('\n') || !body.contains('(') || is_assignment(body))
+}
+
+/// `$a = …` か。値は変数に入るので、呼び出しがあっても出力しないとみなす。
+fn is_assignment(body: &str) -> bool {
+    let Some(rest) = body.trim_start().strip_prefix('$') else {
+        return false;
+    };
+    let is_name = |next: char| next.is_alphanumeric() || next == '_';
+    let rest = rest.trim_start_matches(is_name).trim_start();
+    // `$a == f()` は代入でない。
+    rest.starts_with('=') && !rest.starts_with("==")
 }
