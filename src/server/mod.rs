@@ -3,6 +3,7 @@
 //! 状態を変えるのはメインループだけで、入力と裏の仕事の結果を 1 本の列（[`Event`]）で受け取る。
 //! 要求には、その時点の写し（[`Snapshot`]）を渡し、専用のスレッドで答えを作る。
 
+mod actions;
 mod completion;
 mod diagnostics;
 mod documentation;
@@ -34,8 +35,8 @@ use lsp_types::notification::{
     ShowMessage,
 };
 use lsp_types::request::{
-    Completion, DocumentDiagnosticRequest, DocumentHighlightRequest, GotoDefinition,
-    GotoImplementation, HoverRequest, Initialize, PrepareRenameRequest, References,
+    CodeActionRequest, Completion, DocumentDiagnosticRequest, DocumentHighlightRequest,
+    GotoDefinition, GotoImplementation, HoverRequest, Initialize, PrepareRenameRequest, References,
     RegisterCapability, Rename, Request as _, ResolveCompletionItem, Shutdown,
     SignatureHelpRequest, WillRenameFiles, WorkDoneProgressCreate, WorkspaceDiagnosticRefresh,
 };
@@ -336,6 +337,7 @@ impl Server {
                         ..DiagnosticOptions::default()
                     },
                 )),
+                code_action_provider: actions::capabilities(self.client),
                 references_provider: Some(OneOf::Left(true)),
                 document_highlight_provider: Some(OneOf::Left(true)),
                 // 相手が使わないなら、`prepareRename` のことは書けない。
@@ -456,6 +458,22 @@ impl Server {
                         None => self.respond(id, Ok(diagnostics::full(&[]))),
                     },
                     Err(error) => self.respond(id, Err(error)),
+                }
+                return;
+            }
+            CodeActionRequest::METHOD if self.client.code_actions => {
+                match actions::Asked::read(&request.params) {
+                    Ok((uri, asked)) => match self.snapshot.path(&uri) {
+                        Some(path) => {
+                            let start = asked.range.start;
+                            self.start(id, Kind::Actions(asked), path, start);
+                        }
+                        None => self.respond(id, Ok(Value::Null)),
+                    },
+                    Err(cause) => {
+                        let error = error(ErrorCode::InvalidParams, &cause.to_string());
+                        self.respond(id, Err(error));
+                    }
                 }
                 return;
             }

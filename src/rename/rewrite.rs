@@ -12,7 +12,7 @@ use mago_syntax::cst::{
 };
 
 use crate::framework::Framework;
-use crate::header::{Edit, Header, import_statement, newline};
+use crate::header::{Edit, Header, import_statement, newline, whole_lines, without};
 use crate::index::{Index, constant_key, summarize};
 use crate::names::{ImportKind, imports};
 use crate::parse::TextRange;
@@ -852,28 +852,13 @@ impl<'a> Rewriter<'a> {
 
     /// `stays` でないものを、区切りの `,` と一緒に除く。すべてなら、何もせず `false`。
     fn remove_items(&mut self, items: &[Import], stays: &dyn Fn(&Import) -> bool) -> bool {
-        let Some(last) = items.iter().rposition(stays) else {
+        let ranges: Vec<TextRange> = items.iter().map(|import| import.item.range).collect();
+        let stays: Vec<bool> = items.iter().map(stays).collect();
+        let Some(gone) = without(&ranges, &stays) else {
             return false;
         };
-        for (number, import) in items.iter().enumerate() {
-            if number < last && !stays(import) {
-                self.replace(
-                    TextRange {
-                        start: import.item.range.start,
-                        end: items[number + 1].item.range.start,
-                    },
-                    "",
-                );
-            }
-        }
-        if let Some(end) = items.last().filter(|_| last + 1 < items.len()) {
-            self.replace(
-                TextRange {
-                    start: items[last].item.range.end,
-                    end: end.item.range.end,
-                },
-                "",
-            );
+        for range in gone {
+            self.replace(range, "");
         }
         true
     }
@@ -936,39 +921,4 @@ fn below<'n>(namespace: &str, full: &'n str) -> Option<&'n str> {
     let head = full.get(..namespace.len())?;
     let rest = full.get(namespace.len()..)?.strip_prefix('\\')?;
     head.eq_ignore_ascii_case(namespace).then_some(rest)
-}
-
-/// 文を除くための範囲。文だけの行は行ごと除き、前後の空行が続くなら 1 つにする。
-fn whole_lines(source: &str, statements: &[TextRange]) -> Vec<TextRange> {
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    for statement in statements {
-        let (mut start, mut end) = (statement.start as usize, statement.end as usize);
-        let line = source[..start].rfind('\n').map_or(0, |at| at + 1);
-        let next = source[end..]
-            .find('\n')
-            .map_or(source.len(), |at| end + at + 1);
-        if source[line..start].trim().is_empty() && source[end..next].trim().is_empty() {
-            (start, end) = (line, next);
-        }
-        match ranges.last_mut() {
-            Some((_, last)) if *last == start => *last = end,
-            _ => ranges.push((start, end)),
-        }
-    }
-    let blank = |line: &str| line.trim().is_empty();
-    ranges
-        .into_iter()
-        .map(|(start, mut end)| {
-            let before = source[..start].strip_suffix('\n');
-            let above = before.map(|before| before.rsplit('\n').next().unwrap_or(before));
-            let next = source[end..].find('\n').map(|at| end + at + 1);
-            if above.is_some_and(blank)
-                && let Some(next) = next
-                && blank(&source[end..next])
-            {
-                end = next;
-            }
-            TextRange::at(start, end - start)
-        })
-        .collect()
 }

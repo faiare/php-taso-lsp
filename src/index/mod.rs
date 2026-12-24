@@ -27,7 +27,7 @@ use crate::parse::TextRange;
 use crate::types::Type;
 
 pub use declare::summarize;
-pub(crate) use declare::summarize_with;
+pub(crate) use declare::{anonymous_class, summarize_with};
 pub use hierarchy::Ancestors;
 pub use listing::{Listed, MemberKind};
 pub use members::{Accepted, Found};

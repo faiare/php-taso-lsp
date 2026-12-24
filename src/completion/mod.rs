@@ -24,6 +24,7 @@ use docblock::DocPlace;
 use frame::Frames;
 use members::{Access, members};
 use names::{Names, Wanted, children, names};
+pub(crate) use names::{importable, refer};
 use place::{ClassUse, Left, What};
 pub use signature::{Signature, signature};
 use view::Marked;

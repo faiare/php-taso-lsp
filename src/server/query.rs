@@ -16,6 +16,7 @@ use mago_allocator::LocalArena;
 use mago_syntax::cst::Program;
 use serde_json::{Value, json};
 
+use super::actions::{self, Asked};
 use super::pointed::{Pointed, declarations, documented_members};
 use super::position::Encoding;
 use super::search::Search;
@@ -108,6 +109,10 @@ pub struct Client {
     pub unnecessary_tag: bool,
     /// `prepareRename` を使う。
     pub prepares_rename: bool,
+    /// `Command` でないコードアクションを受け取る。
+    pub code_actions: bool,
+    /// コードアクションの `isPreferred` を受け取る。
+    pub prefers_actions: bool,
     /// 編集を `documentChanges` で受け取る。
     pub document_changes: bool,
     /// 編集と一緒に、ファイルの名前を変えられる。
@@ -141,6 +146,8 @@ impl Client {
             knows_every_kind: completion["completionItemKind"]["valueSet"].is_array(),
             unnecessary_tag,
             prepares_rename: document["rename"]["prepareSupport"] == true,
+            code_actions: document["codeAction"]["codeActionLiteralSupport"].is_object(),
+            prefers_actions: document["codeAction"]["isPreferredSupport"] == true,
             document_changes,
             // 名前の変更は `documentChanges` にしか書けない。
             renames_files: document_changes
@@ -182,6 +189,8 @@ pub enum Kind {
     Resolve(Value),
     /// 移すファイルの、前と後のパス。位置は使わない。
     WillRename(Vec<(PathBuf, PathBuf)>),
+    /// 範囲への直し方の提案。
+    Actions(Asked),
 }
 
 impl Kind {
@@ -254,6 +263,10 @@ impl Query {
             let items = completion::items(snapshot, &self.path, text, offset, typed, client);
             return Some(Ok(items.into()));
         }
+        if let Kind::Actions(asked) = &self.kind {
+            let actions = actions::answer(snapshot, &self.path, text, client, asked);
+            return Some(Ok(actions.into()));
+        }
         if matches!(self.kind, Kind::Signature) {
             let help = completion::signature_help(index, syntax, text, offset);
             return Some(Ok(help.unwrap_or_default().into()));
@@ -290,7 +303,8 @@ impl Query {
             | Kind::Signature
             | Kind::Diagnostics
             | Kind::Resolve(_)
-            | Kind::WillRename(_) => Value::Null,
+            | Kind::WillRename(_)
+            | Kind::Actions(_) => Value::Null,
         };
         Some(Ok(value.into()))
     }
