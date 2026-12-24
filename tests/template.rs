@@ -14,6 +14,9 @@ use rayon::prelude::*;
 #[path = "template/php.rs"]
 mod php;
 
+#[path = "template/blocks.rs"]
+mod blocks;
+
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
@@ -166,6 +169,14 @@ fn repeated_unfinished_parts_do_not_take_long() {
         "@php $a=1; @endphp",
         "@php\n$a=1;\n@endphp",
         "<?php $a=1; ?>",
+        "@if(1)@if(1)",
+        "@if(1)x@endif",
+        "@foreach(1){{----}}@endforeach",
+        "a@if(1)<b>@if(1) @endif</b>@endif",
+        "{{--\n--}}",
+        "<!--[if a]> b <![endif]-->",
+        "<?php switch (1) { ?><?php case 1: ?><?php } ?>",
+        "<?php if (1) { // ( ?>",
     ];
     parts.par_iter().for_each(|part| {
         let source = part.repeat(200_000 / part.len());
