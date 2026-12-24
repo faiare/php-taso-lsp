@@ -20,6 +20,7 @@ use super::{
     FunctionDocs, Parameter, Property, Template, TraitAlias, Visibility, Words, attribute_target,
     local_names,
 };
+use crate::compact::{Compact, Strings};
 use crate::docblock::{Name, Tag, TagKind, TypeSyntax, tags};
 use crate::documented::{DocScope, LocalNames};
 use crate::framework::{facts, passed, views};
@@ -31,6 +32,11 @@ use crate::types::Type;
 /// ファイルの宣言を集める。
 #[must_use]
 pub fn summarize(program: &Program) -> FileSummary {
+    summarize_with(program, &Strings::default())
+}
+
+/// [`summarize`] と同じ。同じ `strings` を使う要約の間で、文字列を共有する。
+pub(crate) fn summarize_with(program: &Program, strings: &Strings) -> FileSummary {
     let mut collector = Collector {
         source: program.source_text,
         trivia: program.trivia.as_slice(),
@@ -55,6 +61,7 @@ pub fn summarize(program: &Program) -> FileSummary {
     if may_render && let Some(renderer) = views::collect(program) {
         summary.framework.get_or_insert_default().renderer = Some(renderer);
     }
+    summary.compact(strings);
     summary
 }
 
@@ -787,6 +794,10 @@ fn literal_type(value: &Expression) -> Type {
 }
 
 fn templates(text: &str, names: &NameScope, outer: &[(Arc<str>, Type)]) -> Vec<Template> {
+    // ほとんどの docblock にはないので、タグを読む手間を省く。
+    if !text.contains("template") {
+        return Vec::new();
+    }
     let mut templates = Vec::new();
     let mut bounds = Vec::new();
     for tag in tags(text) {

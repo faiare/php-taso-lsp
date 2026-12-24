@@ -2,6 +2,7 @@
 //!
 //! 構文木は持たず、ファイルごとの要約（[`FileSummary`]）だけを残す。
 
+mod compact;
 mod declare;
 mod hierarchy;
 mod listing;
@@ -26,6 +27,7 @@ use crate::parse::TextRange;
 use crate::types::Type;
 
 pub use declare::summarize;
+pub(crate) use declare::summarize_with;
 pub use hierarchy::Ancestors;
 pub use listing::{Listed, MemberKind};
 pub use members::{Accepted, Found};
