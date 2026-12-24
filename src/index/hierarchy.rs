@@ -72,6 +72,33 @@ impl Index {
         found
     }
 
+    /// [`Self::descendants`] に、標準の宣言（ファイルは `None`）と、それを通して継承するものを加えたもの。
+    #[must_use]
+    pub fn all_descendants(&self, name: &str) -> Vec<(Option<&Path>, &Class)> {
+        let known = |name: &str| {
+            let found = self.descendants(name).into_iter();
+            found.map(|(path, class)| (Some(path), class))
+        };
+        let mut found: Vec<_> = known(name).collect();
+        // 標準の宣言が継承するのは、標準の宣言だけ。
+        if !self.php.classes.contains_key(&*name.to_ascii_lowercase()) {
+            return found;
+        }
+        let mut seen: HashSet<*const Class> = found.iter().map(|(_, c)| &raw const **c).collect();
+        for class in &self.php.summary.classes {
+            // 同じ名前の宣言がプロジェクトにあれば、そちらが使われる。
+            let is_used = self
+                .class(&class.name)
+                .is_some_and(|c| std::ptr::eq(c, class));
+            let mut ancestors = self.ancestors(class).classes.into_iter();
+            if is_used && ancestors.any(|(_, c)| c.name.eq_ignore_ascii_case(name)) {
+                let below = std::iter::once((None, class)).chain(known(&class.name));
+                found.extend(below.filter(|(_, class)| seen.insert(&raw const **class)));
+            }
+        }
+        found
+    }
+
     /// `class` が、直接か間接に継承・実装・使用するクラスすべて。
     #[must_use]
     pub fn ancestors<'a>(&'a self, class: &'a Class) -> Ancestors<'a> {

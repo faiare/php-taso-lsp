@@ -21,6 +21,7 @@ use mago_allocator::LocalArena;
 use mago_syntax::cst::Program;
 use rayon::prelude::*;
 
+use crate::folders::Folders;
 use crate::framework;
 use crate::index::Index;
 use crate::infer::Symbol;
@@ -28,15 +29,18 @@ use crate::parse::{Syntax, TextRange};
 
 pub(crate) use documented::{Named, documented};
 pub(crate) use scan::Hits;
-pub(crate) use target::{Member, MemberKind, Target, constant_name, short};
-pub(crate) use variables::{Occurrences, Scopes};
+pub(crate) use target::{
+    Member, MemberKind, Target, constant_name, name_of_constant, receivers, short,
+};
+pub(crate) use variables::{Occurrences, Scopes, braced_name};
 
 /// 検索の対象。
 #[derive(Clone, Copy)]
 pub struct Project<'a> {
     pub index: &'a Index,
-    /// プロジェクトのフォルダー。この外と、直下の `vendor` は、プロジェクトの外とみなす。
-    pub root: &'a Path,
+    /// プロジェクトのフォルダー。この外と、直下の `vendor` は、プロジェクトの外とみなす。なければ、索引に
+    /// あるものすべてを中とみなす。
+    pub folders: &'a Folders,
     /// ファイルのいまの内容。編集中のファイルでは、編集中の内容。
     pub read: &'a (dyn Fn(&Path) -> Option<Vec<u8>> + Sync),
     /// 立てると、次のファイルの前で止まる。
@@ -239,10 +243,14 @@ impl References {
 
 impl Project<'_> {
     /// `path` が、プロジェクトの外（依存するパッケージなど）のファイルか。
+    ///
+    /// 保存していない文書は、絶対パスでない名前を持ち、中とみなす。
     #[must_use]
     pub fn is_outside(&self, path: &Path) -> bool {
-        path.strip_prefix(self.root)
-            .map_or(true, |inner| inner.starts_with("vendor"))
+        match self.folders.split(path) {
+            Some((_, inner)) => inner.starts_with("vendor"),
+            None => path.is_absolute() && self.folders.iter().next().is_some(),
+        }
     }
 
     /// `path` を読んで、構文木を `use_program` に渡す。

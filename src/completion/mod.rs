@@ -24,6 +24,7 @@ use docblock::DocPlace;
 use frame::Frames;
 use members::{Access, members};
 use names::{Names, Wanted, children, names};
+pub(crate) use names::{importable, refer};
 use place::{ClassUse, Left, What};
 pub use signature::{Signature, signature};
 use view::Marked;
@@ -96,13 +97,13 @@ pub struct Completion {
 }
 
 /// 大文字と小文字を区別せずに、`prefix` で始まるか。
-fn starts_with(name: &str, prefix: &str) -> bool {
+pub(crate) fn starts_with(name: &str, prefix: &str) -> bool {
     let start = name.as_bytes().get(..prefix.len());
     start.is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 /// `prefix` で始まる `name` の、並べる順。打った文字と同じもの、大文字と小文字も合うもの、合わないものの順。
-fn closeness(name: &str, prefix: &str) -> impl Ord + use<> {
+pub(crate) fn closeness(name: &str, prefix: &str) -> impl Ord + Copy + use<> {
     (!name.starts_with(prefix), name.len() != prefix.len())
 }
 

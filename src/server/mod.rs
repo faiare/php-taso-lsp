@@ -3,15 +3,22 @@
 //! 状態を変えるのはメインループだけで、入力と裏の仕事の結果を 1 本の列（[`Event`]）で受け取る。
 //! 要求には、その時点の写し（[`Snapshot`]）を渡し、専用のスレッドで答えを作る。
 
+mod actions;
 mod completion;
 mod diagnostics;
 mod documentation;
+mod folders;
+mod formatting;
+mod hints;
+mod implementation;
 mod moved;
 mod php_files;
 mod pointed;
 mod position;
 mod query;
 mod search;
+mod symbols;
+mod tokens;
 mod uri;
 mod writer;
 
@@ -27,25 +34,29 @@ use std::thread;
 
 use lsp_server::{ErrorCode, Message, Notification, Request, RequestId, Response, ResponseError};
 use lsp_types::notification::{
-    Cancel, DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument,
-    DidOpenTextDocument, Exit, Initialized, Notification as _, Progress, ShowMessage,
+    Cancel, DidChangeTextDocument, DidChangeWatchedFiles, DidChangeWorkspaceFolders,
+    DidCloseTextDocument, DidOpenTextDocument, Exit, Initialized, Notification as _, Progress,
+    ShowMessage,
 };
 use lsp_types::request::{
-    Completion, DocumentDiagnosticRequest, DocumentHighlightRequest, GotoDefinition, HoverRequest,
-    Initialize, PrepareRenameRequest, References, RegisterCapability, Rename, Request as _,
-    ResolveCompletionItem, Shutdown, SignatureHelpRequest, WillRenameFiles, WorkDoneProgressCreate,
-    WorkspaceDiagnosticRefresh,
+    CodeActionRequest, Completion, DocumentDiagnosticRequest, DocumentHighlightRequest,
+    DocumentSymbolRequest, Formatting, GotoDefinition, GotoImplementation, HoverRequest,
+    Initialize, InlayHintRefreshRequest, InlayHintRequest, PrepareRenameRequest, RangeFormatting,
+    References, RegisterCapability, Rename, Request as _, ResolveCompletionItem,
+    SemanticTokensFullRequest, SemanticTokensRangeRequest, SemanticTokensRefresh, Shutdown,
+    SignatureHelpRequest, WillRenameFiles, WorkDoneProgressCreate, WorkspaceDiagnosticRefresh,
+    WorkspaceSymbolRequest,
 };
 use lsp_types::{
     CompletionOptions, DiagnosticOptions, DiagnosticServerCapabilities,
     DidChangeWatchedFilesRegistrationOptions, FileSystemWatcher, GlobPattern,
-    HoverProviderCapability, InitializeResult, MessageType, NumberOrString, OneOf, Position,
-    ProgressParams, ProgressParamsValue, Registration, RegistrationParams, RenameOptions,
-    ServerCapabilities, ServerInfo, ShowMessageParams, SignatureHelpOptions,
-    TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind,
-    TextDocumentSyncOptions, Uri, VersionedTextDocumentIdentifier, WatchKind, WorkDoneProgress,
-    WorkDoneProgressBegin, WorkDoneProgressCreateParams, WorkDoneProgressEnd,
-    WorkDoneProgressOptions, WorkDoneProgressReport,
+    HoverProviderCapability, ImplementationProviderCapability, InitializeResult, MessageType,
+    NumberOrString, OneOf, Position, ProgressParams, ProgressParamsValue, Registration,
+    RegistrationParams, RenameOptions, ServerCapabilities, ServerInfo, ShowMessageParams,
+    SignatureHelpOptions, TextDocumentPositionParams, TextDocumentSyncCapability,
+    TextDocumentSyncKind, TextDocumentSyncOptions, Uri, VersionedTextDocumentIdentifier, WatchKind,
+    WorkDoneProgress, WorkDoneProgressBegin, WorkDoneProgressCreateParams, WorkDoneProgressEnd,
+    WorkDoneProgressOptions, WorkDoneProgressReport, WorkspaceServerCapabilities,
 };
 use mago_allocator::LocalArena;
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -53,7 +64,9 @@ use serde_json::{Value, json};
 
 use crate::index::{FileSummary, Index};
 use crate::parse::Syntax;
-use crate::project::{index_files, php_files, php_files_at, summarize_files, summarize_source};
+use crate::project::{
+    index_files, php_files_in, php_files_under, summarize_files, summarize_source,
+};
 use query::{Answer, Client, Document, Kind, Query, Snapshot};
 
 /// 深く入れ子になった式に備える。あふれるとプロセスごと落ちる。実際のメモリは、使った分だけ要る。
@@ -65,8 +78,12 @@ const RESPONDERS: usize = 2;
 /// 打つと補完を始める文字。名前の文字は、相手が自分で始める。
 const COMPLETION_TRIGGERS: [&str; 9] = [">", ":", "$", "\\", "@", "'", "\"", ".", "-"];
 
-/// 診断を尋ね直すように頼む要求の番号。
-const REFRESHING: &str = "php-taso-lsp/refreshing";
+/// 索引が変わったら、相手に尋ね直してもらうもの。相手の宣言（`workspace` の下）と、頼む要求。
+const REFRESHED: [(&str, &str); 3] = [
+    ("diagnostics", WorkspaceDiagnosticRefresh::METHOD),
+    ("semanticTokens", SemanticTokensRefresh::METHOD),
+    ("inlayHint", InlayHintRefreshRequest::METHOD),
+];
 
 /// 索引作りの進み具合の印。知らせる前の要求の番号にも使う。
 const INDEXING: &str = "php-taso-lsp/indexing";
@@ -198,15 +215,6 @@ fn await_initialize(
     None
 }
 
-/// 索引を作るディレクトリ。最初の作業フォルダーで、なければ `rootUri`。
-///
-/// どちらもなければ、どこかを推測せず、開いたファイルだけを扱う。
-fn root(params: &Value) -> Option<PathBuf> {
-    let folder = &params["workspaceFolders"][0]["uri"];
-    let uri = folder.as_str().or(params["rootUri"].as_str())?;
-    uri::to_path(&uri.parse().ok()?)
-}
-
 /// まだ応えていない要求。
 struct Pending {
     id: RequestId,
@@ -218,7 +226,7 @@ struct Pending {
     cancelled: Arc<AtomicBool>,
 }
 
-/// 診断を尋ね直すように頼むこと。
+/// 答えを尋ね直すように頼むこと。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Refreshing {
     /// 相手が受け付けない。
@@ -266,9 +274,12 @@ struct Server {
 
     /// 知らせてほしいファイルの登録を、相手が受け付けるか。
     registers_watchers: bool,
+    /// 作業フォルダーを、相手が扱うか。
+    has_folders: bool,
     shows_progress: bool,
     reporting: Reporting,
-    refreshing: Refreshing,
+    /// [`REFRESHED`] のそれぞれ。
+    refreshing: [Refreshing; REFRESHED.len()],
     shut_down: bool,
 }
 
@@ -285,7 +296,7 @@ impl Server {
             searchers: pool("searcher", 0)?,
             background: pool("background", 0)?,
             snapshot: Snapshot {
-                root: root(params).map(Into::into),
+                folders: folders::initial(params),
                 ..Snapshot::default()
             },
             revision: 0,
@@ -296,13 +307,16 @@ impl Server {
             reading: None,
             changed: Vec::new(),
             registers_watchers: workspace["didChangeWatchedFiles"]["dynamicRegistration"] == true,
+            has_folders: workspace["workspaceFolders"] == true,
             shows_progress: capabilities["window"]["workDoneProgress"] == true,
             reporting: Reporting::Off,
-            refreshing: if workspace["diagnostics"]["refreshSupport"] == true {
-                Refreshing::Idle
-            } else {
-                Refreshing::Off
-            },
+            refreshing: REFRESHED.map(|(feature, _)| {
+                if workspace[feature]["refreshSupport"] == true {
+                    Refreshing::Idle
+                } else {
+                    Refreshing::Off
+                }
+            }),
             shut_down: false,
         })
     }
@@ -319,6 +333,7 @@ impl Server {
                     },
                 )),
                 definition_provider: Some(OneOf::Left(true)),
+                implementation_provider: Some(ImplementationProviderCapability::Simple(true)),
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
                 completion_provider: Some(CompletionOptions {
                     resolve_provider: Some(true),
@@ -336,8 +351,15 @@ impl Server {
                         ..DiagnosticOptions::default()
                     },
                 )),
+                code_action_provider: actions::capabilities(self.client),
+                semantic_tokens_provider: self.client.legend.map(|legend| legend.capabilities()),
+                inlay_hint_provider: Some(OneOf::Left(true)),
                 references_provider: Some(OneOf::Left(true)),
                 document_highlight_provider: Some(OneOf::Left(true)),
+                document_symbol_provider: Some(OneOf::Left(true)),
+                document_formatting_provider: Some(OneOf::Left(true)),
+                document_range_formatting_provider: Some(OneOf::Left(true)),
+                workspace_symbol_provider: Some(OneOf::Left(true)),
                 // 相手が使わないなら、`prepareRename` のことは書けない。
                 rename_provider: Some(if self.client.prepares_rename {
                     OneOf::Right(RenameOptions {
@@ -347,7 +369,10 @@ impl Server {
                 } else {
                     OneOf::Left(true)
                 }),
-                workspace: Some(moved::capabilities()),
+                workspace: Some(WorkspaceServerCapabilities {
+                    workspace_folders: folders::capabilities(self.has_folders),
+                    file_operations: Some(moved::capabilities()),
+                }),
                 ..ServerCapabilities::default()
             },
             server_info: Some(ServerInfo {
@@ -410,6 +435,8 @@ impl Server {
         let asked = match request.method.as_str() {
             GotoDefinition::METHOD => params::<GotoDefinition>(request.params)
                 .map(|params| (Kind::Definition, params.text_document_position_params)),
+            GotoImplementation::METHOD => params::<GotoImplementation>(request.params)
+                .map(|params| (Kind::Implementation, params.text_document_position_params)),
             HoverRequest::METHOD => params::<HoverRequest>(request.params)
                 .map(|params| (Kind::Hover, params.text_document_position_params)),
             DocumentHighlightRequest::METHOD => params::<DocumentHighlightRequest>(request.params)
@@ -445,11 +472,71 @@ impl Server {
             }
             DocumentDiagnosticRequest::METHOD => {
                 match params::<DocumentDiagnosticRequest>(request.params) {
-                    Ok(params) => match uri::to_path(&params.text_document.uri) {
+                    Ok(params) => match self.snapshot.path(&params.text_document.uri) {
                         Some(path) => self.start(id, Kind::Diagnostics, path, Position::default()),
-                        // 保存していないファイルなど。`null` では応えられない。
+                        // 扱わない文書。`null` では応えられない。
                         None => self.respond(id, Ok(diagnostics::full(&[]))),
                     },
+                    Err(error) => self.respond(id, Err(error)),
+                }
+                return;
+            }
+            CodeActionRequest::METHOD if self.client.code_actions => {
+                match actions::Asked::read(&request.params) {
+                    Ok((uri, asked)) => match self.snapshot.path(&uri) {
+                        Some(path) => {
+                            let start = asked.range.start;
+                            self.start(id, Kind::Actions(asked), path, start);
+                        }
+                        None => self.respond(id, Ok(Value::Null)),
+                    },
+                    Err(cause) => {
+                        let error = error(ErrorCode::InvalidParams, &cause.to_string());
+                        self.respond(id, Err(error));
+                    }
+                }
+                return;
+            }
+            DocumentSymbolRequest::METHOD => {
+                params::<DocumentSymbolRequest>(request.params).map(|params| {
+                    let start = Position::default();
+                    let at = TextDocumentPositionParams::new(params.text_document, start);
+                    (Kind::Outline, at)
+                })
+            }
+            Formatting::METHOD => params::<Formatting>(request.params).map(|params| {
+                let at = TextDocumentPositionParams::new(params.text_document, Position::default());
+                (Kind::Format(None, params.options), at)
+            }),
+            RangeFormatting::METHOD => params::<RangeFormatting>(request.params).map(|params| {
+                let at = TextDocumentPositionParams::new(params.text_document, Position::default());
+                (Kind::Format(Some(params.range), params.options), at)
+            }),
+            SemanticTokensFullRequest::METHOD if self.client.legend.is_some() => {
+                params::<SemanticTokensFullRequest>(request.params).map(|params| {
+                    let start = Position::default();
+                    let at = TextDocumentPositionParams::new(params.text_document, start);
+                    (Kind::Tokens(None), at)
+                })
+            }
+            SemanticTokensRangeRequest::METHOD if self.client.legend.is_some() => {
+                params::<SemanticTokensRangeRequest>(request.params).map(|params| {
+                    let start = Position::default();
+                    let at = TextDocumentPositionParams::new(params.text_document, start);
+                    (Kind::Tokens(Some(params.range)), at)
+                })
+            }
+            InlayHintRequest::METHOD => params::<InlayHintRequest>(request.params).map(|params| {
+                let start = Position::default();
+                let at = TextDocumentPositionParams::new(params.text_document, start);
+                (Kind::Hints(params.range), at)
+            }),
+            WorkspaceSymbolRequest::METHOD => {
+                match params::<WorkspaceSymbolRequest>(request.params) {
+                    Ok(params) => {
+                        let kind = Kind::Symbols(params.query);
+                        self.start(id, kind, PathBuf::new(), Position::default());
+                    }
                     Err(error) => self.respond(id, Err(error)),
                 }
                 return;
@@ -484,8 +571,8 @@ impl Server {
     }
 
     fn ask(&mut self, id: RequestId, kind: Kind, at: &TextDocumentPositionParams) {
-        let Some(path) = uri::to_path(&at.text_document.uri) else {
-            // 保存していないファイルなど。
+        let Some(path) = self.snapshot.path(&at.text_document.uri) else {
+            // 扱わない文書。
             return self.respond(id, Ok(Value::Null));
         };
         self.start(id, kind, path, at.position);
@@ -613,13 +700,15 @@ impl Server {
             }
             DidOpenTextDocument::METHOD => {
                 let document = params::<DidOpenTextDocument>(sent)?.text_document;
-                self.edit(&document.uri, document.version, |_| Some(document.text));
+                let path = uri::opened(&document.uri, &document.language_id);
+                let edit = |_: Option<&str>| Some(document.text);
+                self.edit(path, &document.uri, document.version, edit);
             }
             DidChangeTextDocument::METHOD => {
                 let params = params::<DidChangeTextDocument>(sent)?;
                 let encoding = self.client.encoding;
                 let VersionedTextDocumentIdentifier { uri, version } = &params.text_document;
-                self.edit(uri, *version, |before| {
+                self.edit(self.snapshot.path(uri), uri, *version, |before| {
                     let mut text = before?.to_owned();
                     for change in &params.content_changes {
                         encoding.apply(&mut text, change);
@@ -629,7 +718,7 @@ impl Server {
             }
             DidCloseTextDocument::METHOD => {
                 let uri = params::<DidCloseTextDocument>(sent)?.text_document.uri;
-                if let Some(path) = uri::to_path(&uri)
+                if let Some(path) = self.snapshot.path(&uri)
                     && Arc::make_mut(&mut self.snapshot.documents)
                         .remove(&path)
                         .is_some()
@@ -646,14 +735,27 @@ impl Server {
                         .filter_map(|change| uri::to_path(&change.uri)),
                 );
             }
+            DidChangeWorkspaceFolders::METHOD => {
+                let event = params::<DidChangeWorkspaceFolders>(sent)?.event;
+                self.change_folders(
+                    &folders::paths(&event.removed),
+                    &folders::paths(&event.added),
+                );
+            }
             _ => {}
         }
         Ok(())
     }
 
-    /// 開いているファイルの内容を、`edit` の返すものにする。
-    fn edit(&mut self, uri: &Uri, version: i32, edit: impl FnOnce(Option<&str>) -> Option<String>) {
-        let Some(path) = uri::to_path(uri) else {
+    /// 開いている文書 `path` の内容を、`edit` の返すものにする。`path` がなければ、扱わない文書。
+    fn edit(
+        &mut self,
+        path: Option<PathBuf>,
+        uri: &Uri,
+        version: i32,
+        edit: impl FnOnce(Option<&str>) -> Option<String>,
+    ) {
+        let Some(path) = path else {
             return;
         };
         let before = self.snapshot.documents.get(&path);
@@ -680,14 +782,19 @@ impl Server {
 
     /// 開いているファイルの内容が変わった。前の内容の位置を尋ねた要求には、もう答えられない。
     ///
-    /// 診断は位置を尋ねないので、いまの内容で作り直す。
+    /// 診断・アウトライン・全体の色分けは位置を尋ねないので、いまの内容で作り直す。範囲の色分けと、コードの間に
+    /// 見せるものは、前の内容の行と列で範囲を尋ねているので、作り直さない。
     fn content_changed(&mut self, path: &Path) {
         self.revision += 1;
         self.abandon(
             ErrorCode::ContentModified,
             "内容が変わった",
             |request| {
-                request.query.path == path && !matches!(request.query.kind, Kind::Diagnostics)
+                request.query.path == path
+                    && !matches!(
+                        request.query.kind,
+                        Kind::Diagnostics | Kind::Outline | Kind::Tokens(None)
+                    )
             },
         );
     }
@@ -695,18 +802,13 @@ impl Server {
     // ディスクの内容。
 
     fn start_indexing(&mut self) {
-        let root = self.snapshot.root.clone();
+        let folders = self.snapshot.folders.clone();
         self.received += 1;
         self.reading = Some(self.received);
         let events = self.events.clone();
         self.background.spawn(move || {
             // 作業フォルダーがなくても、PHP の標準の宣言は要る。
-            let files = root.map_or_else(Vec::new, |root| {
-                php_files(&root).unwrap_or_else(|error| {
-                    eprintln!("{} を読めない: {error}", root.display());
-                    Vec::new()
-                })
-            });
+            let files = php_files_in(&folders);
             let total = files.len();
             let done = AtomicUsize::new(0);
             let index = index_files(files, || {
@@ -734,23 +836,25 @@ impl Server {
             self.end_report();
         }
         self.finish_reading();
-        self.refresh_diagnostics();
+        self.refresh();
     }
 
-    /// 開いたファイルの編集のほかで索引が変わったので、診断を尋ね直すように頼む。
+    /// 開いたファイルの編集のほかで索引が変わったので、[`REFRESHED`] を尋ね直すように頼む。
+    fn refresh(&mut self) {
+        (0..REFRESHED.len()).for_each(|at| self.ask_again(at));
+    }
+
+    /// `REFRESHED[at]` を尋ね直すように頼む。
     ///
     /// 相手が答えるまでに続けて変わったら、答えの後に 1 度だけ頼む。
-    fn refresh_diagnostics(&mut self) {
-        match self.refreshing {
+    fn ask_again(&mut self, at: usize) {
+        match self.refreshing[at] {
             Refreshing::Idle if !self.shut_down => {
-                self.refreshing = Refreshing::Asked;
-                self.send(Request::new(
-                    REFRESHING.to_owned().into(),
-                    WorkspaceDiagnosticRefresh::METHOD.into(),
-                    (),
-                ));
+                self.refreshing[at] = Refreshing::Asked;
+                let (_, method) = REFRESHED[at];
+                self.send(Request::new(refresh_id(method), method.into(), ()));
             }
-            Refreshing::Asked => self.refreshing = Refreshing::Outdated,
+            Refreshing::Asked => self.refreshing[at] = Refreshing::Outdated,
             Refreshing::Off | Refreshing::Idle | Refreshing::Outdated => {}
         }
     }
@@ -784,6 +888,19 @@ impl Server {
         ));
     }
 
+    /// 作業フォルダーを足し引きし、除いたものと加えたものの下を読み直す。
+    fn change_folders(&mut self, removed: &[PathBuf], added: &[PathBuf]) {
+        let folders = self.snapshot.folders.changed(removed, added);
+        if folders == self.snapshot.folders {
+            return;
+        }
+        self.snapshot.folders = folders;
+        self.revision += 1;
+        self.reload(removed.iter().chain(added).cloned());
+        // 索引が変わらなくても、どのファイルを調べるかは変わる。
+        self.refresh();
+    }
+
     /// `paths` をディスクから読み直す。
     fn reload(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         let before = self.changed.len();
@@ -800,19 +917,14 @@ impl Server {
         }
         self.reading = Some(self.received);
         let changed: HashSet<PathBuf> = self.changed.drain(..).collect();
-        let root = self.snapshot.root.clone();
+        let folders = self.snapshot.folders.clone();
         let events = self.events.clone();
         self.background.spawn(move || {
             let reloaded = changed
                 .into_iter()
                 .map(|path| {
                     // 開いたファイルがプロジェクトの外にあれば、閉じたら索引に残さない。
-                    let inside = root.as_ref().is_some_and(|root| path.starts_with(root));
-                    let files = if inside {
-                        php_files_at(&path)
-                    } else {
-                        Vec::new()
-                    };
+                    let files = php_files_under(&folders, &path);
                     Reloaded {
                         path,
                         files: summarize_files(files, || {}),
@@ -862,7 +974,7 @@ impl Server {
         }
         self.finish_reading();
         if is_changed {
-            self.refresh_diagnostics();
+            self.refresh();
         }
     }
 
@@ -892,13 +1004,14 @@ impl Server {
     }
 
     fn answered_by_client(&mut self, response: &Response) {
-        if response.id == REFRESHING.to_owned().into() {
-            let before = self.refreshing;
+        let mut refreshed = REFRESHED.iter();
+        if let Some(at) = refreshed.position(|(_, method)| response.id == refresh_id(method)) {
+            let before = self.refreshing[at];
             if matches!(before, Refreshing::Asked | Refreshing::Outdated) {
-                self.refreshing = Refreshing::Idle;
+                self.refreshing[at] = Refreshing::Idle;
             }
             if before == Refreshing::Outdated {
-                self.refresh_diagnostics();
+                self.ask_again(at);
             }
             return;
         }
@@ -935,6 +1048,11 @@ impl Server {
             },
         ));
     }
+}
+
+/// 尋ね直すように頼む要求 `method` の番号。
+fn refresh_id(method: &str) -> RequestId {
+    format!("php-taso-lsp/{method}").into()
 }
 
 fn pool(name: &'static str, threads: usize) -> io::Result<ThreadPool> {
@@ -998,28 +1116,5 @@ mod tests {
             Err(ErrorCode::InternalError as i32)
         );
         assert_eq!(results.recv().unwrap(), Ok(1));
-    }
-
-    #[test]
-    fn the_root_is_the_first_folder_or_the_root_uri() {
-        let root = |params: Value| super::root(&params);
-        let capabilities = serde_json::json!({});
-        let folders = serde_json::json!([
-            {"uri": "file:///a", "name": "a"}, {"uri": "file:///b", "name": "b"}
-        ]);
-        assert_eq!(
-            root(serde_json::json!({
-                "capabilities": capabilities, "rootUri": "file:///c", "workspaceFolders": folders
-            })),
-            Some("/a".into())
-        );
-        assert_eq!(
-            root(serde_json::json!({"capabilities": capabilities, "rootUri": "file:///c"})),
-            Some("/c".into())
-        );
-        assert_eq!(
-            root(serde_json::json!({"capabilities": capabilities, "rootUri": null})),
-            None
-        );
     }
 }

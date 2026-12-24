@@ -27,7 +27,7 @@ use crate::parse::TextRange;
 use crate::types::Type;
 
 pub use declare::summarize;
-pub(crate) use declare::summarize_with;
+pub(crate) use declare::{anonymous_class, defined, summarize_with};
 pub use hierarchy::Ancestors;
 pub use listing::{Listed, MemberKind};
 pub use members::{Accepted, Found};
@@ -83,6 +83,8 @@ pub struct Class {
     pub documented: Option<Box<ClassDocs>>,
     pub r#abstract: bool,
     pub r#final: bool,
+    /// `@deprecated` か `#[Deprecated]` が付いている。以下の宣言も同じ。
+    pub deprecated: bool,
     /// `#[Attribute]` の付いたクラスの、付けられる相手（[`attribute_target`] の和）。
     pub attribute: Option<u8>,
     /// フレームワークの規則が使うこと。
@@ -208,6 +210,9 @@ pub struct Function {
     pub protected: bool,
     /// `@method` では、`static` と書いてあるか。
     pub r#static: bool,
+    /// 中身のないメソッドか。インターフェースのものも含む。
+    pub r#abstract: bool,
+    pub deprecated: bool,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -272,6 +277,9 @@ pub struct Property {
     pub private: bool,
     pub protected: bool,
     pub r#static: bool,
+    /// クラスに付けた `readonly` も含む。
+    pub readonly: bool,
+    pub deprecated: bool,
     /// 読み書きのときに動く処理（フック）がある。
     pub hooked: bool,
 }
@@ -287,6 +295,7 @@ pub struct Constant {
     pub r#type: Type,
     pub private: bool,
     pub protected: bool,
+    pub deprecated: bool,
     /// `case` にはない。
     pub value: Option<ConstantValue>,
     /// `if` の中の宣言。別の値で宣言されていることがある。

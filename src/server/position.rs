@@ -72,14 +72,13 @@ impl Encoding {
             .rposition(|byte| *byte == b'\n')
             .map_or(0, |newline| newline + 1);
         let line = before.iter().filter(|byte| **byte == b'\n').count();
-        let column: usize = String::from_utf8_lossy(&before[start..])
-            .chars()
-            .map(|character| self.units(character))
-            .sum();
-        Position::new(
-            u32::try_from(line).unwrap_or(u32::MAX),
-            u32::try_from(column).unwrap_or(u32::MAX),
-        )
+        written(line, self.length(&before[start..]))
+    }
+
+    /// 1 行の中の `text` の長さ。
+    fn length(self, text: &[u8]) -> usize {
+        let text = String::from_utf8_lossy(text);
+        text.chars().map(|character| self.units(character)).sum()
     }
 
     pub fn range(self, source: &[u8], range: TextRange) -> Range {
@@ -98,6 +97,52 @@ impl Encoding {
         let start = self.offset(text, range.start);
         let end = self.offset(text, range.end).max(start);
         text.replace_range(start..end, &change.text);
+    }
+}
+
+fn written(line: usize, column: usize) -> Position {
+    Position::new(
+        u32::try_from(line).unwrap_or(u32::MAX),
+        u32::try_from(column).unwrap_or(u32::MAX),
+    )
+}
+
+/// 1 つのソースの、多くの位置をまとめて変換したもの。[`Encoding::position`] は、呼ぶたびに先頭から数える。
+pub struct Positions(Vec<(u32, Position)>);
+
+impl Positions {
+    /// `offsets` は、後で尋ねる位置のすべて。順は問わない。
+    pub fn new(encoding: Encoding, source: &[u8], mut offsets: Vec<u32>) -> Self {
+        offsets.sort_unstable();
+        offsets.dedup();
+        let (mut before, mut line, mut column) = (0, 0, 0);
+        let positions = offsets.into_iter().map(|offset| {
+            let end = (offset as usize).min(source.len());
+            let passed = &source[before..end];
+            before = end;
+            let mut last = passed;
+            if let Some(newline) = passed.iter().rposition(|byte| *byte == b'\n') {
+                line += passed.iter().filter(|byte| **byte == b'\n').count();
+                column = 0;
+                last = &passed[newline + 1..];
+            }
+            column += encoding.length(last);
+            (offset, written(line, column))
+        });
+        Self(positions.collect())
+    }
+
+    /// `new` に渡していない位置は、渡したもののうちすぐ後のものになる。
+    pub fn position(&self, offset: u32) -> Position {
+        let at = self.0.partition_point(|(known, _)| *known < offset);
+        self.0
+            .get(at)
+            .map(|(_, position)| *position)
+            .unwrap_or_default()
+    }
+
+    pub fn range(&self, range: TextRange) -> Range {
+        Range::new(self.position(range.start), self.position(range.end))
     }
 }
 
@@ -131,6 +176,21 @@ mod tests {
                 }
                 let position = encoding.position(TEXT.as_bytes(), at);
                 assert_eq!(encoding.offset(TEXT, position), at, "{encoding:?} {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn many_positions_are_the_same_as_one_by_one() {
+        let source = [TEXT.as_bytes(), b"\xe9 \n\xff"].concat();
+        let ends = TEXT.char_indices().map(|(at, _)| at);
+        let ends: Vec<usize> = ends.chain(TEXT.len()..=source.len() + 1).collect();
+        for encoding in [Encoding::Utf8, Encoding::Utf16] {
+            let offsets = ends.iter().rev().map(|at| u32::try_from(*at).unwrap());
+            let positions = Positions::new(encoding, &source, offsets.collect());
+            for pair in ends.windows(2) {
+                let range = TextRange::at(pair[0], pair[1] - pair[0]);
+                assert_eq!(positions.range(range), encoding.range(&source, range));
             }
         }
     }

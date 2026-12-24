@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicBool;
 
 use annotations::{Annotation, SAMPLES, annotations};
 use marked::{Marked, variable};
+use php_taso_lsp::folders::Folders;
 use php_taso_lsp::infer::Symbol;
 use php_taso_lsp::parse::TextRange;
 use php_taso_lsp::project::{index_directory, php_files};
@@ -580,7 +581,7 @@ fn samples() {
         let cancelled = AtomicBool::new(false);
         let project = Project {
             index: &index,
-            root: &root,
+            folders: &Folders::new([&root]),
             read: &|path| fs::read(path).ok(),
             cancelled: &cancelled,
         };

@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicBool;
 
 use mago_allocator::LocalArena;
 use php_taso_lsp::completion::{Completion, complete, signature};
+use php_taso_lsp::folders::Folders;
 use php_taso_lsp::index::Index;
 use php_taso_lsp::infer::{Observer, Symbol, analyze};
 use php_taso_lsp::parse::{Syntax, TextRange};
@@ -267,7 +268,7 @@ fn references_and_renames_include_templates() {
     let root = root();
     let project = Project {
         index: &index,
-        root: &root,
+        folders: &Folders::new([&root]),
         read: &read,
         cancelled: &AtomicBool::new(false),
     };
@@ -770,7 +771,7 @@ fn renaming_variables_keeps_the_names_of_attributes() {
     let root = root();
     let project = Project {
         index: &index,
-        root: &root,
+        folders: &Folders::new([&root]),
         read: &read,
         cancelled: &AtomicBool::new(false),
     };

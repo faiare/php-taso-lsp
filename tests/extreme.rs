@@ -6,14 +6,27 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use mago_allocator::LocalArena;
+use php_taso_lsp::actions;
 use php_taso_lsp::completion::{complete, signature};
 use php_taso_lsp::diagnostics::diagnose;
+use php_taso_lsp::folders::Folders;
+use php_taso_lsp::formatting::{Options, Style, format};
+use php_taso_lsp::hints::hints;
 use php_taso_lsp::index::Index;
 use php_taso_lsp::infer::{Observer, Symbol, analyze};
 use php_taso_lsp::parse::{Syntax, TextRange, parse};
 use php_taso_lsp::project::summarize_source;
 use php_taso_lsp::references::{Project, find};
+use php_taso_lsp::symbols::outline::outline;
+use php_taso_lsp::symbols::search::{locate, select};
+use php_taso_lsp::tokens::tokens;
 use php_taso_lsp::types::Type;
+use serde_json::json;
+
+use client::{Client, at, project};
+
+#[allow(dead_code, reason = "一部の項目だけを使う")]
+mod client;
 
 /// サーバーと同じ大きさ（`src/server/mod.rs` の `STACK`）。
 const STACK: usize = 256 << 20;
@@ -65,13 +78,34 @@ fn visit_source(path: &str, source: &str) -> Option<Type> {
     let program = syntax.parse(&arena, source.as_bytes());
     analyze(program, &index, &mut end);
     let _ = diagnose(program, Path::new("a.php"), &index, &|_| None, &|| true);
+    let _ = tokens(program, &index);
+    let _ = hints(program, &index, TextRange::at(0, source.len()));
+
+    // クラス・関数の名前と `$end` の所と、ファイル全体。
+    let whole = TextRange::at(0, source.len());
+    for range in [whole, TextRange::at(source.len(), 0)] {
+        let read = |_: &Path| Some(source.as_bytes().to_vec());
+        let _ = actions::find(&index, path, source, range, &read, &|_| true, true);
+    }
 
     let project = Project {
         index: &index,
-        root: Path::new("/"),
+        folders: &Folders::new(["/"]),
         read: &|_| Some(source.as_bytes().to_vec()),
         cancelled: &AtomicBool::new(false),
     };
+    let _ = outline(program);
+    for range in [None, Some(TextRange::at(1, source.len() - 1))] {
+        let options = Options {
+            style: Style::Pint,
+            tab_width: 4,
+            uses_tabs: false,
+        };
+        let _ = format(source, range, options);
+    }
+    let selected = select(&project, "").unwrap();
+    let selected: Vec<_> = selected.into_iter().map(|(_, declared)| declared).collect();
+    let _ = locate(program, &selected);
     let variable = source.find("$a").unwrap();
     for symbol in [
         Symbol::Class("A".into()),
@@ -312,4 +346,113 @@ fn unfinished_templates_are_read_once() {
             }
         }
     });
+}
+
+/// 長い継承と、極端に長い既定値と型を持つメソッドを足す。
+#[test]
+fn extreme_declarations_are_implemented_or_left() {
+    with_stack(|| {
+        let interfaces: String = (1..1000)
+            .map(|n| format!("interface I{n} extends I{} {{ function m{n}(); }} ", n - 1))
+            .collect();
+        let mut declarations = vec![format!("interface I0 {{}} {interfaces}")];
+        for value in [
+            format!("1{}", " + 1".repeat(REPEATED)),
+            format!("{}1{}", "[".repeat(NESTED), "]".repeat(NESTED)),
+        ] {
+            declarations.push(format!("interface I999 {{ function m($a = {value}); }}"));
+        }
+        for hint in ["?", "A|", "("] {
+            let hint = hint.repeat(NESTED);
+            declarations.push(format!("interface I999 {{ function m({hint}A $a); }}"));
+        }
+        for (number, declared) in declarations.iter().enumerate() {
+            let source = format!("<?php class A implements I999 {{}} {declared}");
+            let path = Path::new("/a.php");
+            let mut index = Index::default();
+            let summary =
+                summarize_source(&LocalArena::new(), source.as_bytes(), Syntax::Php).unwrap();
+            index.set(path.into(), summary);
+            let read = |_: &Path| Some(source.clone().into_bytes());
+            let at = TextRange::at(12, 0);
+            let found = actions::find(&index, path, &source, at, &read, &|_| true, false);
+            if number == 0 {
+                assert!(found[0].title.contains("999"), "{}", found[0].title);
+            }
+        }
+    });
+}
+
+/// 構文の誤りがないので、整形まで進む。
+#[test]
+fn formatting_extreme_but_valid_code_does_not_overflow() {
+    with_stack(|| {
+        let mut statements = Vec::new();
+        for (opening, innermost, closing) in [
+            ("(", "1", ")"),
+            ("[", "1", "]"),
+            ("f(", "1", ")"),
+            ("fn() => ", "1", ""),
+            ("if ($a) { ", "g();", " }"),
+        ] {
+            for depth in [50, 100] {
+                let (opening, closing) = (opening.repeat(depth), closing.repeat(depth));
+                statements.push(format!("{opening}{innermost}{closing}"));
+            }
+        }
+        for link in ["->b($a)", " . $a"] {
+            statements.push(format!("$a{}", link.repeat(900)));
+        }
+        for mut statement in statements {
+            if !statement.ends_with('}') {
+                statement.push(';');
+            }
+            let source = format!("<?php\n\n{statement}\n");
+            let arena = LocalArena::new();
+            let program = parse(&arena, source.as_bytes());
+            assert!(!program.has_errors(), "{source:.80}");
+            for style in [Style::Per, Style::Pint] {
+                let options = Options {
+                    style,
+                    tab_width: 4,
+                    uses_tabs: false,
+                };
+                for range in [None, Some(TextRange::at(7, source.len() - 7))] {
+                    let _ = format(&source, range, options);
+                }
+            }
+        }
+    });
+}
+
+/// 実装を探すときの、呼び出しの左の式と、長い継承。
+#[test]
+fn implementations_in_extreme_code_are_answered() {
+    let call = "$a->m()";
+    let mut sources: Vec<String> = ["->b($a)", " . $a", "[1]"]
+        .iter()
+        .map(|link| format!("$a{}; {call};", link.repeat(REPEATED)))
+        .collect();
+    for (opening, closing) in [("f(", ")"), ("[", "]"), ("fn() => ", ""), ("{", "}")] {
+        let (opening, closing) = (opening.repeat(NESTED), closing.repeat(NESTED));
+        sources.push(format!("{opening}{call}{closing};"));
+    }
+    let chain: String = (1..1000)
+        .map(|n| format!("class C{n} extends C{} {{}} ", n - 1))
+        .collect();
+    let root = project("extreme_implementations", &[]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    for source in sources {
+        let text = format!(
+            "<?php interface I {{ function m(); }} class C0 implements I {{ function m() {{}} }} {chain}\nfunction f(I $a) {{ {source} }}"
+        );
+        client.did_open(&path, &text);
+        let line = text.lines().nth(1).unwrap();
+        // 深すぎる所は読まないので、答えの中身は問わない。
+        let column = line.rfind("m()").unwrap();
+        client.request("textDocument/implementation", &at(&path, 1, column));
+        let found = client.request("textDocument/implementation", &at(&path, 0, 29));
+        assert_eq!(found.as_array().unwrap().len(), 1);
+    }
 }

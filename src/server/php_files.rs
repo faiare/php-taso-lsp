@@ -37,13 +37,33 @@ pub fn contains(path: &Path) -> bool {
 /// 標準の宣言 `symbol` のあるファイル。なければ書く。
 pub fn declaring(symbol: &Symbol) -> Option<PathBuf> {
     let (name, source) = stubs::sources().find(|(_, source)| declares(source, symbol))?;
-    match write(&DIRECTORY, name, &source) {
+    written(name, &source)
+}
+
+/// 標準の宣言のファイル `name` のパス。なければ書く。
+fn written(name: &str, source: &[u8]) -> Option<PathBuf> {
+    match write(&DIRECTORY, name, source) {
         Ok(path) => Some(path),
         Err(error) => {
             eprintln!("{} に {name} を書けない: {error}", DIRECTORY.display());
             None
         }
     }
+}
+
+/// 標準の宣言 `symbols` のどれかがあるファイル。なければ書く。
+///
+/// 1 つずつ [`declaring`] で探すと、何度も解析することになる。
+pub fn declaring_any(symbols: &[&Symbol]) -> Vec<PathBuf> {
+    let files = stubs::sources().filter(|(_, source)| {
+        let arena = LocalArena::new();
+        let declared = declarations(&summarize(parse(&arena, source)));
+        let mut declared = declared.iter();
+        declared.any(|(_, declared)| symbols.iter().any(|symbol| same(declared, symbol)))
+    });
+    files
+        .filter_map(|(name, source)| written(name, &source))
+        .collect()
 }
 
 fn declares(source: &[u8], symbol: &Symbol) -> bool {

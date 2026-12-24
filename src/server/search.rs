@@ -12,6 +12,7 @@ use super::error;
 use super::php_files;
 use super::pointed::Pointed;
 use super::query::{Answer, Client, Snapshot};
+use super::uri;
 use super::writer::Writer;
 use crate::infer::Symbol;
 use crate::parse::TextRange;
@@ -108,10 +109,12 @@ impl Search<'_> {
             }
             _ => new_name,
         };
-        let result = match rename(&self.project(), self.path, &symbol, new_name) {
+        let mut result = match rename(&self.project(), self.path, &symbol, new_name) {
             Ok(result) => result,
             Err(refusal) => return refused(&refusal),
         };
+        // まだ保存していないファイルの名前は、変えられない。
+        result.files.retain(|(from, _)| from.exists());
         let mut writer = self.writer();
         let notice = self.notice(&result, &mut writer);
         let edits = result.edits.iter().map(|place| (place, new_name));
@@ -246,7 +249,7 @@ impl Search<'_> {
 }
 
 pub(super) fn failed(message: &str) -> ResponseError {
-    error(ErrorCode::RequestFailed, message)
+    error(ErrorCode::RequestFailed, &uri::readable(message))
 }
 
 fn refused<T>(refusal: &Refusal) -> Outcome<T> {
