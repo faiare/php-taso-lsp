@@ -62,6 +62,11 @@ impl Pairs {
         Self(pairs)
     }
 
+    /// `at` から始まるブロックの、終わりの位置。
+    pub fn last_mark(&self, at: usize) -> Option<usize> {
+        self.0.get(&at)?.last().copied()
+    }
+
     /// `at` から始まるブロックを分ける所と、最後に終わりの位置。ブロックでなければ `None`。
     pub fn marks(&mut self, at: usize) -> Option<Vec<usize>> {
         self.0.remove(&at)

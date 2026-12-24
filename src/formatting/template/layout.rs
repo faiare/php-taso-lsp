@@ -27,6 +27,14 @@ enum Step<'a> {
     Close,
     Indent,
     Dedent,
+    /// 字下げを、いまの行の始まりから数え直す。`Release` で戻す。
+    Anchor,
+    Release,
+    /// 次の区切りまでが収まらないなら、ここまでの幅を数えない。`Recount` か改行で戻す。
+    Discount,
+    Recount,
+    /// ここから中身が始まる。前にある何行もの開始タグを、中身の区切りで数えない。
+    Start,
 }
 
 /// 並べるものを、前から足していく。
@@ -148,19 +156,42 @@ impl<'a> Layout<'a> {
         self.steps.push(Step::Dedent);
     }
 
+    /// 行の途中から始まるもの。中の字下げは、外側の深さでなく、始まる行の字下げから数える。
+    pub fn anchored(&mut self, inside: impl FnOnce(&mut Self)) {
+        self.steps.push(Step::Anchor);
+        inside(self);
+        self.steps.push(Step::Release);
+    }
+
+    /// 折れない長いものに続く `inside`。すぐ後ろも収まらないなら、`inside` だけの幅で折る。
+    pub fn after_long(&mut self, inside: impl FnOnce(&mut Self)) {
+        self.steps.push(Step::Discount);
+        inside(self);
+        self.steps.push(Step::Recount);
+    }
+
+    /// 開始タグの後ろの、中身の始まり。
+    pub fn start(&mut self) {
+        self.steps.push(Step::Start);
+    }
+
     /// `capacity` は、できる文字列の長さの見込み。
     pub fn print(&self, shape: Shape, capacity: usize) -> String {
         let mut output = Output {
             text: String::with_capacity(capacity),
             column: 0,
+            discount: 0,
+            line: 0,
             indent: 0,
+            line_indent: 0,
             is_literal: false,
             shape,
         };
-        // 開いているまとまりを折るか。
-        let mut broken: Vec<bool> = Vec::new();
+        let mut anchored: Vec<usize> = Vec::new();
+        // 開いているまとまりを折るかと、その中の最後の区切りのある行。
+        let mut open: Vec<(bool, usize)> = vec![(true, 0)];
         for (at, step) in self.steps.iter().enumerate() {
-            let is_broken = broken.last().copied().unwrap_or(true);
+            let (is_broken, line) = open.last().copied().unwrap_or((true, 0));
             match step {
                 Step::Text(text) | Step::Verbatim(text) => output.write(text),
                 Step::Literal(text) => {
@@ -171,29 +202,57 @@ impl<'a> Layout<'a> {
                 Step::Line(_) if is_broken => output.newline(false),
                 Step::Line(true) => output.write(" "),
                 Step::Line(false) => {}
-                Step::Fill if is_broken && !self.fits(at + 1, output.left().saturating_sub(1)) => {
+                // 前の要素が何行にもなったら、その後ろに続けない。
+                Step::Fill
+                    if is_broken
+                        && (output.line > line
+                            || !self.fits(at + 1, output.left().saturating_sub(1))) =>
+                {
                     output.newline(false);
                 }
                 Step::Fill => output.write(" "),
                 Step::Break(is_blank) => output.newline(*is_blank),
                 Step::Open(must_break) => {
                     let breaks = is_broken && (*must_break || !self.fits(at, output.left()));
-                    broken.push(breaks);
+                    open.push((breaks, output.line));
                 }
                 Step::Close => {
-                    broken.pop();
+                    open.pop();
                 }
                 Step::Indent => output.indent += 1,
                 Step::Dedent => output.indent -= 1,
+                Step::Anchor => {
+                    anchored.push(output.indent);
+                    if !output.is_at_start() {
+                        output.indent = output.line_indent;
+                    }
+                }
+                Step::Release => output.indent = anchored.pop().unwrap_or_default(),
+                Step::Discount if is_broken && !self.fits(at + 1, output.left()) => {
+                    let start = output.line_indent * shape.tab_width;
+                    output.discount = output.column.saturating_sub(start);
+                }
+                Step::Discount => {}
+                Step::Recount => output.discount = 0,
+                Step::Start => {}
+            }
+            if matches!(
+                step,
+                Step::Line(_) | Step::Fill | Step::Break(_) | Step::Start
+            ) && let Some((_, line)) = open.last_mut()
+            {
+                *line = output.line;
             }
         }
         output.text
     }
 
-    /// `from` から、折れる所までが `left` 桁に収まるか。`from` のまとまりは、折らないとする。
+    /// `from` から、折れる所までが `left` 桁に収まるか。`from` のまとまりは折らず、その後ろのまとまりは折れるとする。
     fn fits(&self, from: usize, mut left: usize) -> bool {
         // 折らないまとまりの深さ。0 なら、囲むまとまりは折ると決まっている。
         let mut depth = 0_usize;
+        let starts_group = matches!(self.steps[from], Step::Open(_));
+        let mut is_after = false;
         for step in &self.steps[from..] {
             let used = match step {
                 Step::Literal(text) => match text.split_once('\n') {
@@ -216,15 +275,24 @@ impl<'a> Layout<'a> {
                     depth = 0;
                     0
                 }
+                Step::Open(false) if is_after => 0,
                 Step::Open(false) => {
                     depth += 1;
                     0
                 }
                 Step::Close => {
                     depth = depth.saturating_sub(1);
+                    is_after |= starts_group && depth == 0;
                     0
                 }
-                Step::Line(false) | Step::Indent | Step::Dedent => 0,
+                Step::Line(false)
+                | Step::Indent
+                | Step::Dedent
+                | Step::Anchor
+                | Step::Release
+                | Step::Discount
+                | Step::Recount
+                | Step::Start => 0,
             };
             if used > left {
                 return false;
@@ -239,14 +307,46 @@ fn width(text: &str) -> usize {
     if text.is_ascii() {
         text.len()
     } else {
-        text.chars().count()
+        text.chars().map(columns).sum()
+    }
+}
+
+/// 全角と絵文字は 2 桁、前の文字に重なるものは 0 桁。Prettier と同じ。
+fn columns(next: char) -> usize {
+    match next {
+        '\u{300}'..='\u{36F}' | '\u{200B}'..='\u{200D}' | '\u{FE00}'..='\u{FE0F}' => 0,
+        // ハングルの字母、CJK の記号・仮名・漢字・ハングル、互換漢字、全角の形、絵文字、追加の漢字。
+        '\u{1100}'..='\u{115F}'
+        | '\u{2E80}'..='\u{303E}'
+        | '\u{3041}'..='\u{3247}'
+        | '\u{3250}'..='\u{4DBF}'
+        | '\u{4E00}'..='\u{A4CF}'
+        | '\u{A960}'..='\u{A97C}'
+        | '\u{AC00}'..='\u{D7A3}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{FE10}'..='\u{FE19}'
+        | '\u{FE30}'..='\u{FE6B}'
+        | '\u{FF01}'..='\u{FF60}'
+        | '\u{FFE0}'..='\u{FFE6}'
+        | '\u{1F300}'..='\u{1F64F}'
+        | '\u{1F680}'..='\u{1F6FF}'
+        | '\u{1F900}'..='\u{1F9FF}'
+        | '\u{1FA70}'..='\u{1FAFF}'
+        | '\u{20000}'..='\u{3FFFD}' => 2,
+        _ => 1,
     }
 }
 
 struct Output {
     text: String,
     column: usize,
+    /// 折る所を決めるときに、`column` から除く桁数。
+    discount: usize,
+    /// 改行した回数。
+    line: usize,
     indent: usize,
+    /// いまの行の字下げ。
+    line_indent: usize,
     /// 書いた改行の後ろを、字下げしない。
     is_literal: bool,
     shape: Shape,
@@ -257,7 +357,7 @@ impl Output {
         let column = if self.is_at_start() {
             self.indent * self.shape.tab_width
         } else {
-            self.column
+            self.column - self.discount
         };
         self.shape.width.saturating_sub(column)
     }
@@ -279,11 +379,15 @@ impl Output {
             };
             self.text.extend(std::iter::repeat_n(unit, count));
             self.column = self.indent * self.shape.tab_width;
+            self.line_indent = self.indent;
         }
         self.is_literal = false;
         self.text.push_str(text);
         match text.rsplit_once('\n') {
-            Some((_, last)) => self.column = width(last),
+            Some((_, last)) => {
+                self.column = width(last);
+                self.discount = 0;
+            }
             None => self.column += width(text),
         }
     }
@@ -340,7 +444,9 @@ impl Output {
         if is_blank {
             self.text.push('\n');
         }
+        self.line += 1;
         self.column = 0;
+        self.discount = 0;
     }
 }
 
@@ -396,6 +502,30 @@ mod tests {
             });
         });
         assert_eq!(printed, "a\nb\n\nc");
+    }
+
+    #[test]
+    fn what_starts_in_a_line_is_indented_from_that_line() {
+        let printed = print(80, |layout| {
+            layout.indent(|layout| {
+                layout.text("<b>");
+                layout.anchored(|layout| {
+                    layout.text("<i");
+                    layout.indent(|layout| {
+                        layout.hard_line();
+                        layout.text("a");
+                    });
+                });
+            });
+        });
+        assert_eq!(printed, "  <b><i\n    a");
+    }
+
+    #[test]
+    fn wide_characters_take_two_columns() {
+        assert_eq!(width("a日本。ー"), 9);
+        assert_eq!(width("é—→"), 3);
+        assert_eq!(width("e\u{301}🎉"), 3);
     }
 
     #[test]

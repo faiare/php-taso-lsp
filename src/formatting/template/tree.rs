@@ -168,7 +168,7 @@ pub enum Content<'a> {
     Raw(Raw<'a>),
     Children {
         children: Children<'a>,
-        /// 閉じタグの名前。`<x-slot:title>` は、`</x-slot>` でも閉じられる。
+        /// 閉じタグの名前。`<x-slot:title>` は、`</x-slot>` でも閉じられる。`<li>` などで省いてあれば空。
         close: &'a str,
     },
 }

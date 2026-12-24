@@ -17,7 +17,7 @@ use style::Sheet;
 pub fn raw<'a>(layout: &mut Layout<'a>, tag: &Tag<'a>, raw: Raw<'a>) {
     element::opening(layout, tag);
     if display::is_preformatted(tag.name) {
-        layout.verbatim(raw.text);
+        layout.literal(raw.text);
     } else if !raw.text.trim().is_empty() {
         inside(layout, tag, raw);
     }

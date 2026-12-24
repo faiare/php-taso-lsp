@@ -53,16 +53,29 @@ fn ignores(node: Option<&Node>, side: Side, edges: Edges) -> bool {
 
 /// 何も出さないことのあるものか。
 fn may_vanish(node: &Node) -> bool {
-    matches!(
-        node,
-        Node::Block(_) | Node::BladeComment(_) | Node::HtmlComment(_) | Node::PhpBlock(_)
-    )
+    is_hidden(node)
+        || matches!(
+            node,
+            Node::Block(_) | Node::BladeComment(_) | Node::HtmlComment(_) | Node::PhpBlock(_)
+        )
+}
+
+/// `<script>` のように、画面に出ない要素か。
+pub fn is_hidden(node: &Node) -> bool {
+    match node {
+        Node::Element(element) => display::is_hidden(element.tag.name),
+        Node::Opening(tag) => display::is_hidden(tag.name),
+        Node::Closing(name) => display::is_hidden(name),
+        _ => false,
+    }
 }
 
 /// `side` の端に、隣の空白が表示に影響するものがあるか。
 pub fn touches(node: &Node, side: Side) -> bool {
     // 改行の前後の空白は、表示されない。
-    let is_inline = |name: &str| !display::is_block(name) && !name.eq_ignore_ascii_case("br");
+    let is_inline = |name: &str| {
+        !display::is_block(name) && !display::is_hidden(name) && !name.eq_ignore_ascii_case("br")
+    };
     match node {
         Node::Word(_) | Node::Echo(_) | Node::Directive(_) | Node::Php(_) => true,
         Node::BladeComment(_) | Node::HtmlComment(_) | Node::PhpBlock(_) => false,

@@ -14,8 +14,12 @@ use php_taso_lsp::formatting::template::{format, is_left_alone};
 mod attributes;
 #[path = "template/blocks.rs"]
 mod blocks;
+#[path = "template/inline.rs"]
+mod inline;
 #[path = "template/raw.rs"]
 mod raw;
+#[path = "template/rendered.rs"]
+mod rendered;
 
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -128,6 +132,16 @@ fn formatted_examples_do_not_change_again() {
 }
 
 #[test]
+fn formatted_examples_show_the_same_spaces() {
+    for path in examples(&root().join("tests/fixtures/pint/blade")) {
+        let source = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+        if let Some(formatted) = blade(&source) {
+            assert_eq!(rendered::difference(&source, &formatted), None, "{path:?}");
+        }
+    }
+}
+
+#[test]
 fn repeated_unfinished_parts_do_not_take_long() {
     let parts = [
         "<",
@@ -162,6 +176,11 @@ fn repeated_unfinished_parts_do_not_take_long() {
         "@switch(1) @case(1) ",
         "<b>a</b>",
         "<p @x ",
+        "<div></a>",
+        "<li><p>",
+        "<tr><td>",
+        "a@if(1)b@endif",
+        "a{{--a--}}",
         "@if(1)@if(1)",
         "@if(1)x@endif",
         "@foreach(1){{----}}@endforeach",
