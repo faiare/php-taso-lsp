@@ -1,6 +1,6 @@
 name: Release
 
-# `v0.1.0` のようなタグで、リリースの下書きを作る。公開は、中身を確かめてから手で行う。
+# `v0.1.0` のようなタグで、リリースの下書きを作る。説明を英語で書き、中身を確かめてから、手で公開する。
 on:
   push:
     tags: ["v*"]
@@ -54,4 +54,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" bundles/* --repo "$GITHUB_REPOSITORY" \
-            --draft --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+            --draft --verify-tag --notes "" --title "$GITHUB_REF_NAME"
