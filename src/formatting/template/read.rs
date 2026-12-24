@@ -10,6 +10,7 @@ mod tags;
 use super::display;
 use super::tree::{Block, Branch, Child, Children, Content, Element, Gap, Head, Node, Tag};
 use pairs::Pairs;
+pub use pairs::closes;
 use pieces::Piece;
 use tags::End;
 

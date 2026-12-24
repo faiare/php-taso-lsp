@@ -8,7 +8,7 @@ use crate::formatting::template::tree::Tag;
 pub fn raw<'a>(layout: &mut Layout<'a>, tag: &Tag<'a>, text: &'a str) {
     element::opening(layout, tag);
     if display::is_preformatted(tag.name) {
-        layout.exact(text);
+        layout.literal(text);
     } else if !text.trim().is_empty() {
         layout.verbatim(text);
     }

@@ -95,7 +95,7 @@ fn splits(middle: &str, open: &str) -> bool {
 }
 
 /// `@end…` の `…` が `close` のものが、`open` を終えるか。
-fn closes(close: &str, open: &str) -> bool {
+pub fn closes(close: &str, open: &str) -> bool {
     match close {
         "if" => ["if", "hassection", "sectionmissing", "hasstack"].contains(&open),
         "can" => ["can", "cannot", "canany"].contains(&open),
