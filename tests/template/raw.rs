@@ -64,6 +64,18 @@ fn only_comments_with_stars_move() {
 }
 
 #[test]
+fn comments_of_blade_and_html_move() {
+    check(
+        "<script>\n{{-- a\n  `b\n--}}\nc();\n</script>\n",
+        "<script>\n    {{-- a\n      `b\n    --}}\n    c();\n</script>\n",
+    );
+    check(
+        "<script type=\"text/x-template\">\n<!-- a\n  <b\n-->\n</script>\n",
+        "<script type=\"text/x-template\">\n    <!-- a\n      <b\n    -->\n</script>\n",
+    );
+}
+
+#[test]
 fn quotes_in_comments_and_regular_expressions_are_not_strings() {
     check(
         "<script>\n// don't `\na = b.replace(/[`/'\"]/g, '') / 2;\nreturn /`/.test(a);\n</script>\n",

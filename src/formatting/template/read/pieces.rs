@@ -8,7 +8,7 @@ use memchr::memmem;
 use crate::blade::{self, balanced, is_php, island_end};
 use crate::formatting::template::display;
 use crate::formatting::template::tree::{
-    Attribute, Directive, Echo, Gap, Head, Island, Node, Raw, Tag, Value,
+    Attribute, Comment, Directive, Echo, Gap, Head, Island, Node, Raw, Tag, Value,
 };
 
 /// 閉じていない引数を探して、無駄に読んでよい字句の数。同じ所を何度も読んで、時間がかかり続けないようにする。
@@ -156,13 +156,28 @@ impl<'a> Reader<'a> {
         Some(self.take(from + found + text.len()))
     }
 
+    /// `close` で終わるコメント。
+    fn comment(&mut self, close: &str) -> Option<Comment<'a>> {
+        let start = self.at;
+        let text = self.through(4, close)?;
+        // 1 行のものでは使わない。長い行にいくつもあるとき、行の始まりを何度も探さない。
+        let indent = if text.contains('\n') {
+            let line = memchr::memrchr(b'\n', &self.bytes[..start]).map_or(0, |at| at + 1);
+            let line = &self.source[line..start];
+            &line[..line.len() - line.trim_start().len()]
+        } else {
+            ""
+        };
+        Some(Comment { text, indent })
+    }
+
     fn piece(&mut self) -> Option<Piece<'a>> {
         let rest = self.rest();
         if is_php(rest.as_bytes()) {
             return self.php();
         }
         if rest.starts_with("<!--") {
-            return Some(Piece::Leaf(Node::HtmlComment(self.through(4, "-->")?)));
+            return Some(Piece::Leaf(Node::HtmlComment(self.comment("-->")?)));
         }
         if rest.starts_with("<!") || rest.starts_with("<?") {
             return Some(Piece::Leaf(Node::Declaration(self.through(2, ">")?)));
@@ -180,7 +195,7 @@ impl<'a> Reader<'a> {
         }
         if self.is_blade {
             if rest.starts_with("{{--") {
-                return Some(Piece::Leaf(Node::BladeComment(self.through(4, "--}}")?)));
+                return Some(Piece::Leaf(Node::BladeComment(self.comment("--}}")?)));
             }
             if rest.starts_with("{{") || rest.starts_with("{!!") {
                 return Some(Piece::Leaf(Node::Echo(self.echo()?)));
@@ -556,9 +571,34 @@ fn has_value(directive: Directive) -> bool {
     has_comma
 }
 
+/// `switch (…) {` の名前。`}` で終わるが、`case` で分ける。
+pub const BRACED_SWITCH: &str = "switch {";
+
+/// `<?php … ?>` の中身から、前後の空白とコメントを除いたもの。
+fn code(body: &str) -> &str {
+    let body = body.trim();
+    if !["//", "#", "/*"].iter().any(|mark| body.contains(mark)) {
+        return body;
+    }
+    // 行の終わりまでのコメントが、足した `)` を含まないようにする。
+    let wrapped = format!("({body}\n)");
+    let (mut start, mut end) = (None, 0);
+    let close = balanced(wrapped.as_bytes(), 0, |token| {
+        let at = token.start.offset as usize;
+        if at > 0 && at <= body.len() && !token.kind.is_trivia() {
+            start.get_or_insert(at - 1);
+            end = at - 1 + token.value.len();
+        }
+    });
+    match (start, close) {
+        (Some(start), Some(close)) if close == wrapped.len() => &body[start..end],
+        _ => body,
+    }
+}
+
 /// `<?php … ?>` の中身が、ブロックの一部か。
-fn php_control(body: &str) -> Option<Control> {
-    let body = body.trim().trim_end_matches(';').trim_end();
+pub fn php_control(body: &str) -> Option<Control> {
+    let body = code(body).trim_end_matches(';').trim_end();
     let name = word(body);
     let after = body[name.len()..].trim_start();
     let is_alone = after.is_empty();
@@ -570,6 +610,7 @@ fn php_control(body: &str) -> Option<Control> {
             let close = balanced(after.as_bytes(), 0, |_| {})?;
             match after[close..].trim() {
                 ":" => Some(Control::Open(name.to_owned())),
+                "{" if name == "switch" => Some(Control::Open(BRACED_SWITCH.to_owned())),
                 "{" => Some(Control::Open("{".to_owned())),
                 _ => None,
             }

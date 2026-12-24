@@ -183,9 +183,7 @@ pub fn markup(scanner: &mut Scanner) -> Option<()> {
             continue;
         }
         if scanner.starts_with("<!--") {
-            let start = scanner.at;
             scanner.through(4, "-->")?;
-            scanner.keep(start..scanner.at);
             continue;
         }
         let is_tag = scanner.peek() == Some(b'<');

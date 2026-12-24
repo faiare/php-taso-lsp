@@ -196,7 +196,6 @@ impl<'a> Scanner<'a> {
         let start = self.at;
         if self.starts_with("{{--") {
             self.through(4, "--}}")?;
-            self.keep(start..self.at);
             return Some(Some(Embedded::Comment));
         }
         let (open, close) = if self.starts_with("{!!") {
