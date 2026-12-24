@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use lsp_server::ResponseError;
 use lsp_types::{
     DiagnosticTag, Hover, HoverContents, Location, LocationLink, MarkupContent, MarkupKind,
-    Position, Uri,
+    Position, Range, Uri,
 };
 use mago_allocator::LocalArena;
 use mago_syntax::cst::Program;
@@ -20,7 +20,8 @@ use super::actions::{self, Asked};
 use super::pointed::{Pointed, declarations, documented_members};
 use super::position::Encoding;
 use super::search::Search;
-use super::{completion, diagnostics, documentation, moved, php_files, uri};
+use super::tokens::{self, Legend};
+use super::{completion, diagnostics, documentation, hints, moved, php_files, symbols, uri};
 use crate::folders::Folders;
 use crate::index::{ClassKind, Found, Function, Index, summarize};
 use crate::infer::Symbol;
@@ -117,6 +118,13 @@ pub struct Client {
     pub document_changes: bool,
     /// 編集と一緒に、ファイルの名前を変えられる。
     pub renames_files: bool,
+    /// 色分けに使える種類と修飾。
+    pub legend: Option<Legend>,
+    /// ファイルの宣言を、入れ子で受け取る。
+    pub nests_symbols: bool,
+    /// ファイルの宣言と検索の答えで、`Array` より後に加わった種類を知っている。
+    pub knows_enum_members: bool,
+    pub finds_enum_members: bool,
 }
 
 impl Client {
@@ -134,6 +142,7 @@ impl Client {
         });
         let edit = &capabilities["workspace"]["workspaceEdit"];
         let document_changes = edit["documentChanges"] == true;
+        let symbols = &document["documentSymbol"];
         Self {
             encoding: Encoding::choose(&capabilities["general"]["positionEncodings"]),
             links: document["definition"]["linkSupport"] == true,
@@ -152,6 +161,11 @@ impl Client {
             // 名前の変更は `documentChanges` にしか書けない。
             renames_files: document_changes
                 && includes(&edit["resourceOperations"], &json!("rename")),
+            legend: Legend::new(&document["semanticTokens"]),
+            nests_symbols: symbols["hierarchicalDocumentSymbolSupport"] == true,
+            knows_enum_members: symbols["symbolKind"]["valueSet"].is_array(),
+            finds_enum_members: capabilities["workspace"]["symbol"]["symbolKind"]["valueSet"]
+                .is_array(),
         }
     }
 }
@@ -185,12 +199,20 @@ pub enum Kind {
     Signature,
     /// ファイル全体の誤り。位置は使わない。
     Diagnostics,
+    /// 範囲（`None` なら全体）の色分け。位置は使わない。
+    Tokens(Option<Range>),
+    /// 範囲の、コードの間に見せるもの。位置は使わない。
+    Hints(Range),
     /// 候補に説明を足す。位置は使わない。
     Resolve(Value),
     /// 移すファイルの、前と後のパス。位置は使わない。
     WillRename(Vec<(PathBuf, PathBuf)>),
     /// 範囲への直し方の提案。
     Actions(Asked),
+    /// ファイルの宣言。位置は使わない。
+    Outline,
+    /// 名前に合う、プロジェクト全体の宣言。ファイルと位置は使わない。
+    Symbols(String),
 }
 
 impl Kind {
@@ -198,7 +220,11 @@ impl Kind {
     pub fn is_slow(&self) -> bool {
         matches!(
             self,
-            Self::Implementation | Self::References { .. } | Self::Rename(_) | Self::WillRename(_)
+            Self::Implementation
+                | Self::References { .. }
+                | Self::Rename(_)
+                | Self::WillRename(_)
+                | Self::Symbols(_)
         )
     }
 }
@@ -250,6 +276,13 @@ impl Query {
         if let Kind::WillRename(moves) = &self.kind {
             return moved::will_rename(snapshot, client, &read, cancelled, moves);
         }
+        if matches!(self.kind, Kind::Outline) {
+            return Some(Ok(symbols::document(snapshot, &self.path, client).into()));
+        }
+        if let Kind::Symbols(query) = &self.kind {
+            let found = symbols::search(snapshot, client, &read, cancelled, query)?;
+            return Some(Ok(found.into()));
+        }
         let source = snapshot.source(&self.path);
         let text = source
             .as_deref()
@@ -273,6 +306,26 @@ impl Query {
         }
         let arena = LocalArena::new();
         let program = syntax.parse(&arena, text.as_bytes());
+        let within = |range: &Range| {
+            let start = client.encoding.offset(text, range.start);
+            let end = client.encoding.offset(text, range.end);
+            TextRange::at(start, end.saturating_sub(start))
+        };
+        let whole = match &self.kind {
+            Kind::Tokens(range) => {
+                proceed()?;
+                let range = range.as_ref().map(within);
+                Some(tokens::answer(program, index, client, range))
+            }
+            Kind::Hints(range) => {
+                proceed()?;
+                Some(hints::answer(program, index, client, within(range)))
+            }
+            _ => None,
+        };
+        if let Some(answer) = whole {
+            return Some(Ok(answer.into()));
+        }
         let offset = u32::try_from(offset).unwrap_or(u32::MAX);
         let pointed = Pointed::at(program, index, offset);
         proceed()?;
@@ -302,9 +355,13 @@ impl Query {
             Kind::Completion { .. }
             | Kind::Signature
             | Kind::Diagnostics
+            | Kind::Tokens(_)
+            | Kind::Hints(_)
             | Kind::Resolve(_)
             | Kind::WillRename(_)
-            | Kind::Actions(_) => Value::Null,
+            | Kind::Actions(_)
+            | Kind::Outline
+            | Kind::Symbols(_) => Value::Null,
         };
         Some(Ok(value.into()))
     }

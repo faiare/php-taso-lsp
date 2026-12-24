@@ -13,14 +13,15 @@ compact! {
     FileSummary { classes, functions, words, constants, framework }
     Class {
         name, kind, range, parents, interfaces, traits, excluded, aliases, backing, methods,
-        properties, constants, documented, r#abstract, r#final, attribute, framework,
+        properties, constants, documented, r#abstract, r#final, deprecated,
+        attribute, framework,
     }
     ClassDocs { templates, aliases, ancestors, mixins, methods, properties }
     Template { name, bound }
     TraitAlias { r#trait, method, alias, visibility }
     Function {
         name, range, parameters, returned, enforced, documented, private, protected, r#static,
-        r#abstract,
+        r#abstract, deprecated,
     }
     FunctionDocs { templates, returns, declared, asserts }
     Assert { target, when, r#type, exact, negated, equality }
@@ -28,9 +29,10 @@ compact! {
         name, r#type, documented, declared, default, enforced, by_reference, variadic,
     }
     Property {
-        name, range, r#type, declared, enforced, private, protected, r#static, hooked,
+        name, range, r#type, declared, enforced, private, protected, r#static, readonly,
+        deprecated, hooked,
     }
-    Constant { name, range, r#type, private, protected, value, conditional }
+    Constant { name, range, r#type, private, protected, deprecated, value, conditional }
 }
 
 already_compact!(

@@ -404,6 +404,27 @@ fn check_use(method: &str, params: &Value, result: &Value, capabilities: &Value)
             let edit = at_path(capabilities, "workspace.workspaceEdit");
             list(result).try_for_each(|action| check_action(action, params, document, edit))
         }
+        "textDocument/semanticTokens/full" | "textDocument/semanticTokens/range" => {
+            check_tokens(result, &document["semanticTokens"])
+        }
+        "textDocument/inlayHint" => {
+            let asked = &params["range"];
+            let mut hints = list(result);
+            hints.try_for_each(|hint| check_hint(hint, asked))
+        }
+        "textDocument/documentSymbol" => check_symbols(result, &document["documentSymbol"]),
+        "workspace/symbol" => {
+            let support = at_path(capabilities, "workspace.symbol");
+            let resolves = at_path(support, "resolveSupport.properties");
+            list(result).try_for_each(|symbol| {
+                ensure(
+                    symbol["location"].get("range").is_some()
+                        || includes(resolves, &json!("location.range")),
+                    "範囲のない location を受け取れない",
+                )?;
+                check_symbol(symbol, support)
+            })
+        }
         "textDocument/rename" | "workspace/willRenameFiles" => {
             check_edit(result, at_path(capabilities, "workspace.workspaceEdit"))
         }
@@ -440,7 +461,73 @@ fn check_announced(announced: &Value, capabilities: &Value) -> Checked {
         announced["workspace"].get("workspaceFolders").is_none()
             || at_path(capabilities, "workspace.workspaceFolders") == true,
         "作業フォルダーを扱わない相手に、足し引きを知らせるように頼んだ",
+    )?;
+    check_legend(
+        &announced["semanticTokensProvider"],
+        &capabilities["textDocument"]["semanticTokens"],
     )
+}
+
+/// 凡例と要求は、相手の宣言したものだけ。
+fn check_legend(provider: &Value, declared: &Value) -> Checked {
+    if provider.is_null() {
+        return Ok(());
+    }
+    for name in ["tokenTypes", "tokenModifiers"] {
+        ensure(
+            list(&provider["legend"][name]).all(|used| includes(&declared[name], used)),
+            &format!("相手の知らない {name}"),
+        )?;
+    }
+    ensure(
+        includes(&declared["formats"], &json!("relative")),
+        "relative を受け取れない",
+    )?;
+    for name in ["full", "range"] {
+        ensure(
+            !is_supported(provider, name) || is_supported(&declared["requests"], name),
+            &format!("相手は {name} を尋ねない"),
+        )?;
+    }
+    Ok(())
+}
+
+/// 番号は凡例の中に収まり（凡例は、相手の宣言より多くならない）、名前は重ならない。
+fn check_tokens(result: &Value, declared: &Value) -> Checked {
+    let data: Vec<u64> = list(&result["data"]).filter_map(Value::as_u64).collect();
+    ensure(data.len().is_multiple_of(5), "5 つずつでない")?;
+    let kinds = list(&declared["tokenTypes"]).count() as u64;
+    let modifiers = list(&declared["tokenModifiers"]).count();
+    let mut before = None;
+    for token in data.chunks(5) {
+        let [line, start, length, kind, bits] = *token else {
+            unreachable!();
+        };
+        ensure(length > 0, "長さのない名前")?;
+        ensure(kind < kinds, "凡例にない種類")?;
+        ensure(modifiers >= 64 || bits >> modifiers == 0, "凡例にない修飾")?;
+        ensure(
+            line > 0
+                || declared["overlappingTokenSupport"] == true
+                || before.is_none_or(|length| length <= start),
+            "名前が重なっている",
+        )?;
+        before = Some(length);
+    }
+    Ok(())
+}
+
+fn check_hint(hint: &Value, asked: &Value) -> Checked {
+    let at = position(&hint["position"]);
+    ensure(
+        position(&asked["start"]) <= at && at <= position(&asked["end"]),
+        "尋ねた範囲の外",
+    )?;
+    let is_empty = match &hint["label"] {
+        Value::String(label) => label.is_empty(),
+        parts => list(parts).any(|part| part["value"] == ""),
+    };
+    ensure(!is_empty, "label が空")
 }
 
 /// `file:` でない文書は、相手の開いたもの（`opened`）を、書かれたままの URI でだけ指せる。ファイルの操作は、
@@ -578,6 +665,44 @@ fn check_signatures(help: &Value, support: &Value) -> Checked {
             check_markup(&parameter["documentation"], &support["documentationFormat"])
         })
     })
+}
+
+fn check_symbols(symbols: &Value, support: &Value) -> Checked {
+    // `DocumentSymbol` だけが持つ項目。
+    let is_nested = |symbol: &Value| symbol.get("selectionRange").is_some();
+    ensure(
+        support["hierarchicalDocumentSymbolSupport"] == true || !list(symbols).any(is_nested),
+        "DocumentSymbol を受け取れない",
+    )?;
+    list(symbols).try_for_each(|symbol| {
+        check_symbol(symbol, support)?;
+        if is_nested(symbol) {
+            let (whole, name) = (&symbol["range"], &symbol["selectionRange"]);
+            ensure(
+                position(&whole["start"]) <= position(&name["start"])
+                    && position(&name["end"]) <= position(&whole["end"]),
+                "selectionRange が range の外にある",
+            )?;
+        }
+        check_symbols(&symbol["children"], support)
+    })
+}
+
+fn check_symbol(symbol: &Value, support: &Value) -> Checked {
+    let kinds = &support["symbolKind"]["valueSet"];
+    // `valueSet` のない相手は、`File` から `Array` までしか知らない。
+    ensure(
+        kinds.is_array() || symbol["kind"].as_u64().is_some_and(|kind| kind <= 18),
+        "相手の知らない kind",
+    )?;
+    ensure(
+        symbol.get("tags").is_none() || is_supported(support, "tagSupport"),
+        "tags を受け取れない",
+    )?;
+    ensure(
+        !symbol["name"].as_str().unwrap().trim().is_empty(),
+        "名前が空",
+    )
 }
 
 fn check_diagnostic(diagnostic: &Value, document: &Value) -> Checked {

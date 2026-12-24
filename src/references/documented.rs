@@ -29,6 +29,8 @@ pub(crate) struct Documented {
 pub(crate) enum Named {
     /// 完全な名前。
     Class(String),
+    /// `@template` の型引数。
+    TypeParameter,
     Member {
         /// 完全な名前。
         class: String,
@@ -64,7 +66,7 @@ impl Documented {
                 });
                 found.next().filter(|_| found.next().is_none())
             }
-            Named::Call { .. } => None,
+            Named::TypeParameter | Named::Call { .. } => None,
         }
     }
 }
@@ -158,17 +160,17 @@ impl Contexts<'_> {
             range.start = TextRange::of(docblock).start;
             let text = String::from_utf8_lossy(docblock.value);
             for tag in tags(&text) {
-                if let TagKind::Template {
-                    name: Some(name), ..
-                }
-                | TagKind::TypeAlias {
-                    name: Some(name), ..
-                }
-                | TagKind::ImportType {
-                    name: Some(name), ..
-                } = tag.kind
-                {
-                    local.push((name.into(), Type::Missing));
+                match tag.kind {
+                    TagKind::Template {
+                        name: Some(name), ..
+                    } => local.push((name.into(), Type::Template(name.into()))),
+                    TagKind::TypeAlias {
+                        name: Some(name), ..
+                    }
+                    | TagKind::ImportType {
+                        name: Some(name), ..
+                    } => local.push((name.into(), Type::Missing)),
+                    _ => {}
                 }
             }
         }
@@ -228,9 +230,14 @@ impl Reader<'_, '_> {
             | TagKind::Extends(r#type)
             | TagKind::Use(r#type)
             | TagKind::Throws(r#type)
-            | TagKind::Template { bound: r#type, .. }
             | TagKind::TypeAlias { r#type, .. }
             | TagKind::Assert { r#type, .. } => self.optional(r#type.as_ref()),
+            TagKind::Template { name, bound } => {
+                if let Some(name) = name {
+                    self.add(name, Named::TypeParameter, true);
+                }
+                self.optional(bound.as_ref());
+            }
             TagKind::Implements(types) => types.iter().for_each(|r#type| self.r#type(r#type)),
             TagKind::Property { r#type, name } => {
                 self.optional(r#type.as_ref());
@@ -352,10 +359,14 @@ impl Reader<'_, '_> {
         }
     }
 
-    /// クラスの名前。`self` などのキーワードと、型引数は除く。
+    /// クラスか型引数の名前。`self` などのキーワードは除く。
     fn class(&mut self, name: &str, is_certain: bool) {
-        if let Type::Class { name: full, .. } = self.named(name) {
-            self.add(name, Named::Class(full.to_string()), is_certain);
+        match self.named(name) {
+            Type::Class { name: full, .. } => {
+                self.add(name, Named::Class(full.to_string()), is_certain);
+            }
+            Type::Template(_) => self.add(name, Named::TypeParameter, is_certain),
+            _ => {}
         }
     }
 

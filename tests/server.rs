@@ -14,6 +14,7 @@ use php_taso_lsp::infer::{Observer, Symbol, analyze};
 use php_taso_lsp::parse::{TextRange, parse};
 use php_taso_lsp::project::{index_directory, php_files};
 use php_taso_lsp::references::{Location, Project, find};
+use php_taso_lsp::symbols::search::select;
 use serde_json::{Value, json};
 
 use annotations::{SAMPLES, annotations};
@@ -56,6 +57,8 @@ fn only_what_is_used_is_announced() {
                 "textDocumentSync": {"openClose": true, "change": 2},
                 "definitionProvider": true,
                 "documentHighlightProvider": true,
+                "documentSymbolProvider": true,
+                "workspaceSymbolProvider": true,
                 "hoverProvider": true,
                 "implementationProvider": true,
                 "completionProvider": {
@@ -67,6 +70,7 @@ fn only_what_is_used_is_announced() {
                     "interFileDependencies": true,
                     "workspaceDiagnostics": false,
                 },
+                "inlayHintProvider": true,
                 "referencesProvider": true,
                 "renameProvider": true,
                 "workspace": {"fileOperations": {"willRename": {"filters": [
@@ -2548,6 +2552,194 @@ fn names_are_not_reported_without_the_dependencies() {
 
 const REFRESH: &str = "workspace/diagnostic/refresh";
 
+/// 色分けと、コードの間に見せるものも、診断と同じときに尋ね直してもらう。
+#[test]
+fn only_the_features_a_client_refreshes_are_asked_again() {
+    for (feature, method) in [
+        ("semanticTokens", "workspace/semanticTokens/refresh"),
+        ("inlayHint", "workspace/inlayHint/refresh"),
+    ] {
+        let root = project(&format!("refreshed_{feature}"), &[("a.php", "<?php\n")]);
+        let path = root.join("a.php");
+        let mut client = Client::open(
+            &root,
+            &json!({"workspace": {feature: {"refreshSupport": true}}}),
+        );
+        for text in ["<?php\nclass A {}\n", "<?php\nclass B {}\n"] {
+            // 初めは、索引ができたとき。
+            client.diagnostics(&path);
+            let asked = std::mem::take(&mut client.others);
+            let [message] = &asked[..] else {
+                panic!("{asked:?}");
+            };
+            assert_eq!(message["method"], method);
+            assert!(message.get("params").is_none(), "{message}");
+            client.accept(&message["id"]);
+            write_file(&path, text);
+            client.file_changed(&path, 2);
+        }
+    }
+}
+
+/// 相手の知っている種類と修飾だけの宣言。
+fn tokens_capabilities(encoding: &str) -> Value {
+    json!({
+        "general": {"positionEncodings": [encoding]},
+        "textDocument": {"semanticTokens": {
+            "requests": {"full": {"delta": true}, "range": true},
+            "tokenTypes": ["keyword", "variable", "class", "function"],
+            "tokenModifiers": ["defaultLibrary", "declaration"],
+            "formats": ["relative"],
+        }},
+    })
+}
+
+#[test]
+fn tokens_use_the_legend_of_the_client() {
+    let text = "<?php\n/* 😀 */ $a = '😀'; strlen($a);\nclass 店 { public $b; }\nnew 店;\n";
+    let root = project("tokens", &[("a.php", text)]);
+    let path = root.join("a.php");
+    // 絵文字は UTF-16 で 2、UTF-8 で 4。`店` は 1 と 3。
+    for (encoding, first, call, name) in [("utf-16", 9, 13, 1), ("utf-8", 11, 15, 3)] {
+        let mut client = Client::start();
+        let result = client.initialize(&root, &tokens_capabilities(encoding));
+        // 凡例は、こちらの順で、相手の知っているものだけ。
+        assert_eq!(
+            result["capabilities"]["semanticTokensProvider"],
+            json!({
+                "legend": {
+                    "tokenTypes": ["class", "function", "variable"],
+                    "tokenModifiers": ["declaration", "defaultLibrary"],
+                },
+                "range": true,
+                "full": true,
+            })
+        );
+        client.notify("initialized", &json!({}));
+        let document = json!({"uri": uri(&path)});
+        let full = client.request(
+            "textDocument/semanticTokens/full",
+            &json!({"textDocument": document}),
+        );
+        #[rustfmt::skip]
+        let expected = json!([
+            1, first, 2, 2, 1,
+            0, call - 2, 6, 1, 2,
+            0, 7, 2, 2, 0,
+            1, 6, name, 0, 1,
+            1, 4, name, 0, 0,
+        ]);
+        assert_eq!(full, json!({"data": expected}), "{encoding}");
+
+        // 範囲に少しでも入るもの。最初の行は、ファイルの始まりから数える。
+        let range = json!({
+            "start": {"line": 2, "character": 6},
+            "end": {"line": 3, "character": 0},
+        });
+        let part = client.request(
+            "textDocument/semanticTokens/range",
+            &json!({"textDocument": document, "range": range}),
+        );
+        assert_eq!(part, json!({"data": [2, 6, name, 0, 1]}), "{encoding}");
+    }
+}
+
+/// 全体の色分けは、途中で編集されたら、いまの内容で答える。範囲を尋ねるものは、前の内容の位置なので断る。
+#[test]
+fn whole_tokens_asked_before_an_edit_are_those_of_the_edited_text() {
+    let root = laravel();
+    let path = root.join("app/Edited.php");
+    let mut client = Client::open(&root, &tokens_capabilities("utf-16"));
+    let document = json!({"uri": uri(&path)});
+    let range = json!({
+        "start": {"line": 0, "character": 0},
+        "end": {"line": 9, "character": 0},
+    });
+    let ranged = json!({"textDocument": document, "range": range});
+    // 索引ができるまでの間に、続けて送る。
+    client.did_open(&path, "<?php\n$a;\n");
+    let full = client.send(
+        "textDocument/semanticTokens/full",
+        &json!({"textDocument": document}),
+    );
+    let part = client.send("textDocument/semanticTokens/range", &ranged);
+    let hints = client.send("textDocument/inlayHint", &ranged);
+    client.did_change(&path, &json!([{"text": "<?php\n\n\n$abc;\n"}]));
+
+    let answer = client.response(full);
+    assert_eq!(answer["result"]["data"], json!([3, 0, 4, 2, 0]), "{answer}");
+    for asked in [part, hints] {
+        assert_eq!(client.response(asked)["error"]["code"], CONTENT_MODIFIED);
+    }
+}
+
+/// 使えるものを宣言していない相手には、色分けを知らせず、尋ねられても断る。
+#[test]
+fn tokens_are_not_offered_to_clients_that_cannot_use_them() {
+    let root = project("no_tokens", &[("a.php", "<?php\n")]);
+    for (name, value) in [
+        ("formats", json!([])),
+        ("tokenTypes", json!(["keyword"])),
+        ("requests", json!({"full": false})),
+    ] {
+        let mut capabilities = tokens_capabilities("utf-16");
+        capabilities["textDocument"]["semanticTokens"][name] = value;
+        let mut client = Client::start();
+        let result = client.initialize(&root, &capabilities);
+        let announced = &result["capabilities"]["semanticTokensProvider"];
+        assert!(announced.is_null(), "{name}: {announced}");
+        client.notify("initialized", &json!({}));
+        let params = json!({"textDocument": {"uri": uri(&root.join("a.php"))}});
+        let asked = client.send("textDocument/semanticTokens/full", &params);
+        assert_eq!(client.response(asked)["error"]["code"], -32601, "{name}");
+    }
+}
+
+#[test]
+fn hints_are_placed_in_the_asked_range() {
+    let text = "<?php\n/* 😀 */ str_replace('a', '😀', $s);\n\
+        function f() { return [[new DateTimeImmutable, new DateTime, 1, 'a', null]]; }\n\
+        str_replace('a', 'b', $s);\n";
+    let root = project("hints", &[("a.php", text)]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    let hints = client.request(
+        "textDocument/inlayHint",
+        &json!({
+            "textDocument": {"uri": uri(&path)},
+            "range": {
+                "start": {"line": 1, "character": 0},
+                "end": {"line": 3, "character": 0},
+            },
+        }),
+    );
+    let name = |column: u32, label: &str| {
+        json!({
+            "position": {"line": 1, "character": column},
+            "label": label,
+            "kind": 2,
+            "paddingRight": true,
+        })
+    };
+    let hints = hints.as_array().unwrap();
+    assert_eq!(
+        hints[..3],
+        [
+            name(21, "search:"),
+            name(26, "replace:"),
+            name(32, "subject:")
+        ]
+    );
+    let [returned] = &hints[3..] else {
+        panic!("{hints:?}");
+    };
+    assert_eq!(returned["position"], json!({"line": 2, "character": 12}));
+    assert_eq!(returned["kind"], 1);
+    let (label, whole) = (&returned["label"], &returned["tooltip"]);
+    assert!(label.as_str().unwrap().ends_with('…'), "{label}");
+    assert!(whole.as_str().unwrap().contains("DateTime|"), "{whole}");
+}
+
 impl Client {
     /// 索引の変更が済むまで待ち、それまでに届いた、診断を尋ね直す頼みの番号をすべて取り出す。
     fn refreshes(&mut self, path: &Path) -> Vec<Value> {
@@ -2630,7 +2822,7 @@ fn clients_that_do_not_refresh_are_not_asked() {
         let mut client = Client::open(&root, &json!({"workspace": workspace}));
         assert!(client.refreshes(&path).is_empty(), "{name}");
         // 頼んでいないことへの応答。
-        client.accept(&json!("php-taso-lsp/refreshing"));
+        client.accept(&json!(format!("php-taso-lsp/{REFRESH}")));
         write_file(&path, "<?php\nclass A {}\n");
         client.file_changed(&path, 2);
         assert!(client.refreshes(&path).is_empty(), "{name}");
@@ -2977,4 +3169,221 @@ fn code_actions_follow_the_client() {
     let (client, announced) = open(json!({}), json!({}));
     assert_eq!(announced, Value::Null);
     client.finish();
+}
+
+/// 種類と範囲を付けた、宣言の名前。
+fn symbol_lines(symbols: &Value, depth: usize, lines: &mut Vec<String>) {
+    for symbol in symbols.as_array().into_iter().flatten() {
+        let written = |range: &Value| {
+            let at = |end: &str| format!("{}:{}", range[end]["line"], range[end]["character"]);
+            format!("{}-{}", at("start"), at("end"))
+        };
+        let name = symbol["name"].as_str().unwrap();
+        let place = match symbol.get("location") {
+            Some(location) => {
+                let container = symbol["containerName"].as_str().unwrap_or("-");
+                format!("{} in {container}", written(&location["range"]))
+            }
+            None => {
+                let range = written(&symbol["range"]);
+                format!("{range} name {}", written(&symbol["selectionRange"]))
+            }
+        };
+        let indent = "  ".repeat(depth);
+        lines.push(format!("{indent}{name} {} {place}", symbol["kind"]));
+        symbol_lines(&symbol["children"], depth + 1, lines);
+    }
+}
+
+const OUTLINED: &str = "<?php
+namespace App;
+/** あ😀 */ enum Suit { case Hearts; }
+class Post {
+    function __construct(private $id) {}
+}
+";
+
+#[test]
+fn outlines_are_nested_only_for_clients_that_accept_it() {
+    let root = project("outline", &[]);
+    let path = root.join("a.php");
+    let params = json!({"textDocument": {"uri": uri(&path)}});
+    let outline = |support: Value| {
+        let mut client = Client::open(&root, &json!({"textDocument": {"documentSymbol": support}}));
+        client.did_open(&path, OUTLINED);
+        let mut lines = Vec::new();
+        let symbols = client.request("textDocument/documentSymbol", &params);
+        symbol_lines(&symbols, 0, &mut lines);
+        lines
+    };
+    assert_eq!(
+        outline(json!({
+            "hierarchicalDocumentSymbolSupport": true, "symbolKind": {"valueSet": [1, 22]},
+        })),
+        [
+            "App 3 1:0-5:1 name 1:10-1:13",
+            "  Suit 10 2:0-2:37 name 2:16-2:20",
+            "    Hearts 22 2:23-2:35 name 2:28-2:34",
+            "  Post 5 3:0-5:1 name 3:6-3:10",
+            "    __construct 9 4:4-4:40 name 4:13-4:24",
+            "    $id 7 4:25-4:36 name 4:33-4:36",
+        ]
+    );
+    assert_eq!(
+        outline(json!({})),
+        [
+            "App 3 1:0-5:1 in -",
+            "Suit 10 2:0-2:37 in App",
+            "Hearts 14 2:23-2:35 in Suit",
+            "Post 5 3:0-5:1 in App",
+            "__construct 9 4:4-4:40 in Post",
+            "$id 7 4:25-4:36 in Post",
+        ]
+    );
+}
+
+#[test]
+fn outlines_follow_edits_and_need_no_open_file() {
+    let root = project("outline_edited", &[("closed.php", "<?php class Closed {}")]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    let document = |path: &Path| json!({"textDocument": {"uri": uri(path)}});
+    let method = "textDocument/documentSymbol";
+
+    // 尋ねた後の編集では断らず、新しい内容で答える。
+    client.did_open(&path, "<?php class Before {}");
+    let asked = client.send(method, &document(&path));
+    client.did_change(&path, &json!([{"text": "<?php class After {}"}]));
+    let found = client.response(asked);
+    let name = &found["result"][0]["name"];
+    // 編集が届く前に、答え終わっていることもある。
+    assert!(name == "After" || name == "Before", "{found}");
+    let found = client.request(method, &document(&path));
+    assert_eq!(found[0]["name"], "After");
+
+    let found = client.request(method, &document(&root.join("closed.php")));
+    assert_eq!(found[0]["name"], "Closed");
+    assert_eq!(
+        client.request(method, &document(&root.join("none.php"))),
+        json!([])
+    );
+    let blade = root.join("resources/views/a.blade.php");
+    client.did_open(&blade, "<p>@if($a) {{ $a }} @endif</p>");
+    assert_eq!(client.request(method, &document(&blade)), json!([]));
+    let unsaved = json!({"textDocument": {"uri": "untitled:a"}});
+    assert_eq!(client.request(method, &unsaved), Value::Null);
+}
+
+#[test]
+fn large_and_deep_outlines_are_answered() {
+    let root = project("outline_large", &[]);
+    let path = root.join("a.php");
+    let nests = json!({"textDocument": {
+        "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
+    }});
+    let mut client = Client::open(&root, &nests);
+    let params = json!({"textDocument": {"uri": uri(&path)}});
+    // 1 行に並んでも、位置を数え直さない。
+    client.did_open(
+        &path,
+        &format!("<?php {}", "function あ() {} ".repeat(50_000)),
+    );
+    let found = client.request("textDocument/documentSymbol", &params);
+    assert_eq!(found.as_array().unwrap().len(), 50_000);
+    assert_eq!(
+        found[49_999]["range"]["end"]["character"],
+        6 + 50_000 * 16 - 1
+    );
+
+    client.did_change(
+        &path,
+        &json!([{"text": format!("<?php {}", "function a() { ".repeat(10_000))}]),
+    );
+    let found = client.send("textDocument/documentSymbol", &params);
+    // 相手の側で読める深さとは限らないので、サーバーが続いていることだけを確かめる。
+    client.did_change(&path, &json!([{"text": "<?php class A {}"}]));
+    client.response(found);
+}
+
+#[test]
+fn symbols_are_found_in_the_whole_project() {
+    let root = project(
+        "symbols",
+        &[
+            (
+                "src/Post.php",
+                "<?php\nnamespace App;\nclass Post { public $postId; }\n",
+            ),
+            (
+                "src/Moved.php",
+                "<?php\nclass PostMoved {}\nclass PostGone {}\n",
+            ),
+            (
+                "vendor/a/Post.php",
+                "<?php\nnamespace Lib;\nclass Post {}\n",
+            ),
+        ],
+    );
+    let mut client = Client::open(&root, &json!({}));
+    let search = |client: &mut Client, query: &str| {
+        let found = client.request("workspace/symbol", &json!({"query": query}));
+        let mut lines = Vec::new();
+        symbol_lines(&found, 0, &mut lines);
+        lines
+    };
+    assert_eq!(
+        search(&mut client, "post"),
+        [
+            "$postId 7 2:20-2:27 in App\\Post",
+            "Post 5 2:6-2:10 in App",
+            "PostGone 5 2:6-2:14 in -",
+            "PostMoved 5 1:6-1:15 in -",
+            "Post 5 2:6-2:10 in Lib",
+        ]
+    );
+    // PHP の標準の宣言は含まない。
+    assert_eq!(search(&mut client, "ArrayObject"), [""; 0]);
+
+    // 知らされていないディスクの変更でも、いまの位置を答え、もうないものは答えない。
+    write_file(
+        &root.join("src/Moved.php"),
+        "<?php\n\n\n/* あ */ class PostMoved {}\n",
+    );
+    assert_eq!(
+        search(&mut client, "postmoved"),
+        ["PostMoved 5 3:14-3:23 in -"]
+    );
+    assert_eq!(search(&mut client, "postgone"), [""; 0]);
+
+    // 開いたファイルでは、編集中の内容。
+    client.did_open(&root.join("src/Post.php"), "<?php\n\nclass Entry {}\n");
+    assert_eq!(search(&mut client, "entry"), ["Entry 5 2:6-2:11 in -"]);
+    assert_eq!(search(&mut client, "postid"), [""; 0]);
+}
+
+#[test]
+fn symbol_searches_can_be_cancelled() {
+    let mut client = Client::open(&laravel(), &json!({}));
+    // 索引ができるのを待っている間に取り消す。
+    let asked = client.send("workspace/symbol", &json!({"query": "a"}));
+    client.notify("$/cancelRequest", &json!({"id": asked}));
+    assert_eq!(client.response(asked)["error"]["code"], REQUEST_CANCELLED);
+    let found = client.request("workspace/symbol", &json!({"query": "a"}));
+    let files = found.as_array().unwrap().iter();
+    let is_outside = files.map(|symbol| {
+        let uri = symbol["location"]["uri"].as_str().unwrap();
+        uri.contains("/vendor/")
+    });
+    let is_outside: Vec<bool> = is_outside.collect();
+    assert!(is_outside.is_sorted());
+    // 選んだものは、どれもいまの内容にある。
+    let index = index_directory(&laravel()).unwrap();
+    let project = Project {
+        index: &index,
+        folders: &Folders::new([laravel()]),
+        read: &|_| None,
+        cancelled: &AtomicBool::new(false),
+    };
+    assert_eq!(is_outside.len(), select(&project, "a").unwrap().len());
+    assert_eq!(is_outside.iter().filter(|outside| **outside).count(), 100);
 }

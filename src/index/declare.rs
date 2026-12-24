@@ -127,6 +127,13 @@ impl Docblock<'_> {
         });
         known(found.as_ref(), scope)
     }
+
+    /// `@deprecated` があるか。
+    fn deprecates(&self) -> bool {
+        // ほとんどの docblock にはないので、タグを読む手間を省く。
+        self.text.contains("deprecated")
+            && tags(&self.text).any(|tag| tag.kind == TagKind::Deprecated)
+    }
 }
 
 impl<'a> Collector<'a> {
@@ -163,18 +170,25 @@ impl<'a> Collector<'a> {
                 return;
             }
             Statement::Constant(constant) => {
+                let docblock = self.docblock(constant);
+                let deprecated = is_deprecated(docblock.as_ref(), &constant.attribute_lists, names);
                 for item in &constant.items {
                     let name = names.qualify(&text(item.name.value));
-                    let constant =
-                        self.constant(name, TextRange::of(&item.name), item.value, names);
+                    let constant = Constant {
+                        deprecated,
+                        ..self.constant(name, TextRange::of(&item.name), item.value, names)
+                    };
                     self.summary.constants.push(constant);
                 }
                 return;
             }
             Statement::Expression(statement) => {
-                if let Expression::Call(Call::Function(call)) = statement.expression {
-                    let constant = self.define(call, names);
-                    self.summary.constants.extend(constant);
+                if let Expression::Call(Call::Function(call)) = statement.expression
+                    && let Some(mut constant) = self.define(call, names)
+                {
+                    let docblock = self.docblock(statement);
+                    constant.deprecated = docblock.is_some_and(|d| d.deprecates());
+                    self.summary.constants.push(constant);
                 }
                 return;
             }
@@ -193,6 +207,7 @@ impl<'a> Collector<'a> {
                     names,
                     &[],
                 );
+                declared.deprecated |= has_deprecated(&function.attribute_lists, names);
                 declared.name = names.qualify(&declared.name).into();
                 self.summary.functions.push(declared);
                 return;
@@ -210,6 +225,9 @@ impl<'a> Collector<'a> {
                 class.r#abstract = syntax.modifiers.iter().any(Modifier::is_abstract);
                 class.r#final = syntax.modifiers.iter().any(Modifier::is_final);
                 class.attribute = attribute_targets(&syntax.attribute_lists, names);
+                if syntax.modifiers.iter().any(Modifier::is_readonly) {
+                    class.properties.iter_mut().for_each(|p| p.readonly = true);
+                }
                 class.parents = resolve(syntax.extends.iter().flat_map(|e| e.types.iter()), names);
                 class.interfaces =
                     resolve(syntax.implements.iter().flat_map(|i| i.types.iter()), names);
@@ -236,6 +254,14 @@ impl<'a> Collector<'a> {
             Statement::Class(syntax) => syntax.attribute_lists.as_slice(),
             _ => &[],
         };
+        let marks = match statement {
+            Statement::Class(syntax) => &syntax.attribute_lists,
+            Statement::Interface(syntax) => &syntax.attribute_lists,
+            Statement::Trait(syntax) => &syntax.attribute_lists,
+            Statement::Enum(syntax) => &syntax.attribute_lists,
+            _ => return,
+        };
+        class.deprecated = is_deprecated(docblock.as_ref(), marks, names);
         let members = members.as_slice();
         class.framework = facts::of_class(&class.name, &class.parents, attributes, members, names);
         self.summary.classes.push(class);
@@ -284,25 +310,14 @@ impl<'a> Collector<'a> {
             conditional: false,
             private: false,
             protected: false,
+            deprecated: false,
         }
     }
 
     /// `define('NAME', 値)` の定数。
     fn define(&self, call: &FunctionCall, names: &Arc<NameScope>) -> Option<Constant> {
-        let Expression::Identifier(function) = call.function else {
-            return None;
-        };
-        if !written(function).eq_ignore_ascii_case("define") {
-            return None;
-        }
-        let mut arguments = call.argument_list.arguments.iter().map(Argument::value);
-        let (name, value) = (arguments.next()?, arguments.next()?);
-        let Expression::Literal(Literal::String(literal)) = name else {
-            return None;
-        };
-        let defined = text(literal.value?);
-        let defined = defined.strip_prefix('\\').unwrap_or(&defined).to_owned();
-        Some(self.constant(defined, TextRange::of(name), value, names))
+        let (name, range, value) = defined(call)?;
+        Some(self.constant(name, range, value, names))
     }
 
     /// 関数かメソッド。`local` は、外側のクラスの docblock で通じる名前。
@@ -326,6 +341,7 @@ impl<'a> Collector<'a> {
             protected: false,
             r#static: false,
             r#abstract: false,
+            deprecated: false,
         };
         let hinted = checked(&function);
         enforce(&mut function, &hinted);
@@ -348,6 +364,7 @@ impl<'a> Collector<'a> {
         let mut has_return = false;
         for tag in by_priority(&docblock.text) {
             match tag.kind {
+                TagKind::Deprecated => function.deprecated = true,
                 TagKind::Return(r#type) if !has_return => {
                     has_return = true;
                     let documented = known(r#type.as_ref(), scope);
@@ -435,6 +452,7 @@ impl<'a> Collector<'a> {
             documented: None,
             r#abstract: false,
             r#final: false,
+            deprecated: false,
             attribute: None,
             framework: None,
         };
@@ -458,6 +476,8 @@ impl<'a> Collector<'a> {
                 ClassLikeMember::Constant(constant) => {
                     let declared = declared_type(constant.hint.as_ref(), names);
                     let docblock = self.docblock(constant);
+                    let deprecated =
+                        is_deprecated(docblock.as_ref(), &constant.attribute_lists, names);
                     class.constants.extend(constant.items.iter().map(|item| {
                         Constant {
                             // 値はクラスごとに 1 つなので、型引数では決まらない。
@@ -466,6 +486,7 @@ impl<'a> Collector<'a> {
                                 .replaced(&|_| Some(Type::Missing)),
                             private: constant.modifiers.iter().any(Modifier::is_private),
                             protected: constant.modifiers.iter().any(Modifier::is_protected),
+                            deprecated,
                             ..self.constant(
                                 text(item.name.value),
                                 TextRange::of(&item.name),
@@ -476,6 +497,8 @@ impl<'a> Collector<'a> {
                     }));
                 }
                 ClassLikeMember::EnumCase(case) => {
+                    let docblock = self.docblock(case);
+                    let deprecated = is_deprecated(docblock.as_ref(), &case.attribute_lists, names);
                     let name = match &case.item {
                         EnumCaseItem::Unit(item) => &item.name,
                         EnumCaseItem::Backed(item) => &item.name,
@@ -492,17 +515,20 @@ impl<'a> Collector<'a> {
                         conditional: false,
                         private: false,
                         protected: false,
+                        deprecated,
                     });
                 }
                 ClassLikeMember::Property(property) => {
-                    let (modifiers, hint, items, hooked) = match property {
+                    let (attributes, modifiers, hint, items, hooked) = match property {
                         PropertySyntax::Plain(property) => (
+                            &property.attribute_lists,
                             &property.modifiers,
                             &property.hint,
                             property.items.as_slice(),
                             false,
                         ),
                         PropertySyntax::Hooked(property) => (
+                            &property.attribute_lists,
                             &property.modifiers,
                             &property.hint,
                             std::slice::from_ref(&property.item),
@@ -512,8 +538,10 @@ impl<'a> Collector<'a> {
                     let private = modifiers.iter().any(Modifier::is_private);
                     let protected = modifiers.iter().any(Modifier::is_protected);
                     let r#static = modifiers.iter().any(Modifier::is_static);
+                    let readonly = modifiers.iter().any(Modifier::is_readonly);
                     let declared = declared_type(hint.as_ref(), names);
                     let docblock = self.docblock(property);
+                    let deprecated = is_deprecated(docblock.as_ref(), attributes, names);
                     class.properties.extend(items.iter().map(|item| {
                         let variable = match item {
                             PropertyItem::Abstract(item) => &item.variable,
@@ -533,6 +561,8 @@ impl<'a> Collector<'a> {
                             private,
                             protected,
                             r#static,
+                            readonly,
+                            deprecated,
                         };
                         property.enforced = is_same(property.checked(), hinted.as_ref());
                         property
@@ -551,6 +581,7 @@ impl<'a> Collector<'a> {
                     function.protected = method.modifiers.iter().any(Modifier::is_protected);
                     function.r#static = method.modifiers.iter().any(Modifier::is_static);
                     function.r#abstract = matches!(method.body, MethodBody::Abstract(_));
+                    function.deprecated |= has_deprecated(&method.attribute_lists, names);
                     self.promoted(method, &function, scope, &mut class.properties);
                     class.methods.push(function);
                 }
@@ -599,11 +630,33 @@ impl<'a> Collector<'a> {
                 private: parameter.modifiers.iter().any(Modifier::is_private),
                 protected: parameter.modifiers.iter().any(Modifier::is_protected),
                 r#static: false,
+                readonly: parameter.modifiers.iter().any(Modifier::is_readonly),
+                deprecated: docblock.is_some_and(|docblock| docblock.deprecates()),
             };
             property.enforced = is_same(property.checked(), declared.checked().as_ref());
             properties.push(property);
         }
     }
+}
+
+/// `define('NAME', 値)` の、定数の完全な名前・文字列の範囲（引用符を含む）・値。
+pub(crate) fn defined<'a>(
+    call: &FunctionCall<'a>,
+) -> Option<(String, TextRange, &'a Expression<'a>)> {
+    let Expression::Identifier(function) = call.function else {
+        return None;
+    };
+    if !written(function).eq_ignore_ascii_case("define") {
+        return None;
+    }
+    let mut arguments = call.argument_list.arguments.iter().map(Argument::value);
+    let (name, value) = (arguments.next()?, arguments.next()?);
+    let Expression::Literal(Literal::String(literal)) = name else {
+        return None;
+    };
+    let defined = text(literal.value?);
+    let defined = defined.strip_prefix('\\').unwrap_or(&defined).to_owned();
+    Some((defined, TextRange::of(name), value))
 }
 
 fn visibility(modifier: &Modifier) -> Option<Visibility> {
@@ -613,6 +666,26 @@ fn visibility(modifier: &Modifier) -> Option<Visibility> {
         Modifier::Private(_) => Some(Visibility::Private),
         _ => None,
     }
+}
+
+fn is_deprecated(
+    docblock: Option<&Docblock>,
+    attributes: &Sequence<AttributeList>,
+    names: &NameScope,
+) -> bool {
+    docblock.is_some_and(Docblock::deprecates) || has_deprecated(attributes, names)
+}
+
+/// PHP の `#[Deprecated]` か、PhpStorm の同じ名前の属性が付いているか。
+fn has_deprecated(attributes: &Sequence<AttributeList>, names: &NameScope) -> bool {
+    let mut attributes = attributes.iter().flat_map(|list| &list.attributes);
+    attributes.any(|attribute| {
+        let last = attribute.name.last_segment();
+        last.eq_ignore_ascii_case(b"Deprecated")
+            && ["Deprecated", "JetBrains\\PhpStorm\\Deprecated"]
+                .iter()
+                .any(|name| names.class(&attribute.name).eq_ignore_ascii_case(name))
+    })
 }
 
 /// `#[Attribute(...)]` の、付けられる相手。書かれていないか、読めない式なら、すべて。
@@ -925,6 +998,7 @@ fn class_docs(docblock: &Docblock, names: &NameScope) -> ClassDocs {
                 protected: false,
                 r#static: is_static,
                 r#abstract: false,
+                deprecated: false,
             }),
             TagKind::Property {
                 r#type,
@@ -940,6 +1014,8 @@ fn class_docs(docblock: &Docblock, names: &NameScope) -> ClassDocs {
                 private: false,
                 protected: false,
                 r#static: false,
+                readonly: false,
+                deprecated: false,
             }),
             _ => {}
         }
