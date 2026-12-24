@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use super::pointed::{Pointed, declarations, documented_members};
 use super::position::Encoding;
 use super::search::Search;
-use super::{completion, diagnostics, documentation, moved, php_files, uri};
+use super::{completion, diagnostics, documentation, moved, php_files, symbols, uri};
 use crate::index::{ClassKind, Found, Function, Index, summarize};
 use crate::infer::Symbol;
 use crate::keys::{self, App};
@@ -105,6 +105,11 @@ pub struct Client {
     pub document_changes: bool,
     /// 編集と一緒に、ファイルの名前を変えられる。
     pub renames_files: bool,
+    /// ファイルの宣言を、入れ子で受け取る。
+    pub nests_symbols: bool,
+    /// ファイルの宣言と検索の答えで、`Array` より後に加わった種類を知っている。
+    pub knows_enum_members: bool,
+    pub finds_enum_members: bool,
 }
 
 impl Client {
@@ -122,6 +127,7 @@ impl Client {
         });
         let edit = &capabilities["workspace"]["workspaceEdit"];
         let document_changes = edit["documentChanges"] == true;
+        let symbols = &document["documentSymbol"];
         Self {
             encoding: Encoding::choose(&capabilities["general"]["positionEncodings"]),
             links: document["definition"]["linkSupport"] == true,
@@ -137,6 +143,10 @@ impl Client {
             // 名前の変更は `documentChanges` にしか書けない。
             renames_files: document_changes
                 && includes(&edit["resourceOperations"], &json!("rename")),
+            nests_symbols: symbols["hierarchicalDocumentSymbolSupport"] == true,
+            knows_enum_members: symbols["symbolKind"]["valueSet"].is_array(),
+            finds_enum_members: capabilities["workspace"]["symbol"]["symbolKind"]["valueSet"]
+                .is_array(),
         }
     }
 }
@@ -173,6 +183,10 @@ pub enum Kind {
     Resolve(Value),
     /// 移すファイルの、前と後のパス。位置は使わない。
     WillRename(Vec<(PathBuf, PathBuf)>),
+    /// ファイルの宣言。位置は使わない。
+    Outline,
+    /// 名前に合う、プロジェクト全体の宣言。ファイルと位置は使わない。
+    Symbols(String),
 }
 
 impl Kind {
@@ -180,7 +194,7 @@ impl Kind {
     pub fn is_slow(&self) -> bool {
         matches!(
             self,
-            Self::References { .. } | Self::Rename(_) | Self::WillRename(_)
+            Self::References { .. } | Self::Rename(_) | Self::WillRename(_) | Self::Symbols(_)
         )
     }
 }
@@ -232,6 +246,13 @@ impl Query {
         if let Kind::WillRename(moves) = &self.kind {
             return moved::will_rename(snapshot, client, &read, cancelled, moves);
         }
+        if matches!(self.kind, Kind::Outline) {
+            return Some(Ok(symbols::document(snapshot, &self.path, client).into()));
+        }
+        if let Kind::Symbols(query) = &self.kind {
+            let found = symbols::search(snapshot, client, &read, cancelled, query)?;
+            return Some(Ok(found.into()));
+        }
         let source = snapshot.source(&self.path);
         let text = source
             .as_deref()
@@ -280,7 +301,9 @@ impl Query {
             | Kind::Signature
             | Kind::Diagnostics
             | Kind::Resolve(_)
-            | Kind::WillRename(_) => Value::Null,
+            | Kind::WillRename(_)
+            | Kind::Outline
+            | Kind::Symbols(_) => Value::Null,
         };
         Some(Ok(value.into()))
     }

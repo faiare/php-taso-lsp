@@ -13,6 +13,8 @@ use php_taso_lsp::infer::{Observer, Symbol, analyze};
 use php_taso_lsp::parse::{Syntax, TextRange, parse};
 use php_taso_lsp::project::summarize_source;
 use php_taso_lsp::references::{Project, find};
+use php_taso_lsp::symbols::outline::outline;
+use php_taso_lsp::symbols::search::{locate, select};
 use php_taso_lsp::types::Type;
 
 /// サーバーと同じ大きさ（`src/server/mod.rs` の `STACK`）。
@@ -72,6 +74,10 @@ fn visit_source(path: &str, source: &str) -> Option<Type> {
         read: &|_| Some(source.as_bytes().to_vec()),
         cancelled: &AtomicBool::new(false),
     };
+    let _ = outline(program);
+    let selected = select(&project, "").unwrap();
+    let selected: Vec<_> = selected.into_iter().map(|(_, declared)| declared).collect();
+    let _ = locate(program, &selected);
     let variable = source.find("$a").unwrap();
     for symbol in [
         Symbol::Class("A".into()),
