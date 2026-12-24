@@ -420,6 +420,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "mago-formatter"
+version = "1.68.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46be3b1d1d78978bcbff27ca35dbcb269a7bff1e8cad07cafa084a1a36b3d463"
+dependencies = [
+ "foldhash",
+ "mago-allocator",
+ "mago-database",
+ "mago-formatter-core",
+ "mago-php-version",
+ "mago-span",
+ "mago-syntax",
+ "memchr",
+ "schemars",
+]
+
+[[package]]
+name = "mago-formatter-core"
+version = "1.68.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f378d309c3451d31a0bd947050ee519b1b6d9d72bdb6f805f5fad61a75609d94"
+dependencies = [
+ "mago-allocator",
+ "memchr",
+ "schemars",
+ "unicode-width",
+]
+
+[[package]]
 name = "mago-php-version"
 version = "1.68.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -630,6 +659,8 @@ dependencies = [
  "lsp-types",
  "mago-allocator",
  "mago-database",
+ "mago-formatter",
+ "mago-php-version",
  "mago-span",
  "mago-syntax",
  "mago-syntax-core",

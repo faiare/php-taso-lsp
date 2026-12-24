@@ -8,6 +8,7 @@ mod completion;
 mod diagnostics;
 mod documentation;
 mod folders;
+mod formatting;
 mod hints;
 mod implementation;
 mod moved;
@@ -39,11 +40,12 @@ use lsp_types::notification::{
 };
 use lsp_types::request::{
     CodeActionRequest, Completion, DocumentDiagnosticRequest, DocumentHighlightRequest,
-    DocumentSymbolRequest, GotoDefinition, GotoImplementation, HoverRequest, Initialize,
-    InlayHintRefreshRequest, InlayHintRequest, PrepareRenameRequest, References,
-    RegisterCapability, Rename, Request as _, ResolveCompletionItem, SemanticTokensFullRequest,
-    SemanticTokensRangeRequest, SemanticTokensRefresh, Shutdown, SignatureHelpRequest,
-    WillRenameFiles, WorkDoneProgressCreate, WorkspaceDiagnosticRefresh, WorkspaceSymbolRequest,
+    DocumentSymbolRequest, Formatting, GotoDefinition, GotoImplementation, HoverRequest,
+    Initialize, InlayHintRefreshRequest, InlayHintRequest, PrepareRenameRequest, RangeFormatting,
+    References, RegisterCapability, Rename, Request as _, ResolveCompletionItem,
+    SemanticTokensFullRequest, SemanticTokensRangeRequest, SemanticTokensRefresh, Shutdown,
+    SignatureHelpRequest, WillRenameFiles, WorkDoneProgressCreate, WorkspaceDiagnosticRefresh,
+    WorkspaceSymbolRequest,
 };
 use lsp_types::{
     CompletionOptions, DiagnosticOptions, DiagnosticServerCapabilities,
@@ -355,6 +357,8 @@ impl Server {
                 references_provider: Some(OneOf::Left(true)),
                 document_highlight_provider: Some(OneOf::Left(true)),
                 document_symbol_provider: Some(OneOf::Left(true)),
+                document_formatting_provider: Some(OneOf::Left(true)),
+                document_range_formatting_provider: Some(OneOf::Left(true)),
                 workspace_symbol_provider: Some(OneOf::Left(true)),
                 // 相手が使わないなら、`prepareRename` のことは書けない。
                 rename_provider: Some(if self.client.prepares_rename {
@@ -500,6 +504,14 @@ impl Server {
                     (Kind::Outline, at)
                 })
             }
+            Formatting::METHOD => params::<Formatting>(request.params).map(|params| {
+                let at = TextDocumentPositionParams::new(params.text_document, Position::default());
+                (Kind::Format(None, params.options), at)
+            }),
+            RangeFormatting::METHOD => params::<RangeFormatting>(request.params).map(|params| {
+                let at = TextDocumentPositionParams::new(params.text_document, Position::default());
+                (Kind::Format(Some(params.range), params.options), at)
+            }),
             SemanticTokensFullRequest::METHOD if self.client.legend.is_some() => {
                 params::<SemanticTokensFullRequest>(request.params).map(|params| {
                     let start = Position::default();

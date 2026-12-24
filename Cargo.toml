@@ -26,6 +26,8 @@ unimplemented = "warn"
 mago-syntax = { path = "vendor/mago-syntax" }
 mago-allocator = "=1.68.0"
 mago-database = "=1.68.0"
+mago-formatter = "=1.68.0"
+mago-php-version = "=1.68.0"
 mago-span = "=1.68.0"
 mago-syntax-core = "=1.68.0"
 rayon = "1.12"
@@ -40,6 +42,10 @@ serde = { version = "1.0", features = ["derive", "rc"] }
 # 標準の宣言のソースを展開する。依存は adler2 だけ。
 miniz_oxide = "0.9"
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+
+# 整形も、変更を加えた解析器で動かす。
+[patch.crates-io]
+mago-syntax = { path = "vendor/mago-syntax" }
 
 # 構文解析は、最適化しないとテストが遅い。
 [profile.dev.package."*"]

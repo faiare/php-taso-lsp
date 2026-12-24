@@ -1,0 +1,87 @@
+//! 整形への答え。編集は [`crate::formatting`] が作る。
+
+use std::borrow::Cow;
+use std::path::{Component, Path};
+
+use lsp_types::{FormattingOptions, Range, TextEdit};
+use serde_json::{Value, json};
+
+use super::php_files;
+use super::position::Positions;
+use super::query::{Client, Snapshot};
+use crate::formatting::{Options, Style, format};
+use crate::keys::App;
+use crate::parse::{Syntax, TextRange};
+
+/// Laravel の本体にだけあるクラス。
+const APPLICATION: &str = "Illuminate\\Foundation\\Application";
+
+/// ファイル `path` を整形する編集。`range` があれば、その中だけ。整形しなければ `null`。
+pub fn edits(
+    snapshot: &Snapshot,
+    path: &Path,
+    range: Option<Range>,
+    asked: &FormattingOptions,
+    client: Client,
+) -> Value {
+    if Syntax::of(path).is_blade() || php_files::contains(path) {
+        return Value::Null;
+    }
+    let source = snapshot.source(path);
+    let Some(text) = source.as_deref().and_then(|text| str::from_utf8(text).ok()) else {
+        return Value::Null;
+    };
+    let range = range.map(|range| {
+        let start = client.encoding.offset(text, range.start);
+        let end = client.encoding.offset(text, range.end);
+        TextRange::at(start, end.saturating_sub(start))
+    });
+    let options = Options {
+        style: style(snapshot, path),
+        tab_width: usize::try_from(asked.tab_size).unwrap_or(usize::MAX),
+        uses_tabs: !asked.insert_spaces,
+    };
+    let Some(edits) = format(text, range, options) else {
+        return Value::Null;
+    };
+    let offsets = edits
+        .iter()
+        .flat_map(|edit| [edit.range.start, edit.range.end]);
+    let positions = Positions::new(client.encoding, text.as_bytes(), offsets.collect());
+    let edits = edits.into_iter().map(|edit| TextEdit {
+        range: positions.range(edit.range),
+        new_text: edit.text,
+    });
+    json!(edits.collect::<Vec<_>>())
+}
+
+/// Laravel のプロジェクトでは Pint、ほかは PER-CS。
+fn style(snapshot: &Snapshot, path: &Path) -> Style {
+    let index = &snapshot.index;
+    let read = |path: &Path| snapshot.source(path).map(Cow::into_owned);
+    let mut frameworks = index.classes(APPLICATION).filter_map(|(file, _)| file);
+    // 依存を入れていないアプリは、形で見分ける。
+    let uses_laravel = App::of(path, index, &read).is_some()
+        || frameworks.any(|file| {
+            // 保存していない文書は、どのプロジェクトのものか分からない。
+            path.is_relative() || root(snapshot, file).is_some_and(|root| path.starts_with(root))
+        });
+    if uses_laravel {
+        Style::Pint
+    } else {
+        Style::Per
+    }
+}
+
+/// ファイル `file` を依存として入れているディレクトリ。依存でなければ、作業フォルダー。
+fn root<'a>(snapshot: &'a Snapshot, file: &'a Path) -> Option<&'a Path> {
+    let vendor = Component::Normal("vendor".as_ref());
+    let above = file.ancestors();
+    let installed = above
+        .filter(|directory| directory.components().next_back() == Some(vendor))
+        .last();
+    match installed {
+        Some(vendor) => vendor.parent(),
+        None => snapshot.folders.split(file).map(|(folder, _)| folder),
+    }
+}

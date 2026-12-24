@@ -61,7 +61,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ================================================================================
-Mago (mago-syntax and the crates it depends on from the same repository)
+Mago (mago-syntax, mago-formatter and the crates they depend on from the same repository)
 https://github.com/carthage-software/mago
 License: MIT OR Apache-2.0, used here under the MIT License
 
