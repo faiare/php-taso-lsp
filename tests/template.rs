@@ -10,6 +10,8 @@ use std::{env, fs};
 
 use php_taso_lsp::formatting::template::{format, is_left_alone};
 
+#[path = "template/attributes.rs"]
+mod attributes;
 #[path = "template/blocks.rs"]
 mod blocks;
 
