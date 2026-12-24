@@ -191,6 +191,9 @@ fn is_template(source: &str, program: &Program) -> bool {
 fn arranged(source: &str, settings: FormatSettings) -> Option<String> {
     let arena = LocalArena::new();
     let program = parse(&arena, source.as_bytes());
+    if program.has_errors() {
+        return None;
+    }
     let output = printed(&arena, source, program, settings)?;
     let formatted = parse(&arena, output.as_bytes());
     (!formatted.has_errors()).then(|| restored((source, program), (output, formatted)))

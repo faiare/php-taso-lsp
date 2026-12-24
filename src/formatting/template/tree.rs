@@ -4,7 +4,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Gap {
     None,
-    /// `?>` のすぐ後の改行。PHP が取り除くので、出力には空白がない。
+    /// `?>` のすぐ後の改行。PHP が取り除くので、出力には空白がない。空白を足せる所では [`Self::Line`] とみなす。
     Eaten,
     Space,
     Line,
@@ -74,6 +74,8 @@ pub struct Island<'a> {
     pub body: &'a str,
     /// ファイルの終わりまで続くものは、`?>` がない。
     pub is_closed: bool,
+    /// 何も出力しないと言える。
+    pub is_silent: bool,
 }
 
 #[derive(Clone, Copy, Debug)]

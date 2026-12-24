@@ -75,7 +75,9 @@ fn children<'a>(parts: &mut Vec<Part<'a>>, inside: &Children<'a>) {
 fn is_phrasing(node: &Node) -> bool {
     match node {
         Node::Word(_) | Node::Echo(_) => true,
-        Node::Element(element) => !display::is_block(element.tag.name),
+        Node::Element(element) => {
+            !display::is_block(element.tag.name) && !element.tag.name.eq_ignore_ascii_case("br")
+        }
         _ => false,
     }
 }

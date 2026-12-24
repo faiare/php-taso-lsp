@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 /// 前後の空白が画面に出ないタグ。
 const BLOCK: &str = " address article aside blockquote body br caption center col colgroup dd details dialog dir div dl \
     dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr html legend li main menu nav ol \
-    optgroup option p search section summary table tbody td tfoot th thead tr ul x-slot ";
+    optgroup option p pre search section summary table tbody td tfoot th thead tr ul x-slot ";
 /// 中の両端の空白だけが、画面に出ないタグ。
 const BOX: &str = " audio button meter object progress select video ";
 /// 画面に出ず、前後の空白がつながるタグ。
@@ -184,6 +184,7 @@ fn tag(text: &str) -> Option<usize> {
 
 fn tokens(source: &str) -> Vec<Token<'_>> {
     let mut tokens = Vec::new();
+    let mut braces = Vec::new();
     let mut at = 0;
     while at < source.len() {
         let rest = &source[at..];
@@ -215,7 +216,9 @@ fn tokens(source: &str) -> Vec<Token<'_>> {
         }
         if let Some(length) = island(rest) {
             let is_silent = rest.starts_with("{{--") || rest.starts_with("<?php");
-            tokens.push(if is_silent {
+            tokens.push(if let Some(name) = control(&rest[..length], &mut braces) {
+                Token::Directive(name, "")
+            } else if is_silent {
                 Token::Nothing
             } else {
                 Token::Value
@@ -238,7 +241,7 @@ fn tokens(source: &str) -> Vec<Token<'_>> {
             };
             let start = if is_close { 2 } else { 1 };
             let name = rest[start..length]
-                .split(|next: char| next.is_ascii_whitespace() || "/>".contains(next));
+                .split(|next: char| next.is_ascii_whitespace() || "/><".contains(next));
             let name = name
                 .into_iter()
                 .next()
@@ -270,7 +273,7 @@ fn tokens(source: &str) -> Vec<Token<'_>> {
             if name == "php" && arguments.is_empty() {
                 at += through(&source[at..], "", "@endphp");
                 tokens.push(Token::Nothing);
-            } else {
+            } else if !name.ends_with("verbatim") {
                 tokens.push(Token::Directive(name, arguments));
             }
             continue;
@@ -279,6 +282,36 @@ fn tokens(source: &str) -> Vec<Token<'_>> {
         at += next.len_utf8();
     }
     tokens
+}
+
+/// `<?php if (…): ?>` のように、流れを変えるだけのものの名前。`braces` は、`{` で開いているもの。
+fn control(island: &str, braces: &mut Vec<String>) -> Option<String> {
+    let body = island.strip_prefix("<?php")?.strip_suffix("?>")?;
+    let body = body.trim().trim_end_matches(';').trim_end();
+    let closes = body.starts_with('}');
+    let start = body.trim_start_matches('}').trim_start();
+    let name = word(start).to_ascii_lowercase();
+    if closes && start.is_empty() {
+        return braces.pop().map(|name| format!("end{name}"));
+    }
+    let after = start[name.len()..].trim_start();
+    let after = if after.starts_with('(') {
+        after[balanced(after)?..].trim_start()
+    } else {
+        after
+    };
+    let is_start = ["if", "foreach", "for", "while"].contains(&name.as_str());
+    let is_branch = ["else", "elseif"].contains(&name.as_str());
+    match after {
+        "" if name.starts_with("end") => Some(name),
+        ":" if is_start || is_branch => Some(name),
+        "{" if is_start && !closes => {
+            braces.push(name.clone());
+            Some(name)
+        }
+        "{" if is_branch && closes => Some(name),
+        _ => None,
+    }
 }
 
 /// 始まるものの位置ごとの、分ける所と終わりの位置。ブロックに属さないものは空。

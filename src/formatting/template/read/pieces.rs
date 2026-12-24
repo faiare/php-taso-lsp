@@ -103,18 +103,21 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     /// 最後まで読んで、終わりの空白を返す。
     fn read(&mut self) -> Option<Gap> {
-        let mut follows_echo_tag = false;
+        let mut follows_php = false;
         loop {
             let mut gap = self.gap();
-            if follows_echo_tag && gap == Gap::Line && self.is_eaten() {
+            if follows_php && gap == Gap::Line && self.is_eaten() {
                 gap = Gap::Eaten;
             }
             if self.at == self.bytes.len() {
                 return Some(gap);
             }
             let piece = self.piece()?;
-            follows_echo_tag =
-                matches!(&piece, Piece::Leaf(Node::Echo(echo)) if echo.close == "?>");
+            follows_php = match &piece {
+                Piece::Leaf(Node::Echo(echo)) => echo.close == "?>",
+                Piece::Leaf(Node::Php(_)) | Piece::Control(Head::Php(_), _) => true,
+                _ => false,
+            };
             self.list.push((gap, Some(piece)));
         }
     }
@@ -272,6 +275,7 @@ impl<'a> Reader<'a> {
         let island = Island {
             body,
             is_closed: end.is_some(),
+            is_silent: is_silent(body),
         };
         Some(match php_control(body) {
             Some(control) => Piece::Control(Head::Php(island), control),
@@ -680,4 +684,10 @@ pub fn php_control(body: &str) -> Option<Control> {
         }
         _ => None,
     }
+}
+
+/// 何も出力しないと言える PHP か。呼び出しは出力することがあるので、1 行のものでは、ないときだけ。
+fn is_silent(body: &str) -> bool {
+    let prints = ["echo", "print", "include", "require", "render"];
+    !prints.iter().any(|name| body.contains(name)) && (body.contains('\n') || !body.contains('('))
 }

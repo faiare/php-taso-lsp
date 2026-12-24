@@ -2,7 +2,7 @@
 
 use super::Edges;
 use crate::formatting::template::display;
-use crate::formatting::template::tree::{Block, Branch, Child, Children, Gap, Node};
+use crate::formatting::template::tree::{Block, Branch, Child, Children, Gap, Head, Node};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -12,32 +12,87 @@ pub enum Side {
 
 /// `at` の節の前（節の数と同じなら、最後の節の後ろ）に、空白を足せるか。もうあるときも含む。
 pub fn is_free(children: &Children, at: usize, edges: Edges) -> bool {
-    if gap(children, at) >= Gap::Space {
-        return true;
+    written(children, at) >= Gap::Space || !is_visible(children, at, edges)
+}
+
+/// `at` の節の前に空白があれば、表示されるか。
+pub fn is_visible(children: &Children, at: usize, edges: Edges) -> bool {
+    !is_free_beside(children, at, Side::Start, edges)
+        && !is_free_beside(children, at, Side::End, edges)
+}
+
+/// `at` の節の前の空白の、並べるときの種類。
+pub fn gap(children: &Children, at: usize, edges: Edges) -> Gap {
+    match written(children, at) {
+        Gap::Eaten if !is_visible(children, at, edges) => Gap::Line,
+        // 字下げのない所では、同じ行に置くしかない。
+        Gap::Line
+            if edges.is_unindented(at, children.nodes.len()) && must_keep(children, at, edges) =>
+        {
+            Gap::Space
+        }
+        gap => gap,
     }
-    let before = at.checked_sub(1).map(|at| &children.nodes[at].node);
-    let after = children.nodes.get(at).map(|child| &child.node);
-    if ignores(before, Side::End, edges) || ignores(after, Side::Start, edges) {
-        return true;
+}
+
+/// `at` の節の前に書かれた空白が、`?>` のすぐ後にあって、表示されるか。改行だけにすると、PHP が消してしまう。
+pub fn must_keep(children: &Children, at: usize, edges: Edges) -> bool {
+    let Some(before) = at.checked_sub(1).map(|at| &children.nodes[at].node) else {
+        return false;
+    };
+    // ブロックの中の終わりの空白も、同じように消えることがあるので、頼らない。
+    let is_covered =
+        !matches!(before, Node::Block(_)) && is_free_beside(children, at, Side::End, edges);
+    ends_in_php(before)
+        && written(children, at) >= Gap::Space
+        && !is_covered
+        && !is_free_beside(children, at, Side::Start, edges)
+}
+
+/// `?>` で終わるか。すぐ後の改行は、PHP が消す。
+fn ends_in_php(node: &Node) -> bool {
+    match node {
+        Node::Echo(echo) => echo.close == "?>",
+        Node::Php(_) => true,
+        Node::Block(block) => matches!(block.end, Head::Php(_)),
+        _ => false,
     }
-    // 何も出さないことのあるものは、反対側にも空白があれば、前後の空白が 1 つにまとまる。
-    let is_open = |node: Option<&Node>, side| {
-        node.is_some_and(|node| may_vanish(node) && !touches(node, side))
-    };
-    let is_free_beyond = |at: usize, beyond: Option<&Node>, side| {
-        gap(children, at) >= Gap::Space || ignores(beyond, side, edges)
-    };
-    let beyond = |at: Option<usize>| {
-        at.and_then(|at| children.nodes.get(at))
-            .map(|child| &child.node)
-    };
-    is_open(after, Side::Start) && is_free_beyond(at + 1, beyond(Some(at + 1)), Side::Start)
-        || is_open(before, Side::End)
-            && is_free_beyond(at - 1, beyond(at.checked_sub(2)), Side::End)
+}
+
+/// 続けて見る節の数。何も出さないものが何万も続いても、遅くならないようにする。
+const MAX_RUN: usize = 100;
+
+/// `at` の前の空白が、後ろ（[`Side::Start`]）か前（[`Side::End`]）のものとまとまって、表示されないか。
+///
+/// 何も出さないことのあるものは、その向こうにも空白があれば、前後の空白が 1 つにまとまる。
+fn is_free_beside(children: &Children, at: usize, side: Side, edges: Edges) -> bool {
+    let mut at = at;
+    for _ in 0..MAX_RUN {
+        let index = match side {
+            Side::Start => Some(at),
+            Side::End => at.checked_sub(1),
+        };
+        let node = index.and_then(|index| children.nodes.get(index));
+        let node = node.map(|child| &child.node);
+        if ignores(node, side, edges) {
+            return true;
+        }
+        if node.is_none_or(|node| !may_vanish(node) || touches(node, side)) {
+            return false;
+        }
+        at = match side {
+            Side::Start => at + 1,
+            Side::End => at - 1,
+        };
+        if written(children, at) >= Gap::Space {
+            return true;
+        }
+    }
+    false
 }
 
 /// `at` の節の前の空白。節の数と同じなら、最後の節の後ろ。
-fn gap(children: &Children, at: usize) -> Gap {
+fn written(children: &Children, at: usize) -> Gap {
     children.nodes.get(at).map_or(children.end, |next| next.gap)
 }
 
@@ -58,6 +113,7 @@ fn may_vanish(node: &Node) -> bool {
             node,
             Node::Block(_) | Node::BladeComment(_) | Node::HtmlComment(_) | Node::PhpBlock(_)
         )
+        || matches!(node, Node::Php(island) if island.is_silent)
 }
 
 /// `<script>` のように、画面に出ない要素か。
@@ -77,9 +133,18 @@ pub fn touches(node: &Node, side: Side) -> bool {
         !display::is_block(name) && !display::is_hidden(name) && !name.eq_ignore_ascii_case("br")
     };
     match node {
-        Node::Word(_) | Node::Echo(_) | Node::Directive(_) | Node::Php(_) => true,
+        Node::Word(_) | Node::Echo(_) | Node::Directive(_) => true,
+        Node::Php(island) => !island.is_silent,
         Node::BladeComment(_) | Node::HtmlComment(_) | Node::PhpBlock(_) => false,
-        Node::Declaration(_) | Node::Verbatim(_) => false,
+        Node::Declaration(_) => false,
+        Node::Verbatim(text) => {
+            let inside = text.get("@verbatim".len()..text.len() - "@endverbatim".len());
+            let is_space = |next: char| next.is_ascii_whitespace();
+            inside.is_some_and(|inside| match side {
+                Side::Start => !inside.starts_with(is_space),
+                Side::End => !inside.ends_with(is_space),
+            })
+        }
         Node::Element(element) => is_inline(element.tag.name),
         Node::Opening(tag) => is_inline(tag.name),
         Node::Closing(name) => is_inline(name),
