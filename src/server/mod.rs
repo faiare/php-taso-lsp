@@ -98,7 +98,7 @@ enum Event {
     Disconnected,
     /// 索引作りの進み具合（百分率）。
     Indexing(u32),
-    Indexed(Index),
+    Indexed(Box<Index>),
     Reloaded(Vec<Reloaded>),
     Answered {
         ticket: u64,
@@ -405,7 +405,7 @@ impl Server {
                     }));
                 }
             }
-            Event::Indexed(index) => self.indexed(index),
+            Event::Indexed(index) => self.indexed(*index),
             Event::Reloaded(reloaded) => self.reloaded(reloaded),
             Event::Answered { ticket, answer } => self.answered(ticket, answer),
         }
@@ -821,7 +821,7 @@ impl Server {
                     events.send(Event::Indexing(tenths * 10)).ok();
                 }
             });
-            events.send(Event::Indexed(index)).ok();
+            events.send(Event::Indexed(Box::new(index))).ok();
         });
     }
 
