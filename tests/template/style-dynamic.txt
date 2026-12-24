@@ -1,2 +1,9 @@
+echo-value
 foreach-rules
 if-rules
+php-multiline
+php-multiple
+php-statement
+raw-blade
+raw-echo
+raw-php

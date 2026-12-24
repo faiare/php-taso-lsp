@@ -7,7 +7,7 @@ mod block;
 mod comment;
 mod element;
 mod php;
-mod raw;
+pub(super) mod raw;
 mod space;
 
 use super::display;
