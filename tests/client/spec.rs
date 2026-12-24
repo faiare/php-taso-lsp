@@ -335,10 +335,11 @@ fn check_use(method: &str, params: &Value, result: &Value, capabilities: &Value)
     let document = &capabilities["textDocument"];
     match method {
         "initialize" => check_announced(&result["capabilities"], capabilities),
-        "textDocument/definition" => {
+        "textDocument/definition" | "textDocument/implementation" => {
+            let feature = method.trim_start_matches("textDocument/");
             let has_links = list(result).any(|link| link.get("targetUri").is_some());
             ensure(
-                !has_links || document["definition"]["linkSupport"] == true,
+                !has_links || document[feature]["linkSupport"] == true,
                 "LocationLink を受け取れない",
             )
         }

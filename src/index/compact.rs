@@ -20,6 +20,7 @@ compact! {
     TraitAlias { r#trait, method, alias, visibility }
     Function {
         name, range, parameters, returned, enforced, documented, private, protected, r#static,
+        r#abstract,
     }
     FunctionDocs { templates, returns, declared, asserts }
     Assert { target, when, r#type, exact, negated, equality }

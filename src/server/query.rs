@@ -87,6 +87,7 @@ impl Snapshot {
 pub struct Client {
     pub encoding: Encoding,
     links: bool,
+    pub implementation_links: bool,
     markdown: bool,
     /// 候補の説明を Markdown で受け取る。
     pub markdown_documentation: bool,
@@ -125,6 +126,7 @@ impl Client {
         Self {
             encoding: Encoding::choose(&capabilities["general"]["positionEncodings"]),
             links: document["definition"]["linkSupport"] == true,
+            implementation_links: document["implementation"]["linkSupport"] == true,
             markdown: prefers_markdown(&document["hover"]["contentFormat"]),
             markdown_documentation: prefers_markdown(&item["documentationFormat"]),
             resolves_detail: resolves("detail") == Some(true),
@@ -154,6 +156,7 @@ fn prefers_markdown(formats: &Value) -> bool {
 #[derive(Clone)]
 pub enum Kind {
     Definition,
+    Implementation,
     Hover,
     Highlight,
     References {
@@ -180,7 +183,7 @@ impl Kind {
     pub fn is_slow(&self) -> bool {
         matches!(
             self,
-            Self::References { .. } | Self::Rename(_) | Self::WillRename(_)
+            Self::Implementation | Self::References { .. } | Self::Rename(_) | Self::WillRename(_)
         )
     }
 }
@@ -269,6 +272,7 @@ impl Query {
             Kind::Definition => {
                 self.definition(snapshot, client, text, (program, offset), pointed, &proceed)?
             }
+            Kind::Implementation => search(pointed).implementations()?,
             Kind::Hover => hover(snapshot, client, text, pointed),
             Kind::Highlight => return into_answer(search(pointed).highlights()),
             Kind::References {
@@ -332,7 +336,7 @@ impl Query {
                 found.extend(declared_in(snapshot, &path, symbol, client.encoding));
             }
         }
-        Some(linked(client, text, pointed.name, found))
+        Some(linked(client, client.links, text, pointed.name, found))
     }
 
     /// 文字列に書かれた、設定やビューの名前の定義。
@@ -356,13 +360,20 @@ impl Query {
                     .range(&snapshot.source(&key.path)?, key.range),
             })
         });
-        Some(linked(client, text, written.range, found.collect()))
+        let found = found.collect();
+        Some(linked(client, client.links, text, written.range, found))
     }
 }
 
-/// 名前 `name` の行き先 `found`。
-fn linked(client: Client, text: &str, name: TextRange, found: Vec<Location>) -> Value {
-    if !client.links {
+/// 名前 `name` の行き先 `found`。`links` は、相手がその要求で `LocationLink` を受け取るか。
+pub(super) fn linked(
+    client: Client,
+    links: bool,
+    text: &str,
+    name: TextRange,
+    found: Vec<Location>,
+) -> Value {
+    if !links {
         return json!(found);
     }
     let origin = client.encoding.range(text.as_bytes(), name);

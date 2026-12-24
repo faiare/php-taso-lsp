@@ -9,9 +9,9 @@ use mago_syntax::cst::{
     Access, Argument, AttributeList, BinaryOperator, Call, ClassLikeConstantSelector,
     ClassLikeMember, EnumCaseItem, Expression, FunctionCall, FunctionLikeParameterList,
     FunctionLikeReturnTypeHint, Hint, Identifier, IfBody, Literal, LocalIdentifier, Method,
-    Modifier, PartialArgument, Program, Property as PropertySyntax, PropertyItem, Sequence,
-    Statement, TraitUse, TraitUseAdaptation, TraitUseMethodReference, TraitUseSpecification,
-    Trivia,
+    MethodBody, Modifier, PartialArgument, Program, Property as PropertySyntax, PropertyItem,
+    Sequence, Statement, TraitUse, TraitUseAdaptation, TraitUseMethodReference,
+    TraitUseSpecification, Trivia,
 };
 
 use super::narrow::narrow;
@@ -299,6 +299,7 @@ impl<'a> Collector<'a> {
             private: false,
             protected: false,
             r#static: false,
+            r#abstract: false,
         };
         let hinted = checked(&function);
         enforce(&mut function, &hinted);
@@ -523,6 +524,7 @@ impl<'a> Collector<'a> {
                     function.private = method.modifiers.iter().any(Modifier::is_private);
                     function.protected = method.modifiers.iter().any(Modifier::is_protected);
                     function.r#static = method.modifiers.iter().any(Modifier::is_static);
+                    function.r#abstract = matches!(method.body, MethodBody::Abstract(_));
                     self.promoted(method, &function, scope, &mut class.properties);
                     class.methods.push(function);
                 }
@@ -896,6 +898,7 @@ fn class_docs(docblock: &Docblock, names: &NameScope) -> ClassDocs {
                 private: false,
                 protected: false,
                 r#static: is_static,
+                r#abstract: false,
             }),
             TagKind::Property {
                 r#type,

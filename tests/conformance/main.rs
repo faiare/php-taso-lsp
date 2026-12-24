@@ -144,6 +144,14 @@ fn the_checker_accepts_samples_and_rejects_mistakes() {
             }]),
         ),
         (
+            "textDocument/implementation",
+            json!({}),
+            json!([{
+                "targetUri": "file:///a", "targetRange": range(0, 1),
+                "targetSelectionRange": range(0, 1),
+            }]),
+        ),
+        (
             "textDocument/completion",
             json!({"position": {"line": 0, "character": 3}}),
             json!([{"label": "a", "textEdit": edit(0, 2)}]),
@@ -255,6 +263,7 @@ fn announced_requests_are_answered_and_others_are_refused() {
         "textDocument/diagnostic",
         "textDocument/documentHighlight",
         "textDocument/hover",
+        "textDocument/implementation",
         "textDocument/prepareRename",
         "textDocument/references",
         "textDocument/rename",
@@ -505,6 +514,7 @@ fn answers_fit_what_the_client_declared() {
         references["context"] = json!({"includeDeclaration": true});
         for (method, params) in [
             ("textDocument/definition", &class),
+            ("textDocument/implementation", &class),
             ("textDocument/references", &references),
             ("textDocument/documentHighlight", &class),
         ] {
