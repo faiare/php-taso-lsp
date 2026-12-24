@@ -5,13 +5,15 @@
 mod attribute;
 mod block;
 mod comment;
+mod edge;
 mod element;
 mod php;
 mod raw;
 
 use super::display;
 use super::layout::Layout;
-use super::tree::{Child, Children, Gap, Node};
+use super::tree::{Block, Child, Children, Gap, Node};
+use edge::Sides;
 
 /// ファイルの全体。
 pub fn document<'a>(layout: &mut Layout<'a>, root: &Children<'a>) {
@@ -20,9 +22,24 @@ pub fn document<'a>(layout: &mut Layout<'a>, root: &Children<'a>) {
 
 /// 並んだ節。`is_edge_line` なら、両端は行の始まりと終わりになる。
 fn children<'a>(layout: &mut Layout<'a>, children: &Children<'a>, is_edge_line: bool) {
+    between(layout, children, is_edge_line, Sides::LINES);
+}
+
+/// 外側が `sides` の [`children`]。
+fn between<'a>(layout: &mut Layout<'a>, children: &Children<'a>, is_edge_line: bool, sides: Sides) {
     let nodes = &children.nodes;
+    // 前と後ろを見て、空白を足してよいか。後ろは、要るときにだけ調べる。
+    let mut is_free_before = sides.before;
+    let mut free_after: Option<Vec<bool>> = None;
+    let mut is_free_after = |at: usize| {
+        let free = free_after.get_or_insert_with(|| edge::after(children, sides));
+        free[at]
+    };
     for (at, child) in nodes.iter().enumerate() {
-        if let Some(before) = at.checked_sub(1) {
+        let is_glued = !edge::is_space(child.gap) && !is_free_before && !is_free_after(at);
+        if let Some(before) = at.checked_sub(1)
+            && !is_glued
+        {
             let is_line = |at| stands_alone(children, at, is_edge_line);
             separate(
                 layout,
@@ -31,7 +48,29 @@ fn children<'a>(layout: &mut Layout<'a>, children: &Children<'a>, is_edge_line: 
                 is_line(before) || is_line(at),
             );
         }
-        node(layout, &child.node);
+        // いつも行を占めるものの前には、もう改行がある。
+        is_free_before |= edge::is_space(child.gap) || at > 0 && is_tall(&child.node) && !is_glued;
+        match &child.node {
+            Node::Block(block) => {
+                let sides = Sides {
+                    before: is_free_before,
+                    after: is_free_after(at + 1),
+                    ends_line: false,
+                };
+                self::block(layout, block, sides);
+            }
+            Node::Element(element) => {
+                let next = nodes.get(at + 1);
+                let sides = Sides {
+                    before: is_free_before,
+                    after: false,
+                    ends_line: next.map_or(sides.ends_line, |next| edge::is_line_end(&next.node)),
+                };
+                element::element(layout, element, sides);
+            }
+            other => node(layout, other),
+        }
+        is_free_before = edge::before(&child.node, is_free_before);
     }
 }
 
@@ -44,11 +83,39 @@ fn node<'a>(layout: &mut Layout<'a>, node: &Node<'a>) {
         Node::Php(island) => php::island(layout, *island),
         Node::PhpBlock(body) => php::block(layout, body),
         Node::Directive(directive) => block::directive(layout, *directive),
-        Node::Block(block) => block::block(layout, block),
-        Node::Element(element) => element::element(layout, element),
+        Node::Block(block) => self::block(layout, block, Sides::LINES),
+        Node::Element(element) => element::element(layout, element, Sides::LINES),
         Node::Opening(tag) => element::opening(layout, tag),
         Node::Closing(name) => element::closing(layout, name),
     }
+}
+
+/// ブロック。中身の端に改行を置けない所があれば、書かれたとおりに続ける。
+fn block<'a>(layout: &mut Layout<'a>, block: &Block<'a>, sides: Sides) {
+    let edges = edge::branches(block, sides);
+    if edges.iter().all(|edge| edge.before && edge.after) {
+        block::block(layout, block);
+        return;
+    }
+    let is_one_line = block::is_one_line(block);
+    let line = |layout: &mut Layout<'a>, gap: Gap, is_free: bool| match gap {
+        _ if !is_free => {}
+        _ if !is_one_line => layout.hard_line(),
+        gap if edge::is_space(gap) => layout.text(" "),
+        _ => {}
+    };
+    for (branch, edge) in block.branches.iter().zip(edges) {
+        block::head(layout, branch.head);
+        let inside = &branch.children;
+        if let Some(first) = inside.nodes.first() {
+            layout.indent(|layout| {
+                line(layout, first.gap, edge.before);
+                between(layout, inside, false, edge);
+            });
+        }
+        line(layout, inside.end, edge.after);
+    }
+    block::head(layout, block.end);
 }
 
 /// `before` と `after` の間。`is_line` なら、どちらかが 1 つの行を占める。

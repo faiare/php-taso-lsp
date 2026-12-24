@@ -5,13 +5,15 @@
 
 mod pairs;
 mod pieces;
+mod tags;
 
 use super::display;
 use super::tree::{Block, Branch, Child, Children, Content, Element, Gap, Head, Node, Tag};
 use pairs::Pairs;
 use pieces::Piece;
+use tags::End;
 
-/// 要素とブロックの入れ子の上限。木は再帰でたどる。
+/// 要素とブロックの入れ子の上限。木は再帰でたどる。対のないタグは数えない。
 const MAX_DEPTH: usize = 200;
 
 /// `source` の木。閉じていないものがあって読めなければ `None`。
@@ -39,12 +41,29 @@ struct Builder<'a> {
     pairs: Pairs,
 }
 
-/// 閉じタグを待っている要素。
+/// 終わりを待っている要素。
 struct Open<'a> {
     gap: Gap,
     tag: Tag<'a>,
+    end: End,
     /// 外側の節の数。この後ろが、この要素の中身。
     outside: usize,
+}
+
+impl<'a> Open<'a> {
+    /// 要素にして、`nodes` の後ろにある中身を移す。`gap` は、終わりの前の空白。
+    fn finish(self, nodes: &mut Vec<Child<'a>>, gap: Gap, close: &'a str) {
+        let children = Children {
+            nodes: nodes.split_off(self.outside),
+            end: gap,
+        };
+        let content = Content::Children { children, close };
+        let tag = self.tag;
+        nodes.push(Child {
+            gap: self.gap,
+            node: Node::Element(Element { tag, content }),
+        });
+    }
 }
 
 impl<'a> Builder<'a> {
@@ -52,13 +71,22 @@ impl<'a> Builder<'a> {
     fn scope(&mut self, start: usize, end: usize, last: Gap, depth: usize) -> Option<Children<'a>> {
         let mut nodes: Vec<Child<'a>> = Vec::new();
         let mut open: Vec<Open<'a>> = Vec::new();
+        let ends = tags::ends(&self.pieces, &self.pairs, start, end, depth > 0);
         let mut at = start;
-        while at < end {
+        loop {
+            let gap = if at < end { self.pieces[at].0 } else { last };
+            while let Some(left) =
+                open.pop_if(|open| matches!(open.end, End::Omitted(end) if end == at))
+            {
+                left.finish(&mut nodes, gap, "");
+            }
+            if at >= end {
+                break;
+            }
             let depth = depth + open.len();
             if depth > MAX_DEPTH {
                 return None;
             }
-            let gap = self.pieces[at].0;
             let node = match self.pieces[at].1.take()? {
                 Piece::Leaf(node) => node,
                 Piece::Control(head, _) => match self.pairs.marks(at) {
@@ -83,38 +111,23 @@ impl<'a> Builder<'a> {
                         content: Content::Void,
                     })
                 }
-                Piece::Open(tag) => {
-                    open.push(Open {
-                        gap,
-                        tag,
-                        outside: nodes.len(),
-                    });
-                    at += 1;
-                    continue;
-                }
+                Piece::Open(tag) => match ends.get(&at) {
+                    Some(&end) => {
+                        open.push(Open {
+                            gap,
+                            tag,
+                            end,
+                            outside: nodes.len(),
+                        });
+                        at += 1;
+                        continue;
+                    }
+                    None => Node::Opening(tag),
+                },
                 Piece::Close(name) => {
-                    let matching = open
-                        .iter()
-                        .rposition(|open| display::is_closed_by(open.tag.name, name));
-                    match matching {
-                        Some(position) => {
-                            abandon(&mut nodes, open.split_off(position + 1));
-                            let Open {
-                                gap: before,
-                                tag,
-                                outside,
-                                ..
-                            } = open.pop()?;
-                            let children = Children {
-                                nodes: nodes.split_off(outside),
-                                end: gap,
-                            };
-                            let content = Content::Children {
-                                children,
-                                close: name,
-                            };
-                            let node = Node::Element(Element { tag, content });
-                            nodes.push(Child { gap: before, node });
+                    match open.pop_if(|open| matches!(open.end, End::Closed(end) if end == at)) {
+                        Some(closed) => {
+                            closed.finish(&mut nodes, gap, name);
                             at += 1;
                             continue;
                         }
@@ -125,7 +138,6 @@ impl<'a> Builder<'a> {
             nodes.push(Child { gap, node });
             at += 1;
         }
-        abandon(&mut nodes, open);
         Some(Children { nodes, end: last })
     }
 
@@ -157,23 +169,6 @@ impl<'a> Builder<'a> {
             },
             start,
         ))
-    }
-}
-
-/// 閉じタグのなかったものを、1 つの節にする。中身は、外側のものになる。
-fn abandon<'a>(nodes: &mut Vec<Child<'a>>, open: Vec<Open<'a>>) {
-    // 後ろから入れると、前の位置がずれない。
-    for Open {
-        gap, tag, outside, ..
-    } in open.into_iter().rev()
-    {
-        nodes.insert(
-            outside,
-            Child {
-                gap,
-                node: Node::Opening(tag),
-            },
-        );
     }
 }
 

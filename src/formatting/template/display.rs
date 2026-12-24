@@ -85,6 +85,54 @@ const INLINE_BLOCK: [&str; 7] = [
     "audio", "button", "meter", "object", "progress", "select", "video",
 ];
 
+/// 画面に出ず、前後の空白がつながる要素。
+const HIDDEN: [&str; 11] = [
+    "base", "head", "link", "meta", "param", "script", "source", "style", "template", "title",
+    "track",
+];
+
+/// `<p>` の閉じタグを省ける、次のタグ。
+const AFTER_PARAGRAPH: [&str; 38] = [
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "dd",
+    "details",
+    "dialog",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hgroup",
+    "hr",
+    "li",
+    "main",
+    "menu",
+    "nav",
+    "ol",
+    "p",
+    "pre",
+    "search",
+    "section",
+    "table",
+    "td",
+    "th",
+    "tr",
+    "ul",
+];
+
 /// 子を、いつも 1 つずつの行にする要素。
 const LISTS: [&str; 12] = [
     "body", "colgroup", "head", "html", "ol", "select", "table", "tbody", "tfoot", "thead", "tr",
@@ -96,15 +144,45 @@ pub fn fixed(name: &str) -> &str {
     &name[..name.find(['{', '<']).unwrap_or(name.len())]
 }
 
-/// `<open>` が `</close>` で閉じるか。
-pub fn is_closed_by(open: &str, close: &str) -> bool {
-    let is_slot = close == "x-slot" && open.starts_with("x-slot:");
-    let is_fixed = !close.is_empty() && fixed(open).eq_ignore_ascii_case(close);
-    is_slot || is_fixed || open.eq_ignore_ascii_case(close)
+/// `<open>` を閉じる名前。小文字で返す。`<h{{ $level }}>` は、`</h>` でも閉じるとみなす。
+pub fn closing_names(open: &str) -> Vec<String> {
+    let mut names = vec![open.to_ascii_lowercase()];
+    let fixed = fixed(open);
+    if !fixed.is_empty() && fixed != open {
+        names.push(fixed.to_ascii_lowercase());
+    }
+    if open.starts_with("x-slot:") {
+        names.push("x-slot".to_owned());
+    }
+    names
 }
 
 pub fn is_slot(name: &str) -> bool {
     name == "x-slot" || name.starts_with("x-slot:")
+}
+
+/// `open` の閉じタグを、親の終わりの前で省けるか。
+pub fn omits_close(open: &str) -> bool {
+    let names = [
+        "dd", "dt", "li", "optgroup", "option", "p", "tbody", "td", "tfoot", "th", "thead", "tr",
+    ];
+    is_in(&names, open)
+}
+
+/// `open` の閉じタグを、`<next>` の前で省けるか。
+pub fn is_ended_by(open: &str, next: &str) -> bool {
+    let after: &[&str] = match fixed(open).to_ascii_lowercase().as_str() {
+        "li" => &["li"],
+        "dt" | "dd" => &["dt", "dd"],
+        "option" => &["option", "optgroup"],
+        "optgroup" => &["optgroup"],
+        "td" | "th" => &["td", "th", "tr", "thead", "tbody", "tfoot"],
+        "tr" => &["tr", "thead", "tbody", "tfoot"],
+        "thead" | "tbody" | "tfoot" => &["thead", "tbody", "tfoot"],
+        "p" => &AFTER_PARAGRAPH,
+        _ => &[],
+    };
+    is_in(after, next)
 }
 
 fn is_in(names: &[&str], name: &str) -> bool {
@@ -128,6 +206,11 @@ pub fn is_preformatted(name: &str) -> bool {
 /// 前後に空白を足したり、除いたりできるか。
 pub fn is_block(name: &str) -> bool {
     is_in(&BLOCK, name) || is_slot(name)
+}
+
+/// 画面に出ず、前後の空白がつながるか。
+pub fn is_hidden(name: &str) -> bool {
+    is_in(&HIDDEN, name)
 }
 
 /// 中の両端に空白を足したり、除いたりできるか。

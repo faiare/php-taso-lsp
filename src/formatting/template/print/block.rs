@@ -22,7 +22,7 @@ pub fn directive<'a>(layout: &mut Layout<'a>, directive: Directive<'a>) {
     }
 }
 
-fn head<'a>(layout: &mut Layout<'a>, head: Head<'a>) {
+pub fn head<'a>(layout: &mut Layout<'a>, head: Head<'a>) {
     match head {
         Head::Blade(written) => directive(layout, written),
         Head::Php(island) => php::island(layout, island),
@@ -68,7 +68,7 @@ pub fn block<'a>(layout: &mut Layout<'a>, block: &Block<'a>) {
 }
 
 /// `@if ($a) A @else B @endif` のように、1 行に書いた短いものか。
-fn is_one_line(block: &Block) -> bool {
+pub fn is_one_line(block: &Block) -> bool {
     !block.is_switch
         && block.branches.iter().all(|branch| {
             let nodes = &branch.children.nodes;

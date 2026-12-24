@@ -1,11 +1,12 @@
 //! 要素。
 
-use super::{attribute, children, is_inline, is_tall, raw};
+use super::edge::Sides;
+use super::{attribute, between, is_inline, is_tall, raw};
 use crate::formatting::template::display;
 use crate::formatting::template::layout::Layout;
 use crate::formatting::template::tree::{Children, Content, Element, Gap, Node, Tag};
 
-pub fn element<'a>(layout: &mut Layout<'a>, element: &Element<'a>) {
+pub fn element<'a>(layout: &mut Layout<'a>, element: &Element<'a>, outside: Sides) {
     let tag = &element.tag;
     match &element.content {
         Content::Void => opening(layout, tag),
@@ -24,36 +25,66 @@ pub fn element<'a>(layout: &mut Layout<'a>, element: &Element<'a>) {
         Content::Children {
             children: inside,
             close,
-        } => layout.group(|layout| {
-            opening(layout, tag);
-            if must_break(tag, inside) {
-                layout.break_open();
-            }
-            let trims = display::trims_inside(tag.name) || is_tall_at_edge(inside);
-            let edge = |layout: &mut Layout<'a>, gap: Gap| match gap {
-                _ if trims => layout.soft_line(),
-                Gap::None | Gap::Eaten => {}
-                _ => layout.line(),
-            };
-            let content = |layout: &mut Layout<'a>| {
-                edge(layout, inside.nodes[0].gap);
-                children(layout, inside, false);
-            };
-            if display::indents_children(tag.name) {
-                layout.indent(content);
-            } else {
-                content(layout);
-            }
-            edge(layout, inside.end);
-            closing(layout, close);
+        } => layout.anchored(|layout| {
+            layout.group(|layout| filled(layout, tag, inside, close, outside));
         }),
     }
 }
 
-/// 端に、いつも行を占めるものがあるか。
-fn is_tall_at_edge(inside: &Children) -> bool {
-    let ends = [inside.nodes.first(), inside.nodes.last()];
-    ends.into_iter().flatten().any(|child| is_tall(&child.node))
+/// 中身のある要素。
+fn filled<'a>(
+    layout: &mut Layout<'a>,
+    tag: &Tag<'a>,
+    inside: &Children<'a>,
+    close: &'a str,
+    outside: Sides,
+) {
+    opening(layout, tag);
+    if must_break(tag, inside) {
+        layout.break_open();
+    }
+    let trims = display::trims_inside(tag.name);
+    // 行の中の要素では、外の後ろにある空白を、中に移さない。
+    let sides = if trims {
+        Sides::FREE
+    } else {
+        Sides {
+            after: outside.ends_line,
+            ..outside
+        }
+    };
+    let edge = |layout: &mut Layout<'a>, gap: Gap, is_line: bool| match gap {
+        _ if trims => layout.soft_line(),
+        Gap::None | Gap::Eaten if is_line => layout.soft_line(),
+        Gap::None | Gap::Eaten => {}
+        _ => layout.line(),
+    };
+    // いつも行を占めるものが端にあれば、画面に出ない所に改行を足す。
+    let last = inside.nodes.last();
+    let starts_line = sides.before && is_tall(&inside.nodes[0].node);
+    let ends_line = sides.after && last.is_some_and(|last| is_tall(&last.node));
+    let content = |layout: &mut Layout<'a>| {
+        edge(layout, inside.nodes[0].gap, starts_line);
+        layout.start();
+        between(layout, inside, false, sides);
+    };
+    let content = |layout: &mut Layout<'a>| {
+        if display::indents_children(tag.name) {
+            layout.indent(content);
+        } else {
+            content(layout);
+        }
+        if !close.is_empty() {
+            edge(layout, inside.end, ends_line);
+            closing(layout, close);
+        }
+    };
+    // 1 つだけの属性は折れないので、後ろの文を途中で折っても、長い行は収まらない。
+    if tag.attributes.len() == 1 {
+        layout.after_long(content);
+    } else {
+        content(layout);
+    }
 }
 
 /// 1 行に収まっても折るか。
@@ -79,15 +110,21 @@ fn must_break(tag: &Tag, inside: &Children) -> bool {
 /// `<name …>` か `<name … />`。
 pub fn opening<'a>(layout: &mut Layout<'a>, tag: &Tag<'a>) {
     let is_closed = tag.is_closed || display::is_void(tag.name);
-    layout.group(|layout| {
-        layout.text("<");
-        layout.text(tag.name);
-        attribute::attributes(layout, &tag.attributes, is_closed);
-        layout.text(if is_closed { "/>" } else { ">" });
+    layout.anchored(|layout| {
+        layout.group(|layout| {
+            layout.text("<");
+            layout.text(tag.name);
+            attribute::attributes(layout, &tag.attributes, is_closed);
+            layout.text(if is_closed { "/>" } else { ">" });
+        });
     });
 }
 
+/// `</name>`。省いてあれば、何も書かない。
 pub fn closing<'a>(layout: &mut Layout<'a>, name: &'a str) {
+    if name.is_empty() {
+        return;
+    }
     layout.text("</");
     layout.text(name);
     layout.text(">");
