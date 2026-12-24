@@ -1012,10 +1012,16 @@ impl<'ast, 'arena> Node<'ast, 'arena> {
         }
     }
 
+    #[inline]
     pub fn visit_children<F>(&self, mut f: F)
     where
         F: FnMut(Node<'ast, 'arena>),
     {
+        self.visit_children_with(&mut f);
+    }
+
+    /// The body of [`Self::visit_children`], compiled once instead of once per closure.
+    fn visit_children_with(&self, f: &mut dyn FnMut(Node<'ast, 'arena>)) {
         match &self {
             Node::Program(node) => {
                 for node in node.statements.as_slice() {
