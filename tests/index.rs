@@ -3,12 +3,14 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use mago_allocator::LocalArena;
 use php_taso_lsp::docblock::{TagKind, TypeSyntax, Typed, tags};
 use php_taso_lsp::index::{FileSummary, Index, summarize};
 use php_taso_lsp::parse::parse;
-use php_taso_lsp::project::php_files;
+use php_taso_lsp::project::{php_files, summarize_files};
+use php_taso_lsp::types::Type;
 
 /// 失敗しても消える一時ディレクトリ。
 struct Temporary(PathBuf);
@@ -204,9 +206,10 @@ class Full extends Base implements I1, I2, I3, I4, I5
     public $p5;
 
     public function m1($a, $b, $c, $d, $e) {}
-    public function m2() {}
-    public function m3() {}
-    public function m4() {}
+    public function m2(U1|U2|U3 $u) {}
+    public function m3(U1|U2|U3|U4|U5 $u) {}
+    /** @param Triple<U1, U2, U3> $t */
+    public function m4($t) {}
     public function m5() {}
 }
 ",
@@ -252,8 +255,175 @@ class Full extends Base implements I1, I2, I3, I4, I5
     exact!(docs.templates, 3);
     exact!(docs.ancestors, 3);
     exact!(docs.mixins, 3);
+    let parameter_type = |method: usize| &full.methods[method].parameters[0].r#type;
+    let Type::Union(union_of_three) = parameter_type(1) else {
+        panic!("{:?}", parameter_type(1));
+    };
+    exact!(union_of_three, 3);
+    let Type::Union(union_of_five) = parameter_type(2) else {
+        panic!("{:?}", parameter_type(2));
+    };
+    exact!(union_of_five, 5);
+    let Type::Class { arguments, .. } = parameter_type(3) else {
+        panic!("{:?}", parameter_type(3));
+    };
+    exact!(arguments, 3);
 
     assert!(spare.is_empty(), "{}", spare.join("\n"));
+}
+
+/// 同じ文字列を、いろいろな場所に書いた 2 つのファイル。
+const SHARING_SOURCES: [&str; 2] = [
+    r"<?php
+namespace Lib;
+
+/**
+ * @template TItem
+ * @method Item fetch()
+ */
+class Base
+{
+    public $owner;
+
+    /** @param TItem $item */
+    public function handle(Item $request, $item) {}
+
+    public function Run(Foo $value) {}
+}
+",
+    r"<?php
+namespace App;
+
+/**
+ * @template TItem
+ * @method \Lib\Item fetch()
+ */
+class Child extends \Lib\Base
+{
+    public $owner;
+
+    /**
+     * @param TItem $item
+     * @param \Lib\Item[] $list
+     * @param \Lib\Base<\Lib\Item> $box
+     */
+    public function handle(?\Lib\Item $request, $item, array $list, $box): \Lib\Item|\Lib\Base {}
+
+    public function run(\Lib\foo $value) {}
+}
+",
+];
+
+/// [`SHARING_SOURCES`] を書いて、まとめて要約する。
+fn summarize_sharing_sources(name: &str) -> Vec<FileSummary> {
+    let directory = Temporary::new(name);
+    let files: Vec<PathBuf> = ["Base.php", "Child.php"]
+        .into_iter()
+        .zip(SHARING_SOURCES)
+        .map(|(file, source)| {
+            let path = directory.write(file);
+            fs::write(&path, source).unwrap();
+            path
+        })
+        .collect();
+    let found = summarize_files(files.clone(), || {});
+    let (paths, summaries): (Vec<_>, Vec<_>) = found.into_iter().unzip();
+    assert_eq!(paths, files);
+    summaries
+}
+
+#[test]
+fn summarize_files_shares_equal_strings_between_files() {
+    let summaries = summarize_sharing_sources("index-sharing");
+    let base = &summaries[0].classes[0];
+    let child = &summaries[1].classes[0];
+    let class_name = |r#type: &Type| match r#type {
+        Type::Class { name, .. } => name.clone(),
+        other => panic!("{other:?}"),
+    };
+
+    let item = class_name(&base.methods[0].parameters[0].r#type);
+    let parameters = &child.methods[0].parameters;
+    let Type::Nullable(nullable) = &parameters[0].r#type else {
+        panic!("{:?}", parameters[0].r#type);
+    };
+    let Type::Array { value, .. } = &parameters[2].r#type else {
+        panic!("{:?}", parameters[2].r#type);
+    };
+    let Type::Class {
+        name: generic,
+        arguments,
+    } = &parameters[3].r#type
+    else {
+        panic!("{:?}", parameters[3].r#type);
+    };
+    let Type::Union(union) = &child.methods[0].returned else {
+        panic!("{:?}", child.methods[0].returned);
+    };
+    let base_docs = base.documented.as_ref().unwrap();
+    let child_docs = child.documented.as_ref().unwrap();
+    let Type::Template(template) = &parameters[1].r#type else {
+        panic!("{:?}", parameters[1].r#type);
+    };
+
+    let mut separate = Vec::new();
+    for (place, first, second) in [
+        ("parents", &base.name, &child.parents[0]),
+        ("method name", &base.methods[0].name, &child.methods[0].name),
+        (
+            "parameter name",
+            &base.methods[0].parameters[0].name,
+            &parameters[0].name,
+        ),
+        (
+            "property name",
+            &base.properties[0].name,
+            &child.properties[0].name,
+        ),
+        ("nullable", &item, &class_name(nullable)),
+        ("array value", &item, &class_name(value)),
+        ("generic name", &base.name, generic),
+        ("generic argument", &item, &class_name(&arguments[0])),
+        ("union", &item, &class_name(&union[0])),
+        ("union", &base.name, &class_name(&union[1])),
+        (
+            "@method name",
+            &base_docs.methods[0].name,
+            &child_docs.methods[0].name,
+        ),
+        (
+            "@method return",
+            &item,
+            &class_name(&child_docs.methods[0].returned),
+        ),
+        (
+            "@template name",
+            &base_docs.templates[0].name,
+            &child_docs.templates[0].name,
+        ),
+        ("@param template", &base_docs.templates[0].name, template),
+    ] {
+        assert_eq!(first, second, "{place}");
+        if !Arc::ptr_eq(first, second) {
+            separate.push(format!("{place}: {first}"));
+        }
+    }
+    assert!(separate.is_empty(), "{}", separate.join("\n"));
+
+    // 大文字と小文字だけが違う名前は、書かれたまま。
+    assert_eq!(&*base.methods[1].name, "Run");
+    assert_eq!(&*child.methods[1].name, "run");
+    let upper = class_name(&base.methods[1].parameters[0].r#type);
+    let lower = class_name(&child.methods[1].parameters[0].r#type);
+    assert_eq!(&*upper, "Lib\\Foo");
+    assert_eq!(&*lower, "Lib\\foo");
+}
+
+#[test]
+fn summarize_files_gives_the_same_summaries_as_summarizing_one_by_one() {
+    let summaries = summarize_sharing_sources("index-sharing-equal");
+
+    assert_eq!(summaries, SHARING_SOURCES.map(summary_of));
 }
 
 #[test]

@@ -7,6 +7,7 @@ use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Serialize};
 
+use crate::compact::{Compact, Strings, compact};
 use crate::php_value::{Scalar, float_to_string};
 
 /// 文字列のリテラルを表示するときの、最大のバイト数。
@@ -122,6 +123,85 @@ impl Conditional {
             is: map(&self.is),
             then: map(&self.then),
             otherwise: map(&self.otherwise),
+        }
+    }
+}
+
+compact!(Conditional {
+    subject,
+    negated,
+    is,
+    then,
+    otherwise
+});
+
+impl Compact for ArrayKey {
+    fn compact(&mut self, strings: &Strings) {
+        match self {
+            Self::Int(_) => {}
+            Self::String(key) => key.compact(strings),
+        }
+    }
+}
+
+impl Compact for Type {
+    fn compact(&mut self, strings: &Strings) {
+        // 種類を足したときに気づくように、`_` で済ませない。
+        match self {
+            Self::Missing
+            | Self::Mixed
+            | Self::Null
+            | Self::Void
+            | Self::Never
+            | Self::Bool
+            | Self::BoolLiteral(_)
+            | Self::Int
+            | Self::Float
+            | Self::FloatLiteral(_)
+            | Self::String
+            | Self::Object
+            | Self::Callable
+            | Self::Iterable
+            | Self::SelfClass
+            | Self::Static => {}
+            Self::IntLiteral { value: _, written } => written.compact(strings),
+            Self::ClassString(name) => name.compact(strings),
+            Self::StringLiteral(name) | Self::Template(name) | Self::TemplateClassString(name) => {
+                name.compact(strings);
+            }
+            Self::Array { key, value } | Self::TypedIterable { key, value } => {
+                key.compact(strings);
+                value.compact(strings);
+            }
+            Self::ArrayLiteral(items) => items.compact(strings),
+            Self::Class { name, arguments } => {
+                name.compact(strings);
+                arguments.compact(strings);
+            }
+            Self::Closure {
+                parameters,
+                returned,
+            }
+            | Self::TypedCallable {
+                parameters,
+                returned,
+            } => {
+                parameters.compact(strings);
+                returned.compact(strings);
+            }
+            Self::EnumCase { class, case } => {
+                class.compact(strings);
+                case.compact(strings);
+            }
+            Self::Nullable(inner) => inner.compact(strings),
+            Self::Union(types) | Self::Intersection(types) | Self::StaticOf(types) => {
+                types.compact(strings);
+            }
+            Self::Conditional(conditional) => conditional.compact(strings),
+            Self::Alias { class, name } => {
+                class.compact(strings);
+                name.compact(strings);
+            }
         }
     }
 }

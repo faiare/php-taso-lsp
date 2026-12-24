@@ -20,6 +20,7 @@ use super::{
     FunctionDocs, Parameter, Property, Template, TraitAlias, Visibility, Words, attribute_target,
     local_names,
 };
+use crate::compact::{Compact, Strings};
 use crate::docblock::{Name, Tag, TagKind, TypeSyntax, tags};
 use crate::documented::{DocScope, LocalNames};
 use crate::framework::{facts, passed, views};
@@ -31,6 +32,11 @@ use crate::types::Type;
 /// ファイルの宣言を集める。
 #[must_use]
 pub fn summarize(program: &Program) -> FileSummary {
+    summarize_with(program, &Strings::default())
+}
+
+/// [`summarize`] と同じ。同じ `strings` を使う要約の間で、文字列を共有する。
+pub(crate) fn summarize_with(program: &Program, strings: &Strings) -> FileSummary {
     let mut collector = Collector {
         source: program.source_text,
         trivia: program.trivia.as_slice(),
@@ -55,40 +61,8 @@ pub fn summarize(program: &Program) -> FileSummary {
     if may_render && let Some(renderer) = views::collect(program) {
         summary.framework.get_or_insert_default().renderer = Some(renderer);
     }
-    drop_spare_capacity(&mut summary);
+    summary.compact(strings);
     summary
-}
-
-/// `Vec` の余りの容量を手放す。要約はずっと持ち続け、余りは全体の 2 割を超える。
-fn drop_spare_capacity(summary: &mut FileSummary) {
-    fn in_functions(functions: &mut Vec<Function>) {
-        functions.shrink_to_fit();
-        for function in functions {
-            function.parameters.shrink_to_fit();
-        }
-    }
-
-    summary.classes.shrink_to_fit();
-    summary.constants.shrink_to_fit();
-    in_functions(&mut summary.functions);
-    for class in &mut summary.classes {
-        class.parents.shrink_to_fit();
-        class.interfaces.shrink_to_fit();
-        class.traits.shrink_to_fit();
-        class.excluded.shrink_to_fit();
-        class.aliases.shrink_to_fit();
-        class.properties.shrink_to_fit();
-        class.constants.shrink_to_fit();
-        in_functions(&mut class.methods);
-        if let Some(docs) = &mut class.documented {
-            docs.templates.shrink_to_fit();
-            docs.aliases.shrink_to_fit();
-            docs.ancestors.shrink_to_fit();
-            docs.mixins.shrink_to_fit();
-            docs.properties.shrink_to_fit();
-            in_functions(&mut docs.methods);
-        }
-    }
 }
 
 struct Collector<'a> {

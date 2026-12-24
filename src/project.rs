@@ -11,7 +11,8 @@ use mago_allocator::LocalArena;
 use rayon::Scope;
 use rayon::prelude::*;
 
-use crate::index::{FileSummary, Index, summarize};
+use crate::compact::Strings;
+use crate::index::{FileSummary, Index, summarize_with};
 use crate::parse::Syntax;
 use crate::stubs;
 
@@ -90,7 +91,18 @@ fn is_php(path: &Path) -> bool {
 /// ソースの宣言。解析が落ちたら `None`（1 つのファイルのために、ほかを巻き込まない）。
 #[must_use]
 pub fn summarize_source(arena: &LocalArena, source: &[u8], syntax: Syntax) -> Option<FileSummary> {
-    catch_unwind(AssertUnwindSafe(|| summarize(syntax.parse(arena, source)))).ok()
+    summarize_sharing(arena, source, syntax, &Strings::default())
+}
+
+/// [`summarize_source`] と同じ。同じ `strings` を使う要約の間で、文字列を共有する。
+fn summarize_sharing(
+    arena: &LocalArena,
+    source: &[u8],
+    syntax: Syntax,
+    strings: &Strings,
+) -> Option<FileSummary> {
+    let summarize = || summarize_with(syntax.parse(arena, source), strings);
+    catch_unwind(AssertUnwindSafe(summarize)).ok()
 }
 
 /// ファイルの内容。読めないか、[`MAX_SIZE`] を超えるなら `None`。
@@ -111,11 +123,12 @@ fn read(path: &Path) -> Option<Vec<u8>> {
 ///
 /// `done` は、1 つ終わるごとに呼ぶ。
 pub fn summarize_files(files: Vec<PathBuf>, done: impl Fn() + Sync) -> Vec<(PathBuf, FileSummary)> {
+    let strings = Strings::default();
     files
         .into_par_iter()
         .map_init(LocalArena::new, |arena, path| {
-            let summary =
-                read(&path).and_then(|source| summarize_source(arena, &source, Syntax::of(&path)));
+            let summary = read(&path)
+                .and_then(|source| summarize_sharing(arena, &source, Syntax::of(&path), &strings));
             arena.reset();
             done();
             Some((path, summary?))
