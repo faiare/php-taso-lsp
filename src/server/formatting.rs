@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use super::php_files;
 use super::position::Positions;
 use super::query::{Client, Snapshot};
-use crate::formatting::{Options, Style, format};
+use crate::formatting::template::is_left_alone;
+use crate::formatting::{Options, Style, format, format_blade};
 use crate::keys::App;
 use crate::parse::{Syntax, TextRange};
 
@@ -24,7 +25,8 @@ pub fn edits(
     asked: &FormattingOptions,
     client: Client,
 ) -> Value {
-    if Syntax::of(path).is_blade() || php_files::contains(path) {
+    let is_blade = Syntax::of(path).is_blade();
+    if php_files::contains(path) || is_blade && is_left_alone(path) {
         return Value::Null;
     }
     let source = snapshot.source(path);
@@ -41,7 +43,12 @@ pub fn edits(
         tab_width: usize::try_from(asked.tab_size).unwrap_or(usize::MAX),
         uses_tabs: !asked.insert_spaces,
     };
-    let Some(edits) = format(text, range, options) else {
+    let edits = if is_blade {
+        format_blade(text, range, options)
+    } else {
+        format(text, range, options)
+    };
+    let Some(edits) = edits else {
         return Value::Null;
     };
     let offsets = edits
