@@ -23,7 +23,7 @@ use php_taso_lsp::tokens::tokens;
 use php_taso_lsp::types::Type;
 use serde_json::json;
 
-use client::{Client, at, project};
+use client::{Client, at, project, uri};
 
 #[allow(dead_code, reason = "一部の項目だけを使う")]
 mod client;
@@ -423,6 +423,41 @@ fn formatting_extreme_but_valid_code_does_not_overflow() {
             }
         }
     });
+}
+
+/// HTML と、その中の PHP の、深い入れ子。
+#[test]
+fn formatting_extreme_templates_does_not_overflow() {
+    let root = project("extreme_templates", &[]);
+    let mut client = Client::open(&root, &json!({}));
+    for depth in [100, 1_000, 20_000] {
+        let nested = |open: &str, close: &str| open.repeat(depth) + &close.repeat(depth);
+        let value = nested("[", "]");
+        for (name, text) in [
+            ("a.blade.php", format!("<p>{{{{ !{value} }}}}</p>\n")),
+            ("a.blade.php", format!("@if(!{value}) @endif\n")),
+            ("a.blade.php", format!("@php\n$a = {value};\n@endphp\n")),
+            ("a.blade.php", format!("<x-a :b=\"{value}\" />\n")),
+            ("a.blade.php", nested("<div>", "</div>")),
+            ("a.blade.php", nested("@if(1) ", "@endif ")),
+            ("b.php", format!("<p><?= {value} ?></p>\n")),
+            (
+                "b.php",
+                nested("<?php if (1): ?>", "<?php endif ?>") + "<p></p>\n",
+            ),
+        ] {
+            let path = root.join(name);
+            client.did_open(&path, &text);
+            // 答えは問わない。
+            client.request(
+                "textDocument/formatting",
+                &json!({
+                    "textDocument": {"uri": uri(&path)},
+                    "options": {"tabSize": 4, "insertSpaces": true},
+                }),
+            );
+        }
+    }
 }
 
 /// 実装を探すときの、呼び出しの左の式と、長い継承。

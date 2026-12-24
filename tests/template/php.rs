@@ -101,18 +101,3 @@ fn statements_are_arranged_like_a_file() {
         ),
     ]);
 }
-
-#[test]
-fn deep_nesting_ends() {
-    for depth in [100, 1_000, 20_000] {
-        let nested = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
-        for source in [
-            format!("{{{{ !{nested} }}}}"),
-            format!("@if(!{nested}) @endif"),
-            format!("@php\n$a = {nested};\n@endphp"),
-        ] {
-            // 答えは問わない。
-            let _ = blade(&source);
-        }
-    }
-}

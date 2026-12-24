@@ -229,6 +229,8 @@ impl<'a> Layout<'a> {
             shape,
         };
         let mut anchored: Vec<usize> = Vec::new();
+        // 最後に終わった、行の途中から始まるものの、終わった行と字下げ。
+        let mut last_anchor = (usize::MAX, 0);
         // 開いているまとまりを折るかと、その中の最後の区切りのある行。
         let mut open: Vec<(bool, usize)> = vec![(true, 0)];
         for (at, step) in self.steps.iter().enumerate() {
@@ -269,10 +271,19 @@ impl<'a> Layout<'a> {
                 Step::Anchor => {
                     anchored.push(output.indent);
                     if !output.is_at_start() {
-                        output.indent = output.line_indent;
+                        // 空白なしで続くものは、前のものと揃える。前のものが折った行から数えると、続くたびに深くなる。
+                        let (line, indent) = last_anchor;
+                        output.indent = if line == output.line {
+                            indent
+                        } else {
+                            output.line_indent
+                        };
                     }
                 }
-                Step::Release => output.indent = anchored.pop().unwrap_or_default(),
+                Step::Release => {
+                    last_anchor = (output.line, output.indent);
+                    output.indent = anchored.pop().unwrap_or_default();
+                }
                 Step::Discount if is_broken && !self.fits(at + 1, output.left()) => {
                     let start = output.line_indent * shape.tab_width;
                     output.discount = output.column.saturating_sub(start);

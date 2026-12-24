@@ -193,3 +193,14 @@ fn the_comparison_finds_moved_spaces() {
         "@if(1) @if(2) x @else a<b>c</b> @endif @endif"
     ));
 }
+
+/// 前のものが折り返した行から数えると、続くたびに深くなり、結果が長さの 2 乗で増える。
+#[test]
+fn elements_that_follow_each_other_are_indented_alike() {
+    let element = "<b>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbb ccc</b>";
+    let formatted = blade(&element.repeat(50)).unwrap();
+    let mut lines = formatted.lines();
+    assert!(lines.next().unwrap().starts_with("<b>"));
+    let depth = |line: &str| line.len() - line.trim_start().len();
+    assert!(lines.all(|line| depth(line) == 4), "{formatted}");
+}
