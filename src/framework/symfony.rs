@@ -469,9 +469,9 @@ impl<'a> Symfony<'a> {
     fn user(&self) -> Option<Type> {
         let user = self.user.get_or_init(|| {
             let config = self.root()?.join("config");
-            let files = self.index.paths().filter(|path| path.starts_with(&config));
-            let files = files.filter_map(|path| self.index.file(path)?.framework.as_ref());
-            let mut classes = files.flat_map(|file| &file.user_classes);
+            let files = self.index.user_classes();
+            let files = files.filter(|(path, _)| path.starts_with(&config));
+            let mut classes = files.flat_map(|(_, classes)| classes);
             let user = classes.next()?.as_ref()?;
             if classes.any(|other| other.as_ref() != Some(user)) {
                 return None;
