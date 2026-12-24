@@ -14,6 +14,12 @@ use php_taso_lsp::parse::{Syntax, TextRange, parse};
 use php_taso_lsp::project::summarize_source;
 use php_taso_lsp::references::{Project, find};
 use php_taso_lsp::types::Type;
+use serde_json::json;
+
+use client::{Client, at, project};
+
+#[allow(dead_code, reason = "一部の項目だけを使う")]
+mod client;
 
 /// サーバーと同じ大きさ（`src/server/mod.rs` の `STACK`）。
 const STACK: usize = 256 << 20;
@@ -312,4 +318,36 @@ fn unfinished_templates_are_read_once() {
             }
         }
     });
+}
+
+/// 実装を探すときの、呼び出しの左の式と、長い継承。
+#[test]
+fn implementations_in_extreme_code_are_answered() {
+    let call = "$a->m()";
+    let mut sources: Vec<String> = ["->b($a)", " . $a", "[1]"]
+        .iter()
+        .map(|link| format!("$a{}; {call};", link.repeat(REPEATED)))
+        .collect();
+    for (opening, closing) in [("f(", ")"), ("[", "]"), ("fn() => ", ""), ("{", "}")] {
+        let (opening, closing) = (opening.repeat(NESTED), closing.repeat(NESTED));
+        sources.push(format!("{opening}{call}{closing};"));
+    }
+    let chain: String = (1..1000)
+        .map(|n| format!("class C{n} extends C{} {{}} ", n - 1))
+        .collect();
+    let root = project("extreme_implementations", &[]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    for source in sources {
+        let text = format!(
+            "<?php interface I {{ function m(); }} class C0 implements I {{ function m() {{}} }} {chain}\nfunction f(I $a) {{ {source} }}"
+        );
+        client.did_open(&path, &text);
+        let line = text.lines().nth(1).unwrap();
+        // 深すぎる所は読まないので、答えの中身は問わない。
+        let column = line.rfind("m()").unwrap();
+        client.request("textDocument/implementation", &at(&path, 1, column));
+        let found = client.request("textDocument/implementation", &at(&path, 0, 29));
+        assert_eq!(found.as_array().unwrap().len(), 1);
+    }
 }

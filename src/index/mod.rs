@@ -208,6 +208,8 @@ pub struct Function {
     pub protected: bool,
     /// `@method` では、`static` と書いてあるか。
     pub r#static: bool,
+    /// 中身のないメソッドか。インターフェースのものも含む。
+    pub r#abstract: bool,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]

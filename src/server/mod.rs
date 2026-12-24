@@ -6,6 +6,7 @@
 mod completion;
 mod diagnostics;
 mod documentation;
+mod implementation;
 mod moved;
 mod php_files;
 mod pointed;
@@ -31,20 +32,20 @@ use lsp_types::notification::{
     DidOpenTextDocument, Exit, Initialized, Notification as _, Progress, ShowMessage,
 };
 use lsp_types::request::{
-    Completion, DocumentDiagnosticRequest, DocumentHighlightRequest, GotoDefinition, HoverRequest,
-    Initialize, PrepareRenameRequest, References, RegisterCapability, Rename, Request as _,
-    ResolveCompletionItem, Shutdown, SignatureHelpRequest, WillRenameFiles, WorkDoneProgressCreate,
-    WorkspaceDiagnosticRefresh,
+    Completion, DocumentDiagnosticRequest, DocumentHighlightRequest, GotoDefinition,
+    GotoImplementation, HoverRequest, Initialize, PrepareRenameRequest, References,
+    RegisterCapability, Rename, Request as _, ResolveCompletionItem, Shutdown,
+    SignatureHelpRequest, WillRenameFiles, WorkDoneProgressCreate, WorkspaceDiagnosticRefresh,
 };
 use lsp_types::{
     CompletionOptions, DiagnosticOptions, DiagnosticServerCapabilities,
     DidChangeWatchedFilesRegistrationOptions, FileSystemWatcher, GlobPattern,
-    HoverProviderCapability, InitializeResult, MessageType, NumberOrString, OneOf, Position,
-    ProgressParams, ProgressParamsValue, Registration, RegistrationParams, RenameOptions,
-    ServerCapabilities, ServerInfo, ShowMessageParams, SignatureHelpOptions,
-    TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind,
-    TextDocumentSyncOptions, Uri, VersionedTextDocumentIdentifier, WatchKind, WorkDoneProgress,
-    WorkDoneProgressBegin, WorkDoneProgressCreateParams, WorkDoneProgressEnd,
+    HoverProviderCapability, ImplementationProviderCapability, InitializeResult, MessageType,
+    NumberOrString, OneOf, Position, ProgressParams, ProgressParamsValue, Registration,
+    RegistrationParams, RenameOptions, ServerCapabilities, ServerInfo, ShowMessageParams,
+    SignatureHelpOptions, TextDocumentPositionParams, TextDocumentSyncCapability,
+    TextDocumentSyncKind, TextDocumentSyncOptions, Uri, VersionedTextDocumentIdentifier, WatchKind,
+    WorkDoneProgress, WorkDoneProgressBegin, WorkDoneProgressCreateParams, WorkDoneProgressEnd,
     WorkDoneProgressOptions, WorkDoneProgressReport,
 };
 use mago_allocator::LocalArena;
@@ -319,6 +320,7 @@ impl Server {
                     },
                 )),
                 definition_provider: Some(OneOf::Left(true)),
+                implementation_provider: Some(ImplementationProviderCapability::Simple(true)),
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
                 completion_provider: Some(CompletionOptions {
                     resolve_provider: Some(true),
@@ -410,6 +412,8 @@ impl Server {
         let asked = match request.method.as_str() {
             GotoDefinition::METHOD => params::<GotoDefinition>(request.params)
                 .map(|params| (Kind::Definition, params.text_document_position_params)),
+            GotoImplementation::METHOD => params::<GotoImplementation>(request.params)
+                .map(|params| (Kind::Implementation, params.text_document_position_params)),
             HoverRequest::METHOD => params::<HoverRequest>(request.params)
                 .map(|params| (Kind::Hover, params.text_document_position_params)),
             DocumentHighlightRequest::METHOD => params::<DocumentHighlightRequest>(request.params)

@@ -56,6 +56,7 @@ fn only_what_is_used_is_announced() {
                 "definitionProvider": true,
                 "documentHighlightProvider": true,
                 "hoverProvider": true,
+                "implementationProvider": true,
                 "completionProvider": {
                     "resolveProvider": true,
                     "triggerCharacters": [">", ":", "$", "\\", "@", "'", "\"", ".", "-"],
@@ -1896,6 +1897,242 @@ class Stringable {}
         client.hover(&path, place(text, "getMessage")),
         "Exception::getMessage(): string"
     );
+}
+
+const REPOSITORIES: &str = "<?php
+interface Repository { function find(); }
+interface UserRepository extends Repository {}
+interface Unused { function none(); }
+abstract class Base { function find() { return 1; } abstract function save(); }
+trait Saves { function save() {} abstract function find(); private function own() {} }
+class Users extends Base implements UserRepository { use Saves; }
+class CachedUsers extends Users { function find() {} private function hidden() {} }
+class Posts implements Repository { use Finds { look as find; } }
+trait Finds { function look() {} }
+enum Fixed implements Repository { case A; function find() {} }
+class Hiding extends CachedUsers { function hidden() {} static function make() { return new static; } }
+class Making extends Hiding { static function make() { parent::make(); static::make(); } }
+";
+
+/// 実装の、書かれている行の番号と、名前の列から後の 1 語。
+fn implemented(client: &mut Client, path: &Path, place: (usize, usize)) -> Vec<String> {
+    let found = client.request("textDocument/implementation", &at(path, place.0, place.1));
+    let texts = pointed_texts(&found).into_iter().map(|(_, text)| text);
+    let lines = found.as_array().unwrap().iter();
+    lines
+        .zip(texts)
+        .map(|(location, text)| {
+            let word = text.split(|c: char| !c.is_alphanumeric()).next().unwrap();
+            format!("{} {word}", location["range"]["start"]["line"])
+        })
+        .collect()
+}
+
+#[test]
+fn implementations_are_found_below() {
+    let used = "<?php
+class Service {
+    function __construct(private UserRepository $users, private Repository $all, private Unused $unused) {}
+    function run(Users|Posts $either, Base $base, ?Making $making) {
+        $this->users->find();
+        $this->all?->find();
+        $this->unused->none();
+        $either->find();
+        $base->save();
+        $making?->make();
+        Hiding::make();
+        $this->users->find(...);
+        $this->gone->find();
+        $making->hidden();
+    }
+}
+";
+    let root = project(
+        "implementations",
+        &[("a.php", REPOSITORIES), ("b.php", used)],
+    );
+    let (declared, using) = (root.join("a.php"), root.join("b.php"));
+    let mut client = Client::open(&root, &json!({}));
+    for (path, text, needle, skip, expected) in [
+        // クラス。間のインターフェースは除き、間接のものを含める。
+        (
+            &declared,
+            REPOSITORIES,
+            "Repository {",
+            0,
+            "6 Users,7 CachedUsers,8 Posts,10 Fixed,11 Hiding,12 Making",
+        ),
+        (
+            &declared,
+            REPOSITORIES,
+            "UserRepository extends",
+            0,
+            "6 Users,7 CachedUsers,11 Hiding,12 Making",
+        ),
+        (
+            &declared,
+            REPOSITORIES,
+            "Base {",
+            0,
+            "6 Users,7 CachedUsers,11 Hiding,12 Making",
+        ),
+        (&declared, REPOSITORIES, "Finds {", 0, "8 Posts"),
+        // 下に何もなければ、具体的なものだけが自分自身。
+        (&declared, REPOSITORIES, "Posts implements", 0, "8 Posts"),
+        (&declared, REPOSITORIES, "Unused {", 0, ""),
+        // メソッド。継承した中身と、トレイトの別名を含める。
+        (
+            &declared,
+            REPOSITORIES,
+            "find();",
+            0,
+            "4 find,7 find,9 look,10 find",
+        ),
+        (&declared, REPOSITORIES, "none()", 0, ""),
+        (&declared, REPOSITORIES, "find() { return", 0, "7 find"),
+        (&declared, REPOSITORIES, "save(); }", 0, "5 save"),
+        (
+            &declared,
+            REPOSITORIES,
+            "abstract function find();",
+            18,
+            "4 find,7 find",
+        ),
+        (&declared, REPOSITORIES, "look() {}", 0, "9 look"),
+        // `private` は上書きできない。
+        (&declared, REPOSITORIES, "hidden() {} }", 0, "7 hidden"),
+        (&declared, REPOSITORIES, "parent::make", 8, "11 make"),
+        (&declared, REPOSITORIES, "static::make", 8, "12 make"),
+        // 呼び出しでは、値の型より下だけ。
+        (&using, used, "users->find();", 7, "4 find,7 find"),
+        (&using, used, "find(...)", 0, "4 find,7 find"),
+        (
+            &using,
+            used,
+            "all?->find",
+            6,
+            "4 find,7 find,9 look,10 find",
+        ),
+        (&using, used, "unused->none", 8, ""),
+        (&using, used, "base->save", 6, "5 save"),
+        (&using, used, "making?->make", 9, "12 make"),
+        (&using, used, "Hiding::make", 8, "11 make"),
+        (&using, used, "Hiding::make", 0, "12 Making"),
+        (&using, used, "this->users", 1, "1 Service"),
+        // 分からないものと、実装のないもの。
+        (&using, used, "either->find", 8, ""),
+        (&using, used, "gone->find", 6, ""),
+        (&using, used, "users->find();", 0, ""),
+        (&using, used, "function run", 0, ""),
+    ] {
+        let (line, column) = place(text, needle);
+        let found = implemented(&mut client, path, (line, column + skip));
+        assert_eq!(found.join(","), expected, "{needle}");
+    }
+}
+
+#[test]
+fn implementations_are_at_their_current_places() {
+    let root = project(
+        "moved_implementations",
+        &[
+            ("a.php", "<?php\ninterface I { function m(); }\n"),
+            ("b.php", "<?php\nclass B implements I { function m() {} }\n"),
+        ],
+    );
+    let path = root.join("a.php");
+    let mut client = Client::open(
+        &root,
+        &json!({"textDocument": {"implementation": {"linkSupport": true}}}),
+    );
+    client.hover(&path, (1, 10));
+    // 知らせなしに変わったファイルも、いまの位置で答える。
+    let text = "<?php\n\n\nclass B implements I { function m() {} }\n";
+    fs::write(root.join("b.php"), text).unwrap();
+    for (column, before) in [(10, "class "), (23, "class B implements I { function ")] {
+        let found = client.request("textDocument/implementation", &at(&path, 1, column));
+        let range = |line: usize, start: usize| {
+            json!({
+                "start": {"line": line, "character": start},
+                "end": {"line": line, "character": start + 1},
+            })
+        };
+        assert_eq!(
+            found,
+            json!([{
+                "originSelectionRange": range(1, column),
+                "targetUri": uri(&root.join("b.php")),
+                "targetRange": range(3, before.len()),
+                "targetSelectionRange": range(3, before.len()),
+            }])
+        );
+    }
+    // `definition` は宣言していないので、`Location` のまま。
+    assert_eq!(client.defined(&path, (1, 10)), [("a.php".into(), 1)]);
+}
+
+#[test]
+fn implementations_go_through_declarations_of_php() {
+    let text = "<?php
+class Items extends ArrayObject { function count(): int { return 0; } }
+class Failed extends RuntimeException {}
+function f(Countable $all, Throwable $error) { $all->count(); $error->getMessage(); }
+";
+    let root = project("php_implementations", &[("a.php", text)]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    let mut ask = |needle: &str, skip: usize| {
+        let (line, column) = place(text, needle);
+        let params = at(&path, line, column + skip);
+        pointed_texts(&client.request("textDocument/implementation", &params))
+    };
+    // プロジェクトのものが先。
+    for (needle, skip, own, builtin) in [
+        ("Countable", 0, "Items extends", "ArrayObject implements"),
+        ("all->count", 5, "count(): int { return 0", "count()"),
+        ("Throwable", 0, "Failed extends", "RuntimeException extends"),
+    ] {
+        let found = ask(needle, skip);
+        assert!(
+            found[0].0 == path && found[0].1.starts_with(own),
+            "{found:?}"
+        );
+        let rest = &found[1..];
+        assert!(rest.iter().all(|(file, _)| *file != path), "{found:?}");
+        assert!(
+            rest.iter().any(|(_, text)| text.starts_with(builtin)),
+            "{found:?}"
+        );
+    }
+    // 上書きのないものは、受け継いだ宣言だけ。
+    let found = ask("error->getMessage", 7);
+    assert!(!found.is_empty() && found.iter().all(|(_, text)| text.starts_with("getMessage")));
+}
+
+#[test]
+fn long_searches_of_implementations_can_be_cancelled() {
+    let classes: String = (0..3000)
+        .map(|n| {
+            format!(
+                "class C{n} extends P{n} implements I {{}}\nclass P{n} {{ function m() {{}} }}\n"
+            )
+        })
+        .collect();
+    let text = format!("<?php\ninterface I {{ function m(); }}\n{classes}");
+    let root = project("many_implementations", &[("a.php", &text)]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    client.hover(&path, (1, 10));
+    let params = at(&path, 1, 23);
+    let search = client.send("textDocument/implementation", &params);
+    let cancelled = client.send("textDocument/implementation", &params);
+    client.notify("$/cancelRequest", &json!({"id": cancelled}));
+    assert_eq!(
+        client.response(cancelled)["error"]["code"],
+        REQUEST_CANCELLED
+    );
+    let found = client.response(search);
+    assert_eq!(found["result"].as_array().unwrap().len(), 3000);
 }
 
 /// 検索に時間のかかるプロジェクト。どのファイルも `A::run` を 1 回使う。
