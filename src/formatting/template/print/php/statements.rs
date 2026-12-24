@@ -5,7 +5,9 @@ use mago_formatter::settings::FormatSettings;
 use mago_syntax::token::TokenKind as T;
 
 use crate::formatting::template::layout::Line;
-use crate::formatting::template::tokens::{Token, is_same_program, tokens};
+use crate::formatting::template::tokens::{
+    Program, Token, is_parenthesis, is_same_program, tokens,
+};
 use crate::formatting::{Options, PASSES, Style, arranged, copies_too_much, settings};
 use crate::parse::parse;
 
@@ -16,11 +18,12 @@ pub fn format(body: &str) -> Option<Vec<Line>> {
     if body.is_empty() {
         return None;
     }
-    let code = prepared(body)?;
-    {
-        let arena = LocalArena::new();
-        let program = parse(&arena, code.as_bytes());
-        if program.has_errors() || copies_too_much(program) {
+    let mut code = prepared(body)?;
+    // 最後の `;` は省ける。
+    let is_open = !is_whole(&code);
+    if is_open {
+        code.push(';');
+        if !is_whole(&code) {
             return None;
         }
     }
@@ -39,7 +42,7 @@ pub fn format(body: &str) -> Option<Vec<Line>> {
         preserve_redundant_logical_binary_expression_parentheses: true,
         ..shared
     };
-    let mut output = code;
+    let mut output = code.clone();
     for _ in 0..PASSES {
         let once = arranged(&output, settings)?;
         if once == output {
@@ -47,10 +50,20 @@ pub fn format(body: &str) -> Option<Vec<Line>> {
         }
         output = once;
     }
-    let output = finished(&output, &documents)?;
-    let inside = output.trim_end().strip_prefix("<?php")?;
+    let output = parenthesized(&code, &finished(&output, &documents)?)?;
+    let mut inside = output.trim_end().strip_prefix("<?php")?;
+    if is_open {
+        inside = inside.strip_suffix(';')?;
+    }
     let inside = inside.trim_start_matches('\n');
     is_same_program(body, inside).then(|| lines(inside))?
+}
+
+/// 誤りがなく、整形しても遅くならないか。
+fn is_whole(code: &str) -> bool {
+    let arena = LocalArena::new();
+    let program = parse(&arena, code.as_bytes());
+    !program.has_errors() && !copies_too_much(program)
 }
 
 /// `mago-formatter` の扱わない書き換えをした、PHP のファイル。
@@ -129,6 +142,40 @@ fn finished(output: &str, documents: &[String]) -> Option<String> {
     }
     finished.push_str(&output[copied..]);
     Some(finished)
+}
+
+/// `output` の括弧を、`code` に書かれたとおりに戻す。`mago-formatter` は、要らない括弧を除き、読みやすくする
+/// 括弧を足す。
+fn parenthesized(code: &str, output: &str) -> Option<String> {
+    let written = Program::of(tokens(code)?).tokens;
+    let printed = Program::of(tokens(output)?).tokens;
+    let mut result = String::with_capacity(output.len());
+    let (mut copied, mut end) = (0, 0);
+    let mut printed = printed.iter().peekable();
+    for token in &written {
+        if !is_parenthesis(token.kind) {
+            while let Some(added) = printed.next_if(|next| is_parenthesis(next.kind)) {
+                result.push_str(&output[copied..added.start]);
+                copied = added.end();
+            }
+        }
+        if let Some(same) = printed.next_if(|next| next.is_same(token)) {
+            end = same.end();
+            continue;
+        }
+        let at = match token.kind {
+            T::LeftParenthesis => printed.peek()?.start,
+            T::RightParenthesis => end,
+            _ => return None,
+        };
+        if at > copied {
+            result.push_str(&output[copied..at]);
+            copied = at;
+        }
+        result.push_str(token.text);
+    }
+    result.push_str(&output[copied..]);
+    Some(result)
 }
 
 /// 次の `class` が `new class` か。間には修飾子がある。

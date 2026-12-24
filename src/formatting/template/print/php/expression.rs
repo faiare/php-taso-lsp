@@ -9,7 +9,7 @@ use mago_syntax::token::TokenKind as T;
 
 use super::settled::is_settled;
 use crate::formatting::template::layout::Line;
-use crate::formatting::template::tokens::{Token, is_closer, is_opener, tokens};
+use crate::formatting::template::tokens::{Token, is_closer, is_opener, is_parenthesis, tokens};
 use crate::formatting::{Options, Style, copies_too_much, printed, settings};
 use crate::parse::parse;
 
@@ -30,7 +30,8 @@ pub fn format(body: &str, place: Place) -> Option<Vec<Line>> {
     if code.is_empty() {
         return None;
     }
-    if is_settled(code) && (code.len() == body.len() || !body.contains('\n')) {
+    // 引数は、括弧のすぐ内側の改行も残すので、改行があれば行に分ける。
+    if is_settled(code) && (place != Place::Arguments || !body.contains('\n')) {
         return Some(vec![Line {
             level: 0,
             text: code.to_owned(),
@@ -73,7 +74,7 @@ fn suits(code: &str, before: &str, after: &str) -> bool {
         ("", "endforeach;") => code.ends_with(':') && code.starts_with("foreach"),
         ("", "endfor;") => code.ends_with(':') && code.starts_with("for"),
         ("", "endwhile;") => code.ends_with(':') && code.starts_with("while"),
-        _ => !code.contains(';') || code.contains(['{', '\'', '"', '/', '#']),
+        _ => true,
     }
 }
 
@@ -152,8 +153,8 @@ fn align<'a>(
     let is_assignment = matches!(written, [variable, equal, ..]
         if variable.kind == T::Variable && equal.kind == T::Equal);
     let mut aligned: Vec<Aligned> = Vec::with_capacity(written.len());
-    // 突き合わせた、すぐ前の字句。
-    let mut matched: Option<(&Token, &Token)> = None;
+    // すぐ前の字句と組になった、整形した字句。
+    let mut matched: Option<&Token> = None;
     let mut skipped = 0;
     for (at, token) in written.iter().enumerate() {
         if skipped > 0 {
@@ -188,7 +189,11 @@ fn align<'a>(
             continue;
         }
         let closes = is_closer(token.kind);
-        if closes && printed.peek().is_some_and(|next| next.kind == T::Comma) {
+        let mut ahead = printed.clone();
+        if closes
+            && ahead.next().is_some_and(|next| next.kind == T::Comma)
+            && ahead.next().is_some_and(|next| is_closer(next.kind))
+        {
             printed.next();
             let before = aligned.iter().rposition(|before| !before.kind.is_comment());
             if token.kind == T::RightBracket
@@ -207,6 +212,12 @@ fn align<'a>(
                     },
                 );
             }
+            matched = None;
+        }
+        // `mago-formatter` が足した括弧。
+        while !is_parenthesis(token.kind)
+            && printed.next_if(|next| is_parenthesis(next.kind)).is_some()
+        {
             matched = None;
         }
         let Some(same) = printed.next_if(|next| next.is_same(token)) else {
@@ -245,7 +256,7 @@ fn align<'a>(
             (Between::Line(_), _) => between,
             // `.` の前後は、書かれたままにする。
             _ if is_dot(token.kind) || previous.is_some_and(is_dot) => between,
-            (_, Some((_, before))) => {
+            (_, Some(before)) => {
                 let gap = &output[before.end()..same.start];
                 if gap.contains('\n') {
                     unfolded(before.kind, same.kind)
@@ -264,7 +275,7 @@ fn align<'a>(
             same.text
         };
         push(&mut aligned, between, text);
-        matched = Some((token, same));
+        matched = Some(same);
     }
     Some(aligned)
 }
@@ -349,11 +360,10 @@ impl<'a> Lines<'a> {
                 text: String::new(),
             });
         }
-        let is_apart = starts_line || self.place == Place::Own && self.starts_line();
         let mut brackets = vec![Bracket {
             outside: 0,
             inside: first,
-            start: is_apart.then(|| self.column(self.tokens[0].start)),
+            start: starts_line.then(|| self.column(self.tokens[0].start)),
         }];
         let mut previous: Option<T> = None;
         for token in &self.tokens {
@@ -424,11 +434,5 @@ impl<'a> Lines<'a> {
             });
         }
         lines
-    }
-
-    /// 最初の字句が、行の始まりに書いてあるか。
-    fn starts_line(&self) -> bool {
-        let before = &self.code[..self.tokens[0].start];
-        before.trim_end_matches([' ', '\t']).ends_with('\n')
     }
 }

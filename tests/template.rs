@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 use std::{env, fs};
 
 use php_taso_lsp::formatting::template::{format, is_left_alone};
+use rayon::prelude::*;
+
+#[path = "template/php.rs"]
+mod php;
 
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -155,8 +159,15 @@ fn repeated_unfinished_parts_do_not_take_long() {
         "@switch(1) @case(1) ",
         "<b>a</b>",
         "<p @x ",
+        "{{ !$a }}",
+        "{{ [",
+        "{{ $a\n->b }}",
+        "@if(!$a",
+        "@php $a=1; @endphp",
+        "@php\n$a=1;\n@endphp",
+        "<?php $a=1; ?>",
     ];
-    for part in parts {
+    parts.par_iter().for_each(|part| {
         let source = part.repeat(200_000 / part.len());
         let began = Instant::now();
         for is_blade in [true, false] {
@@ -165,5 +176,5 @@ fn repeated_unfinished_parts_do_not_take_long() {
         }
         let elapsed = began.elapsed();
         assert!(elapsed < Duration::from_secs(5), "{part}: {elapsed:?}");
-    }
+    });
 }

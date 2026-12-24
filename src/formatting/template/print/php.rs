@@ -10,7 +10,10 @@ mod statements;
 
 use std::borrow::Cow;
 
+use mago_syntax::token::TokenKind as T;
+
 use crate::formatting::template::layout::Layout;
+use crate::formatting::template::tokens::scripting;
 use crate::formatting::template::tree::{Echo, Island};
 use expression::Place;
 
@@ -18,6 +21,9 @@ use expression::Place;
 /// 数えて 4 桁ずつ。引用符の種類が変わることがある。
 #[expect(dead_code, reason = "属性の値の `:name=\"式\"` に使う")]
 pub fn expression(code: &str) -> Cow<'_, str> {
+    if ends_in_comment(code) {
+        return Cow::Borrowed(code);
+    }
     let code = code.trim();
     let Some(lines) = expression::format(code, Place::Own) else {
         return Cow::Borrowed(code);
@@ -35,6 +41,11 @@ pub fn expression(code: &str) -> Cow<'_, str> {
 
 pub fn echo<'a>(layout: &mut Layout<'a>, echo: Echo<'a>) {
     layout.text(echo.open);
+    if ends_in_comment(echo.body) {
+        layout.verbatim(echo.body);
+        layout.text(echo.close);
+        return;
+    }
     let body = echo.body.trim();
     let lines = expression::format(echo.body, Place::Own);
     match lines {
@@ -47,6 +58,9 @@ pub fn echo<'a>(layout: &mut Layout<'a>, echo: Echo<'a>) {
         }
         Some(lines) => {
             layout.text(" ");
+            if lines[0].text.contains('\n') {
+                layout.break_open();
+            }
             layout.lines(lines);
             // `<?= $a // 説明 ?>` の後ろには、空白があってもよい。
             layout.text(" ");
@@ -59,6 +73,21 @@ pub fn echo<'a>(layout: &mut Layout<'a>, echo: Echo<'a>) {
         }
     }
     layout.text(echo.close);
+}
+
+/// 行末のコメントの後ろの改行で終わるか。改行を消すと、後ろまでコメントになる。
+fn ends_in_comment(code: &str) -> bool {
+    let body = code.trim_end();
+    code[body.len()..].contains('\n')
+        && body
+            .rsplit('\n')
+            .next()
+            .is_some_and(|line| line.contains("//") || line.contains('#'))
+        && scripting(body).is_none_or(|tokens| {
+            tokens
+                .last()
+                .is_some_and(|last| matches!(last.kind, T::SingleLineComment | T::HashComment))
+        })
 }
 
 /// ディレクティブの引数。括弧は含まない。

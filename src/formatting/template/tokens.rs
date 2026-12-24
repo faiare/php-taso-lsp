@@ -110,6 +110,10 @@ pub fn is_opener(kind: T) -> bool {
     )
 }
 
+pub fn is_parenthesis(kind: T) -> bool {
+    matches!(kind, T::LeftParenthesis | T::RightParenthesis)
+}
+
 pub fn is_closer(kind: T) -> bool {
     matches!(kind, T::RightParenthesis | T::RightBracket | T::RightBrace)
 }
@@ -131,8 +135,8 @@ pub fn is_same_program(one: &str, other: &str) -> bool {
 }
 
 /// 比べるものだけにした断片。
-struct Program<'a> {
-    tokens: Vec<Token<'a>>,
+pub struct Program<'a> {
+    pub tokens: Vec<Token<'a>>,
     comments: Vec<Content>,
     /// 名前の順の `use` 文。
     imports: Vec<String>,
@@ -152,7 +156,7 @@ impl PartialEq for Program<'_> {
 }
 
 impl<'a> Program<'a> {
-    fn of(all: Vec<Token<'a>>) -> Self {
+    pub fn of(all: Vec<Token<'a>>) -> Self {
         let (mut tokens, mut comments): (Vec<Token>, _) = (Vec::new(), Vec::new());
         let mut imports = Vec::new();
         let mut depth = 0_usize;
