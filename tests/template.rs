@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 use std::{env, fs};
 
 use php_taso_lsp::formatting::template::{format, is_left_alone};
+use rayon::prelude::*;
+
+#[path = "template/php.rs"]
+mod php;
 
 #[path = "template/attributes.rs"]
 mod attributes;
@@ -176,6 +180,13 @@ fn repeated_unfinished_parts_do_not_take_long() {
         "@switch(1) @case(1) ",
         "<b>a</b>",
         "<p @x ",
+        "{{ !$a }}",
+        "{{ [",
+        "{{ $a\n->b }}",
+        "@if(!$a",
+        "@php $a=1; @endphp",
+        "@php\n$a=1;\n@endphp",
+        "<?php $a=1; ?>",
         "<div></a>",
         "<li><p>",
         "<tr><td>",
@@ -190,9 +201,9 @@ fn repeated_unfinished_parts_do_not_take_long() {
         "<?php switch (1) { ?><?php case 1: ?><?php } ?>",
         "<?php if (1) { // ( ?>",
     ];
-    for part in parts {
+    parts.par_iter().for_each(|part| {
         does_not_take_long(part, &part.repeat(200_000 / part.len()));
-    }
+    });
 }
 
 #[test]
@@ -257,10 +268,10 @@ fn repeated_parts_in_scripts_and_styles_do_not_take_long() {
         } else {
             "</script>"
         };
-        for part in parts {
+        parts.par_iter().for_each(|part| {
             let inside = part.repeat(50_000 / part.len());
             does_not_take_long(&format!("{open}{part}"), &format!("{open}{inside}{close}"));
-        }
+        });
     }
 }
 

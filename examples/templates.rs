@@ -1,6 +1,6 @@
 //! ディレクトリの下のテンプレートをすべて整形して、整形しないもの、2 度目に変わるもの、中身の変わるものと、かかった時間を
-//! 出す。中身は、サーバーの確かめ方（木の比較）とは別に、空白・引用符・`/` を除いた文字で比べる。画面に出る空白は、
-//! HTML の決まりで空白をまとめた文字列（`tests/template/rendered.rs`）で比べる。
+//! 出す。中身は、サーバーの確かめ方（木の比較）とは別に、空白・引用符・`/`・最後の要素の後の `,` を除いた文字で
+//! 比べる。画面に出る空白は、HTML の決まりで空白をまとめた文字列（`tests/template/rendered.rs`）で比べる。
 //!
 //! 使い方: `cargo run --release --example templates -- <ディレクトリ>...`
 
@@ -25,9 +25,18 @@ fn templates(directory: &Path, found: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
-fn solid(text: &str) -> impl Iterator<Item = char> {
-    text.chars()
-        .filter(|next| !next.is_whitespace() && !"\"'/".contains(*next))
+fn solid(text: &str) -> String {
+    let mut solid = String::with_capacity(text.len());
+    let kept = text
+        .chars()
+        .filter(|next| !next.is_whitespace() && !"\"'/".contains(*next));
+    for next in kept {
+        if ")]}".contains(next) && solid.ends_with(',') {
+            solid.pop();
+        }
+        solid.push(next);
+    }
+    solid
 }
 
 fn main() -> io::Result<()> {
@@ -50,7 +59,7 @@ fn main() -> io::Result<()> {
                 println!("整形しない\t{}", path.display());
                 continue;
             };
-            if !solid(&source).eq(solid(&formatted)) {
+            if solid(&source) != solid(&formatted) {
                 altered += 1;
                 println!("中身が変わる\t{}", path.display());
             }

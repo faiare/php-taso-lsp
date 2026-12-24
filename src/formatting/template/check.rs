@@ -3,13 +3,14 @@
 use std::borrow::Cow;
 
 use super::display;
-use super::kind::{Kind, kind};
+use super::kind::{Kind, Language, kind};
 use super::print::raw;
+use super::tokens::is_same_program;
 use super::tree::{
     self, Attribute, Child, Children, Content, Directive, Echo, Head, Island, Node, Raw, Tag, Value,
 };
 
-/// 空白と、決まった書き直し（引用符、`<br>` の `/`）のほかが同じか。
+/// 空白と、決まった書き直し（引用符、`<br>` の `/`、[`is_same_program`] の許すもの）のほかが同じか。
 pub fn is_same(before: &Children, after: &Children) -> bool {
     parts(before) == parts(after)
 }
@@ -27,6 +28,8 @@ enum Part<'a> {
     Exact(&'a str),
     /// 空白のほかが同じならよい。
     Loose(&'a str),
+    /// 同じプログラムならよい。
+    Php(&'a str),
     /// 整形すると決まった形になる、`<style>` の中身の一部。
     Style(Cow<'a, str>),
     /// 表示に影響する空白があるか。
@@ -44,6 +47,7 @@ impl PartialEq for Part<'_> {
                 };
                 one == other || solid(one) == solid(other)
             }
+            (Self::Php(one), Self::Php(other)) => is_same_program(one, other),
             (Self::Style(one), Self::Style(other)) => one == other,
             (Self::Space(one), Self::Space(other)) => one == other,
             (Self::End, Self::End) => true,
@@ -85,7 +89,7 @@ fn node<'a>(parts: &mut Vec<Part<'a>>, node: &Node<'a>) {
         Node::Declaration(text) => parts.push(Part::Loose(text)),
         Node::Echo(written) => echo(parts, *written),
         Node::Php(written) => island(parts, *written),
-        Node::PhpBlock(body) => parts.push(Part::Loose(body)),
+        Node::PhpBlock(body) => parts.push(Part::Php(body)),
         Node::Directive(written) => directive(parts, *written),
         Node::Block(block) => {
             for branch in &block.branches {
@@ -127,16 +131,16 @@ fn raw<'a>(parts: &mut Vec<Part<'a>>, tag: &Tag<'a>, inside: Raw<'a>) {
 }
 
 fn echo<'a>(parts: &mut Vec<Part<'a>>, echo: Echo<'a>) {
-    parts.extend([Part::Exact(echo.open), Part::Loose(echo.body)]);
+    parts.extend([Part::Exact(echo.open), Part::Php(echo.body)]);
 }
 
 fn island<'a>(parts: &mut Vec<Part<'a>>, island: Island<'a>) {
-    parts.extend([Part::Exact("<?php"), Part::Loose(island.body)]);
+    parts.extend([Part::Exact("<?php"), Part::Php(island.body)]);
 }
 
 fn directive<'a>(parts: &mut Vec<Part<'a>>, directive: Directive<'a>) {
     parts.extend([Part::Exact("@"), Part::Exact(directive.name)]);
-    parts.extend(directive.arguments.map(Part::Loose));
+    parts.extend(directive.arguments.map(Part::Php));
 }
 
 fn head<'a>(parts: &mut Vec<Part<'a>>, head: Head<'a>) {
@@ -172,6 +176,7 @@ fn value_parts<'a>(parts: &mut Vec<Part<'a>>, kind: Kind, value: &Value<'a>) {
             tree::Part::Text(text) => match kind {
                 Kind::Text => parts.push(Part::Exact(text)),
                 Kind::Code(_) if text.trim().is_empty() => {}
+                Kind::Code(Language::Php) if last == 0 => parts.push(Part::Php(text)),
                 Kind::Code(_) => parts.push(Part::Loose(text)),
                 Kind::Names => {
                     let is_space = |next: char| next.is_ascii_whitespace();

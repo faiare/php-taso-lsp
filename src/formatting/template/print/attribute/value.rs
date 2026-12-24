@@ -20,6 +20,15 @@ pub fn value<'a>(layout: &mut Layout<'a>, tag: &Tag<'a>, name: &str, value: &Val
         _ if quote.is_empty() => literal(layout, &value.parts),
         Kind::Text => literal(layout, &value.parts),
         Kind::Names => names(layout, &value.parts),
+        // 1 行の式。`"` を含まない値は、整形しても `"` を含まない。
+        Kind::Code(Language::Php)
+            if let [Part::Text(text)] = value.parts[..]
+                && quote == "\""
+                && !text.trim().is_empty()
+                && !text.trim().contains('\n') =>
+        {
+            layout.text(php::expression(text.trim()));
+        }
         Kind::Code(language) => {
             if !is_changeable(&value.parts, language) {
                 literal(layout, &value.parts);

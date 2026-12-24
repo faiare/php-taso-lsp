@@ -16,7 +16,7 @@ pub struct Content {
 }
 
 impl Content {
-    fn of(text: &str) -> Self {
+    pub fn of(text: &str) -> Self {
         let is_mark = |c: char| c.is_whitespace() || "*/#".contains(c);
         let lines = text.lines().map(|line| line.trim_matches(is_mark));
         let lines = lines.filter(|line| !line.is_empty());
