@@ -10,6 +10,9 @@ use std::{env, fs};
 
 use php_taso_lsp::formatting::template::{format, is_left_alone};
 
+#[path = "template/blocks.rs"]
+mod blocks;
+
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
@@ -155,6 +158,14 @@ fn repeated_unfinished_parts_do_not_take_long() {
         "@switch(1) @case(1) ",
         "<b>a</b>",
         "<p @x ",
+        "@if(1)@if(1)",
+        "@if(1)x@endif",
+        "@foreach(1){{----}}@endforeach",
+        "a@if(1)<b>@if(1) @endif</b>@endif",
+        "{{--\n--}}",
+        "<!--[if a]> b <![endif]-->",
+        "<?php switch (1) { ?><?php case 1: ?><?php } ?>",
+        "<?php if (1) { // ( ?>",
     ];
     for part in parts {
         let source = part.repeat(200_000 / part.len());

@@ -8,6 +8,7 @@ mod comment;
 mod element;
 mod php;
 mod raw;
+mod space;
 
 use super::display;
 use super::layout::Layout;
@@ -15,23 +16,48 @@ use super::tree::{Child, Children, Gap, Node};
 
 /// ファイルの全体。
 pub fn document<'a>(layout: &mut Layout<'a>, root: &Children<'a>) {
-    children(layout, root, true);
+    children(layout, root, Edges::LINE);
 }
 
-/// 並んだ節。`is_edge_line` なら、両端は行の始まりと終わりになる。
-fn children<'a>(layout: &mut Layout<'a>, children: &Children<'a>, is_edge_line: bool) {
+/// 並んだ節の、両端の外側。
+#[derive(Clone, Copy)]
+struct Edges {
+    /// 行の始まりと終わりになる。
+    is_line: bool,
+    /// 前と後ろに空白を足しても、表示が変わらない。
+    start: bool,
+    end: bool,
+}
+
+impl Edges {
+    const LINE: Self = Self {
+        is_line: true,
+        start: true,
+        end: true,
+    };
+}
+
+fn children<'a>(layout: &mut Layout<'a>, children: &Children<'a>, edges: Edges) {
     let nodes = &children.nodes;
-    for (at, child) in nodes.iter().enumerate() {
-        if let Some(before) = at.checked_sub(1) {
-            let is_line = |at| stands_alone(children, at, is_edge_line);
-            separate(
-                layout,
-                &nodes[before],
-                child,
-                is_line(before) || is_line(at),
-            );
+    let mut at = 0;
+    let mut is_separated = true;
+    while let Some(child) = nodes.get(at) {
+        if matches!(child.node, Node::Block(_)) {
+            at = block::run(layout, children, at, edges, is_separated);
+            is_separated = true;
+            continue;
+        }
+        if !is_separated {
+            let is_line = |at| stands_alone(children, at, edges.is_line);
+            let is_tall = is_tall(&nodes[at - 1].node) || is_tall(&child.node);
+            if !is_tall || space::is_free(children, at, edges) {
+                let is_line = is_line(at - 1) || is_line(at);
+                separate(layout, &nodes[at - 1], child, is_line);
+            }
         }
         node(layout, &child.node);
+        is_separated = false;
+        at += 1;
     }
 }
 
@@ -39,12 +65,15 @@ fn node<'a>(layout: &mut Layout<'a>, node: &Node<'a>) {
     match node {
         Node::Word(text) => layout.text(*text),
         Node::Declaration(text) | Node::Verbatim(text) => layout.verbatim(*text),
-        Node::BladeComment(text) | Node::HtmlComment(text) => comment::comment(layout, text),
+        Node::BladeComment(comment) | Node::HtmlComment(comment) => {
+            comment::comment(layout, *comment);
+        }
         Node::Echo(echo) => php::echo(layout, *echo),
         Node::Php(island) => php::island(layout, *island),
         Node::PhpBlock(body) => php::block(layout, body),
         Node::Directive(directive) => block::directive(layout, *directive),
-        Node::Block(block) => block::block(layout, block),
+        // `children` が、前後の空白と合わせて並べる。
+        Node::Block(_) => {}
         Node::Element(element) => element::element(layout, element),
         Node::Opening(tag) => element::opening(layout, tag),
         Node::Closing(name) => element::closing(layout, name),
@@ -61,7 +90,9 @@ fn separate<'a>(layout: &mut Layout<'a>, before: &Child<'a>, after: &Child<'a>, 
         Gap::Line | Gap::Eaten if is_free => layout.hard_line(),
         Gap::None | Gap::Space if is_free => layout.soft_line(),
         Gap::None | Gap::Eaten => {}
-        Gap::Line if is_line || ends_line(&before.node) => layout.hard_line(),
+        Gap::Line if is_line || ends_line(&before.node) || takes_arguments(before, after) => {
+            layout.hard_line();
+        }
         Gap::Space | Gap::Line => layout.fill(),
     }
 }
@@ -98,6 +129,12 @@ fn is_tall(node: &Node) -> bool {
         node,
         Node::Block(_) | Node::PhpBlock(_) | Node::Verbatim(_) | Node::BladeComment(_)
     )
+}
+
+/// `@csrf` の次の行の `(…)` のように、同じ行に置くと引数になるか。
+fn takes_arguments(before: &Child, after: &Child) -> bool {
+    matches!(&before.node, Node::Directive(directive) if directive.arguments.is_none())
+        && matches!(after.node, Node::Word(text) if text.starts_with('('))
 }
 
 /// 後ろの改行を残すか。

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use super::pieces::{Control, Piece};
+use super::pieces::{BRACED_SWITCH, Control, Piece, php_control};
 use crate::formatting::template::tree::{Gap, Head};
 
 /// 対応を探してさかのぼる、終わっていないものの数。閉じ忘れが続いても、時間がかかり続けないようにする。
@@ -82,8 +82,9 @@ fn splits(middle: &str, open: &str) -> bool {
     ];
     match middle {
         "empty" => open == "forelse",
-        "case" | "default" => open == "switch",
+        "case" | "default" => open == "switch" || open == BRACED_SWITCH,
         "}" => open == "{",
+        _ if open == BRACED_SWITCH => false,
         _ => !is_loop && open != "forelse" && open != "{" && !is_section.contains(&open),
     }
 }
@@ -93,6 +94,7 @@ fn closes(close: &str, open: &str) -> bool {
     match close {
         "if" => ["if", "hassection", "sectionmissing", "hasstack"].contains(&open),
         "can" => ["can", "cannot", "canany"].contains(&open),
+        "{" => open == "{" || open == BRACED_SWITCH,
         _ => close == open,
     }
 }
@@ -100,9 +102,9 @@ fn closes(close: &str, open: &str) -> bool {
 pub fn is_switch(head: &Head) -> bool {
     match head {
         Head::Blade(directive) => directive.name.eq_ignore_ascii_case("switch"),
-        Head::Php(island) => {
-            let body = island.body.trim_start();
-            body.starts_with("switch") && body.trim_end().ends_with(':')
-        }
+        Head::Php(island) => matches!(
+            php_control(island.body),
+            Some(Control::Open(name)) if name == "switch" || name == BRACED_SWITCH
+        ),
     }
 }
