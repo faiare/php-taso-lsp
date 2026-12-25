@@ -12,6 +12,8 @@ mod place;
 mod signature;
 mod view;
 
+use std::sync::Arc;
+
 use crate::blade::DIRECTIVES;
 use crate::framework::Framework;
 pub use crate::header::Edit;
@@ -22,12 +24,12 @@ use crate::parse::{Syntax, TextRange};
 use crate::types::Type;
 use docblock::DocPlace;
 use frame::Frames;
-use members::{Access, members};
+use members::{Access, members, named};
 use names::{Names, Wanted, children, names};
 pub(crate) use names::{importable, refer};
 use place::{ClassUse, Left, What};
 pub use signature::{Signature, signature};
-use view::Marked;
+use view::{Marked, Text};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ItemKind {
@@ -90,6 +92,8 @@ pub struct Completion {
     pub items: Vec<Item>,
     /// 多すぎて切った。続きを打てば、ほかの候補が出る。
     pub is_incomplete: bool,
+    /// 文字列の中に書く。
+    pub is_text: bool,
     /// `range` に、この種類の名前を書く。候補は、ファイルを読める [`crate::keys`] で作る。
     pub key: Option<KeyKind>,
     /// `range` に、テンプレートのこのコンポーネント（`<x-…>`）の属性の名前を書く。候補は [`crate::keys`] で作る。
@@ -204,13 +208,19 @@ pub fn complete(index: &Index, syntax: Syntax, source: &str, offset: usize) -> C
             (word, names, is_incomplete)
         }
         What::Text => {
-            let Some(key) = marked.key(index, &place.frames) else {
-                return Completion::default();
+            let (range, key, member) = match marked.text(index, &place.frames) {
+                Some(Text::Key(range, kind)) => (range, Some(kind), None),
+                Some(Text::Member(range, role, class)) => (range, None, Some((role, class))),
+                None => return Completion::default(),
             };
-            let (start, kind) = (key.range.start as usize, key.kind);
+            let start = range.start as usize;
+            let named =
+                |(role, class): (_, Arc<str>)| named(index, role, &class, &source[start..offset]);
             return Completion {
                 range: TextRange::at(start, offset - start),
-                key: Some(kind),
+                key,
+                items: member.map_or_else(Vec::new, named),
+                is_text: true,
                 ..Completion::default()
             };
         }
@@ -224,8 +234,7 @@ pub fn complete(index: &Index, syntax: Syntax, source: &str, offset: usize) -> C
         range: TextRange::at(offset - word.len(), word.len()),
         items,
         is_incomplete,
-        key: None,
-        attribute_of: None,
+        ..Completion::default()
     }
 }
 

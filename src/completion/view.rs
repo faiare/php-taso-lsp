@@ -2,6 +2,8 @@
 //!
 //! 位置に印の名前を差し込んだソースを評価する。印があれば、`$foo->` の次の行とつながらない。
 
+use std::sync::Arc;
+
 use mago_allocator::LocalArena;
 use mago_span::HasSpan;
 use mago_syntax::cst::{ArgumentList, Expression, Node, Program};
@@ -11,8 +13,7 @@ use super::place::{Place, place};
 use crate::framework::Framework;
 use crate::header::Header;
 use crate::index::Index;
-use crate::infer::{Observer, Symbol, analyze};
-use crate::keys;
+use crate::infer::{KeyKind, Observer, Role, Symbol, analyze};
 use crate::names::NameScope;
 use crate::parse::{Syntax, TextRange};
 use crate::types::Type;
@@ -75,9 +76,15 @@ impl Marked {
     }
 
     /// 印のある文字列に書く名前。
-    pub fn key(&self, index: &Index, frames: &Frames) -> Option<keys::Written> {
-        let offset = u32::try_from(self.offset).ok()?;
-        let look = |program: &Program| keys::at(program, index, offset);
+    pub fn text(&self, index: &Index, frames: &Frames) -> Option<Text> {
+        let look = |program: &Program| {
+            let mut seen = Texts {
+                offset: self.offset,
+                found: None,
+            };
+            analyze(program, index, &mut seen);
+            seen.found
+        };
         self.find(frames, look).or_else(|| {
             // 閉じていない引用符。
             let written = &self.source[..self.offset + MARK.len()];
@@ -166,6 +173,33 @@ fn supplied(index: &Index, object: Type, name: &str, from: Option<&str>) -> usiz
     let framework = Framework::of(index);
     let method = framework.method((class, name), &object, from, found);
     method.map_or(0, |method| method.supplied)
+}
+
+/// 文字列に書く名前。範囲は、書かれた名前の全体。
+pub enum Text {
+    /// 設定やビューの名前。
+    Key(TextRange, KeyKind),
+    /// クラスのメンバーの名前。
+    Member(TextRange, Role, Arc<str>),
+}
+
+struct Texts {
+    offset: usize,
+    found: Option<Text>,
+}
+
+impl Observer for Texts {
+    fn key(&mut self, range: TextRange, kind: KeyKind, _: &str, _: bool) {
+        if contains(range, self.offset) {
+            self.found = Some(Text::Key(range, kind));
+        }
+    }
+
+    fn member_name(&mut self, range: TextRange, role: Role, class: &Arc<str>) {
+        if contains(range, self.offset) {
+            self.found = Some(Text::Member(range, role, class.clone()));
+        }
+    }
 }
 
 struct Typed {

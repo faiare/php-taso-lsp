@@ -222,7 +222,9 @@ fn destinations(
     result: &mut Moved,
 ) -> BTreeMap<PathBuf, PathBuf> {
     let mut files = BTreeMap::new();
-    for path in index.paths() {
+    // データベースの構造 `*-schema.sql` も索引にある。
+    let is_php = |path: &Path| path.extension().is_some_and(|extension| extension == "php");
+    for path in index.paths().filter(|path| is_php(path)) {
         // ディレクトリと、その中のファイルを別々に移すなら、内側のものに従う。
         let step = moves
             .iter()
@@ -243,8 +245,7 @@ fn destinations(
         }
     }
     for (from, to) in moves {
-        let is_php = from.extension().is_some_and(|extension| extension == "php");
-        if is_php && from != to && !files.contains_key(from) {
+        if is_php(from) && from != to && !files.contains_key(from) {
             result.kept.push((from.clone(), Kept::NotIndexed));
         }
     }

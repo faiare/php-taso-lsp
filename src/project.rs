@@ -14,6 +14,7 @@ use rayon::prelude::*;
 
 use crate::compact::Strings;
 use crate::folders::Folders;
+use crate::framework::snapshot::{self, is_snapshot};
 use crate::index::{FileSummary, Index, summarize_with};
 use crate::parse::Syntax;
 use crate::stubs;
@@ -34,18 +35,32 @@ const MAX_SIZE: u64 = 4 * 1024 * 1024;
 ///
 /// `directory` を読めないとき。下のディレクトリで読めないものは飛ばす。
 pub fn php_files(directory: &Path) -> io::Result<Vec<PathBuf>> {
+    files(directory, is_php)
+}
+
+/// 索引に入れるファイル。[`php_files`] と、Laravel の書き出したデータベースの構造。
+///
+/// # Errors
+///
+/// [`php_files`] と同じ。
+pub fn source_files(directory: &Path) -> io::Result<Vec<PathBuf>> {
+    files(directory, is_source)
+}
+
+fn files(directory: &Path, is_wanted: fn(&Path) -> bool) -> io::Result<Vec<PathBuf>> {
     let entries = fs::read_dir(directory)?;
     let found = Mutex::new(Vec::new());
-    rayon::scope(|scope| collect(entries, scope, &found));
+    rayon::scope(|scope| collect(entries, is_wanted, scope, &found));
     let mut files = found.into_inner().unwrap_or_else(PoisonError::into_inner);
     // 同じ名前の宣言が複数あるときに、いつも同じものを選ぶ。
     files.par_sort_unstable();
     Ok(files)
 }
 
-/// `entries` の PHP のファイルを `found` に加える。下のディレクトリは、別の仕事として並列に読む。
+/// `entries` の、`is_wanted` が真のファイルを `found` に加える。下のディレクトリは、別の仕事として並列に読む。
 fn collect<'scope>(
     entries: fs::ReadDir,
+    is_wanted: fn(&Path) -> bool,
     scope: &Scope<'scope>,
     found: &'scope Mutex<Vec<PathBuf>>,
 ) {
@@ -59,11 +74,11 @@ fn collect<'scope>(
             if entry.file_name() != GENERATED {
                 scope.spawn(move |scope| {
                     if let Ok(entries) = fs::read_dir(path) {
-                        collect(entries, scope, found);
+                        collect(entries, is_wanted, scope, found);
                     }
                 });
             }
-        } else if kind.is_file() && is_php(&path) {
+        } else if kind.is_file() && is_wanted(&path) {
             files.push(path);
         }
     }
@@ -73,32 +88,32 @@ fn collect<'scope>(
         .append(&mut files);
 }
 
-/// `folders` の下の PHP のファイルすべて。フォルダーの順に並べ、重なる所のものは 1 度だけ入れる。
+/// `folders` の下の、索引に入れるファイルすべて。フォルダーの順に並べ、重なる所のものは 1 度だけ入れる。
 ///
 /// 読めないフォルダーは飛ばす。
 #[must_use]
-pub fn php_files_in(folders: &Folders) -> Vec<PathBuf> {
-    merged(folders.iter().map(php_files_of))
+pub fn source_files_in(folders: &Folders) -> Vec<PathBuf> {
+    merged(folders.iter().map(source_files_of))
 }
 
-/// `path` の指す PHP のファイルのうち、`folders` の下のもの。ディレクトリなら、その下のすべて。
+/// `path` の指す、索引に入れるファイルのうち、`folders` の下のもの。ディレクトリなら、その下のすべて。
 #[must_use]
-pub fn php_files_under(folders: &Folders, path: &Path) -> Vec<PathBuf> {
+pub fn source_files_under(folders: &Folders, path: &Path) -> Vec<PathBuf> {
     let found = if folders.iter().any(|folder| folder == path) {
-        php_files_of(path)
+        source_files_of(path)
     } else if folders.split(path).is_some() {
-        php_files_at(path)
+        source_files_at(path)
     } else {
         Vec::new()
     };
     // 外側のフォルダーだけを除いたときは、内側のものが残る。
     let inner = folders.iter().filter(|folder| *folder != path);
     let inner = inner.filter(|folder| folder.starts_with(path));
-    merged([found].into_iter().chain(inner.map(php_files_of)))
+    merged([found].into_iter().chain(inner.map(source_files_of)))
 }
 
-fn php_files_of(folder: &Path) -> Vec<PathBuf> {
-    php_files(folder).unwrap_or_else(|error| {
+fn source_files_of(folder: &Path) -> Vec<PathBuf> {
+    source_files(folder).unwrap_or_else(|error| {
         eprintln!("作業フォルダー {} を開けない: {error}", folder.display());
         Vec::new()
     })
@@ -116,16 +131,20 @@ fn merged(lists: impl Iterator<Item = Vec<PathBuf>>) -> Vec<PathBuf> {
     all
 }
 
-/// `path` が指す PHP のファイル。ディレクトリなら、その下のすべて。なければ空。
-fn php_files_at(path: &Path) -> Vec<PathBuf> {
+/// `path` が指す、索引に入れるファイル。ディレクトリなら、その下のすべて。なければ空。
+fn source_files_at(path: &Path) -> Vec<PathBuf> {
     if path.iter().any(|name| name == GENERATED) {
         return Vec::new();
     }
     match fs::symlink_metadata(path) {
-        Ok(found) if found.is_dir() => php_files(path).unwrap_or_default(),
-        Ok(found) if found.is_file() && is_php(path) => vec![path.to_owned()],
+        Ok(found) if found.is_dir() => source_files(path).unwrap_or_default(),
+        Ok(found) if found.is_file() && is_source(path) => vec![path.to_owned()],
         _ => Vec::new(),
     }
+}
+
+fn is_source(path: &Path) -> bool {
+    is_php(path) || is_snapshot(path)
 }
 
 fn is_php(path: &Path) -> bool {
@@ -136,6 +155,25 @@ fn is_php(path: &Path) -> bool {
 #[must_use]
 pub fn summarize_source(arena: &LocalArena, source: &[u8], syntax: Syntax) -> Option<FileSummary> {
     summarize_sharing(arena, source, syntax, &Strings::default())
+}
+
+/// ファイル `path` の内容 `source` の宣言。
+#[must_use]
+pub fn summarize_file(path: &Path, source: &[u8]) -> Option<FileSummary> {
+    summarize_kind(&LocalArena::new(), path, source, &Strings::default())
+}
+
+/// `path` の種類に合わせて読む。
+fn summarize_kind(
+    arena: &LocalArena,
+    path: &Path,
+    source: &[u8],
+    strings: &Strings,
+) -> Option<FileSummary> {
+    if is_snapshot(path) {
+        return Some(FileSummary::of_snapshot(snapshot::read(source)));
+    }
+    summarize_sharing(arena, source, Syntax::of(path), strings)
 }
 
 /// [`summarize_source`] と同じ。同じ `strings` を使う要約の間で、文字列を共有する。
@@ -171,8 +209,8 @@ pub fn summarize_files(files: Vec<PathBuf>, done: impl Fn() + Sync) -> Vec<(Path
     files
         .into_par_iter()
         .map_init(LocalArena::new, |arena, path| {
-            let summary = read(&path)
-                .and_then(|source| summarize_sharing(arena, &source, Syntax::of(&path), &strings));
+            let summary =
+                read(&path).and_then(|source| summarize_kind(arena, &path, &source, &strings));
             arena.reset();
             done();
             Some((path, summary?))
@@ -190,13 +228,13 @@ pub fn index_files(files: Vec<PathBuf>, done: impl Fn() + Sync) -> Index {
     index
 }
 
-/// `directory` の下の PHP のファイルすべてと、PHP の標準の宣言の索引。
+/// `directory` の下の、索引に入れるファイルすべてと、PHP の標準の宣言の索引。
 ///
 /// # Errors
 ///
 /// `directory` を読めないとき。読めないファイルは飛ばす。
 pub fn index_directory(directory: &Path) -> io::Result<Index> {
-    Ok(index_files(php_files(directory)?, || {}))
+    Ok(index_files(source_files(directory)?, || {}))
 }
 
 #[cfg(test)]

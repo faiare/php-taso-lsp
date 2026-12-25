@@ -3,7 +3,9 @@
 //! 仕組みは Laravel のソースのとおりにたどり、名前の対応はできるだけ、索引にあるソースから集めた
 //! [`super::facts`] を使う。
 
+mod columns;
 mod keys;
+mod offered;
 mod resource;
 mod strings;
 mod views;
@@ -20,7 +22,9 @@ use mago_syntax::cst::{
 };
 
 use super::facts::{Cast, Casts, ClassFacts, FileFacts};
+use super::naming::snake;
 use super::{Method, Names, Property};
+use crate::framework::schema::Columns;
 use crate::index::{Class, ClassKind, Found, Function, Index, MemberKind, Visibility};
 use crate::infer::Symbol;
 use crate::names::{NameScope, string_content as content, text};
@@ -108,6 +112,8 @@ pub(super) struct Laravel<'a> {
     builders: RefCell<HashMap<String, Option<Arc<str>>>>,
     /// API リソースと、包むクラス。
     wrapped: RefCell<HashMap<String, Option<Arc<str>>>>,
+    /// モデルと、その表の列。
+    columns: RefCell<HashMap<String, Option<Arc<Columns>>>>,
 }
 
 impl<'a> Laravel<'a> {
@@ -122,6 +128,7 @@ impl<'a> Laravel<'a> {
             user: OnceCell::new(),
             builders: RefCell::default(),
             wrapped: RefCell::default(),
+            columns: RefCell::default(),
         })
     }
 
@@ -599,7 +606,7 @@ impl<'a> Laravel<'a> {
         Some(property)
     }
 
-    /// `Model::getAttribute` の探す順に、列でないものを探す。
+    /// `Model::getAttribute` の探す順に探す。
     fn magic(&self, class: &str, name: &str, object: &Type) -> Option<Property> {
         if self.kind(class) != Kind::Model {
             return None;
@@ -615,6 +622,7 @@ impl<'a> Laravel<'a> {
         {
             return Some(Property {
                 symbol: Some(method(&accessor)),
+                model: None,
                 r#type: accessor.r#type.bind(object, object),
             });
         }
@@ -623,13 +631,22 @@ impl<'a> Laravel<'a> {
         {
             return Some(Property {
                 symbol: Some(method(&found)),
+                model: None,
                 r#type: r#type.bind(object, object),
             });
         }
         if let Some(cast) = self.cast(class, name) {
             return Some(Property {
                 symbol: None,
+                model: Some(class.into()),
                 r#type: cast.map_or(Type::Missing, |cast| self.cast_type(cast)),
+            });
+        }
+        if let Some(kind) = self.column(class, name) {
+            return Some(Property {
+                symbol: None,
+                model: Some(class.into()),
+                r#type: self.column_type(class, name, kind),
             });
         }
         let found = self.declared(class, name)?;
@@ -639,6 +656,7 @@ impl<'a> Laravel<'a> {
         let relation = self.relation(&found, object)?;
         Some(Property {
             symbol: Some(method(&found)),
+            model: None,
             r#type: self.related(&found, &relation),
         })
     }
@@ -926,6 +944,9 @@ impl<'a> Laravel<'a> {
             let entries = casts.flat_map(|casts| &casts.entries);
             names.extend(entries.map(|(name, _)| name.to_string()));
         }
+        if let Some(columns) = self.columns(class) {
+            names.extend(columns.iter().map(|(name, _)| name.to_string()));
+        }
         names
     }
 
@@ -987,6 +1008,7 @@ impl<'a> Laravel<'a> {
         let name = name.to_lowercase();
         let arguments = &call.get_argument_list().arguments;
         self.members_in(call, &name, called, receiver, &mut written);
+        self.columns_in(call, &name, called, receiver, &mut written);
         self.actions_named_in(call, &name, (receiver, from), names, &mut written);
         let is_router = |r#type: &Type| {
             let class = r#type.class_name();
@@ -1225,18 +1247,6 @@ fn lower_first(name: &str) -> String {
     let mut chars = name.chars();
     let first = chars.next().into_iter().flat_map(char::to_lowercase);
     first.chain(chars.as_str().chars()).collect()
-}
-
-/// `Str::snake` と同じ形。
-fn snake(name: &str) -> String {
-    let mut snake = String::new();
-    for char in name.chars() {
-        if char.is_uppercase() && !snake.is_empty() {
-            snake.push('_');
-        }
-        snake.extend(char.to_lowercase());
-    }
-    snake
 }
 
 /// Blade の `directive` のブロックの中だけで使える変数。

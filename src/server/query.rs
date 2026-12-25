@@ -401,7 +401,9 @@ impl Query {
         let symbol = if written == "$this" {
             pointed.r#type.class_name().cloned().map(Symbol::Class)
         } else {
-            pointed.symbol.or(pointed.documented)
+            // 列には宣言がないので、モデルを答える。
+            let model = pointed.model.map(Symbol::Class);
+            pointed.symbol.or(pointed.documented).or(model)
         };
         let mut found: Vec<Location> = Vec::new();
         if let Some(Symbol::Variable(range)) = symbol {

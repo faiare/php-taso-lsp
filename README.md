@@ -48,6 +48,10 @@ Framework rules are active when the framework is among the indexed files.
   the query builder, API resources, and route actions. The names of views, config entries, routes,
   translations, environment variables and `<x-…>` components can be completed and followed to
   their definitions.
+- **Eloquent columns**: the columns of a model are read from the application's schema dump
+  (`php artisan schema:dump` for MySQL, MariaDB, PostgreSQL or SQLite) and its migrations, without
+  connecting to a database. They are completed as properties and in strings such as `where('…')`,
+  `create(['…' => …])` and `with('author:…')`, together with the names of relations.
 - **Blade**: templates are analyzed as PHP. Variables passed from `view()` calls and components
   keep their types.
 - **Symfony and Doctrine**: repositories and entities, property names in strings, event
@@ -199,6 +203,9 @@ cargo run --release --example analyze -- path/to/project
   directly follows `?>`. This is accounted for only after `<?= … ?>`.
 - Laravel names that exist only at run time, such as config entries and routes added by packages,
   are not known.
+- Columns changed by raw SQL in migrations, columns added by the migrations of packages, and
+  database views are not known. Operations in a migration whose values cannot be determined are
+  skipped. The types of columns always include `null`.
 - Anonymous classes do not appear among implementations and workspace symbols.
 
 ## Development

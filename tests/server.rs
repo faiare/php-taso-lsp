@@ -420,6 +420,41 @@ fn files_changed_on_the_disk_are_read_again() {
 }
 
 #[test]
+fn snapshots_of_the_database_changed_on_the_disk_are_read_again() {
+    let framework = "<?php\nnamespace Illuminate\\Foundation { class Application {} }
+namespace Illuminate\\Database\\Eloquent { class Model {} }\n";
+    let model = "<?php\nclass Item extends \\Illuminate\\Database\\Eloquent\\Model {}\n";
+    let root = project(
+        "snapshot",
+        &[("framework.php", framework), ("Item.php", model)],
+    );
+    let user = root.join("use.php");
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open(&user, "<?php\n(new Item)->\n");
+    let columns = |client: &mut Client| -> Vec<String> {
+        let list = client.request("textDocument/completion", &at(&user, 1, 12));
+        let items = list["items"].as_array().into_iter().flatten();
+        let labels = items.filter_map(|item| item["label"].as_str());
+        let columns = labels.filter(|label| label.starts_with("column_"));
+        columns.map(str::to_owned).collect()
+    };
+    assert_eq!(columns(&mut client), [""; 0]);
+
+    let dump = root.join("database/schema/mysql-schema.sql");
+    write_file(&dump, "CREATE TABLE `items` (`column_a` int);\n");
+    client.file_changed(&dump, 1);
+    assert_eq!(columns(&mut client), ["column_a"]);
+
+    write_file(&dump, "CREATE TABLE `items` (`column_b` int);\n");
+    client.file_changed(&dump, 2);
+    assert_eq!(columns(&mut client), ["column_b"]);
+
+    fs::remove_file(&dump).unwrap();
+    client.file_changed(&dump, 3);
+    assert_eq!(columns(&mut client), [""; 0]);
+}
+
+#[test]
 fn changes_of_files_are_asked_for_when_the_client_registers_them() {
     let root = project("registered", &[]);
     let watching = |supported: bool| {
@@ -442,7 +477,11 @@ fn changes_of_files_are_asked_for_when_the_client_registers_them() {
     );
     assert_eq!(
         registrations[0]["registerOptions"]["watchers"],
-        json!([{"globPattern": "**/*.php"}, {"globPattern": "**", "kind": 4}])
+        json!([
+            {"globPattern": "**/*.php"},
+            {"globPattern": "**/database/schema/*-schema.{sql,dump}"},
+            {"globPattern": "**", "kind": 4},
+        ])
     );
 }
 
@@ -3389,4 +3428,90 @@ fn symbol_searches_can_be_cancelled() {
     };
     assert_eq!(is_outside.len(), select(&project, "a").unwrap().len());
     assert_eq!(is_outside.iter().filter(|outside| **outside).count(), 100);
+}
+
+/// 列の分かる `Item` のある、最小の Laravel のアプリ。
+fn project_with_columns(name: &str, model: &str) -> PathBuf {
+    let framework = "<?php
+namespace Illuminate\\Foundation { class Application {} }
+namespace Illuminate\\Database\\Eloquent { class Model { public function getOriginal($key = null) {} } }
+namespace Illuminate\\Database\\Migrations { class Migration {} }
+namespace Illuminate\\Database\\Schema { class Blueprint {} }
+namespace Illuminate\\Support\\Facades { class Schema {} }
+";
+    let migration = "<?php
+use Illuminate\\Database\\Migrations\\Migration;
+use Illuminate\\Database\\Schema\\Blueprint;
+use Illuminate\\Support\\Facades\\Schema;
+return new class extends Migration {
+    public function up(): void {
+        Schema::create('items', function (Blueprint $table) {
+            $table->string('name');
+            $table->decimal('price');
+            $table->string('slug');
+            $table->string('note');
+        });
+    }
+};
+";
+    project(
+        name,
+        &[
+            ("framework.php", framework),
+            ("database/migrations/2026_01_01_000000_items.php", migration),
+            ("app/Item.php", model),
+        ],
+    )
+}
+
+#[test]
+fn definitions_of_columns_lead_to_their_models() {
+    let model = "<?php
+/**
+ * @property string $note
+ */
+class Item extends \\Illuminate\\Database\\Eloquent\\Model {
+    public function getSlugAttribute(): string {}
+}
+";
+    let root = project_with_columns("column-definitions", model);
+    let user = root.join("use.php");
+    let text = "<?php\n$x = new Item;\n$x->name;\n$x->price;\n$x->slug;\n$x->note;\n$x->nothing;\n";
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open(&user, text);
+    let mut found = |needle: &str| {
+        let (line, column) = place(text, needle);
+        pointed_texts(&client.definition(&user, (line, column + "$x->".len())))
+    };
+    let at = |text: &str| vec![(root.join("app/Item.php"), text.to_owned())];
+    // 期待は、位置から行の終わりまで。
+    let class = "Item extends \\Illuminate\\Database\\Eloquent\\Model {";
+    assert_eq!(found("$x->name"), at(class));
+    assert_eq!(found("$x->price"), at(class));
+    assert_eq!(found("$x->slug"), at("getSlugAttribute(): string {}"));
+    assert_eq!(found("$x->nothing"), []);
+    // `@property` は、書いてある行。
+    let (line, column) = place(text, "$x->note");
+    let note = client.defined(&user, (line, column + "$x->".len()));
+    assert_eq!(note, [("Item.php".to_owned(), 2)]);
+}
+
+#[test]
+fn columns_are_completed_in_strings_opened_by_a_quote() {
+    let model = "<?php\nclass Item extends \\Illuminate\\Database\\Eloquent\\Model {}\n";
+    let root = project_with_columns("column-completion", model);
+    let user = root.join("use.php");
+    let text = "<?php\n(new Item)->getOriginal('');\n$text = '';\n";
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open(&user, text);
+    let mut labels = |needle: &str| -> Vec<Value> {
+        let (line, column) = place(text, needle);
+        let mut params = at(&user, line, column + 1);
+        params["context"] = json!({"triggerKind": 2, "triggerCharacter": "'"});
+        let list = client.request("textDocument/completion", &params);
+        let items = list["items"].as_array().unwrap();
+        items.iter().map(|item| item["label"].clone()).collect()
+    };
+    assert_eq!(labels("'')"), ["name", "price", "slug", "note"]);
+    assert_eq!(labels("';"), [""; 0]);
 }

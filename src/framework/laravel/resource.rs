@@ -207,6 +207,7 @@ impl<'a> Laravel<'a> {
                     class: found.owner.name.clone(),
                     name: found.member.name.clone(),
                 }),
+                model: None,
                 r#type: found.r#type.bind(&object, &object),
             });
         }
@@ -217,6 +218,7 @@ impl<'a> Laravel<'a> {
             (Some(property), None) => Some(property),
             (None, documented) => documented.map(|r#type| Property {
                 symbol: None,
+                model: None,
                 r#type,
             }),
         }

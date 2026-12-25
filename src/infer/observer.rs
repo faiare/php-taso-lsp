@@ -173,6 +173,12 @@ pub trait Observer {
     /// フレームワークがメンバーの名前として読むが、指すものが決まらない文字列。
     fn mention(&mut self, _range: TextRange, _mention: &Mention) {}
 
+    /// クラス `class` のメンバーの名前を、`role` として書く文字列。書きかけのことも、ない名前のこともある。
+    fn member_name(&mut self, _range: TextRange, _role: Role, _class: &Arc<str>) {}
+
+    /// 宣言のない、モデル `model` の列の名前。
+    fn column(&mut self, _range: TextRange, _model: &Arc<str>) {}
+
     /// 名前の宣言が見つからない。[`Self::reference`] の `None` のうち、何を探したかが分かるもの。
     fn absent(&mut self, _range: TextRange, _absent: Absent) {}
 

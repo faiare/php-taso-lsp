@@ -12,6 +12,8 @@ use mago_syntax::cst::{
 };
 
 use super::passed::Passed;
+use super::schema::Operation;
+use super::snapshot::Snapshot;
 use super::views::Renderer;
 use crate::hint::hint_type;
 use crate::names::{NameScope, text, variable_name, written};
@@ -44,6 +46,10 @@ pub struct ClassFacts {
     pub entity: Option<Entity>,
     /// `ServiceEntityRepository` のコンストラクターに渡す、扱うエンティティ。
     pub managed: Option<Arc<str>>,
+    /// モデルの `$table` か `getTable()` か `#[Table]`。書かれたままでは分からなければ `Some(None)`。
+    pub table: Option<Option<Arc<str>>>,
+    /// モデルの `$timestamps` か、同じ意味の属性。
+    pub timestamps: Option<bool>,
     /// フォームの `data_class`。クラスの名前が読めないか、null なら `Some(None)`。
     pub data_class: Option<Option<Arc<str>>>,
 }
@@ -83,7 +89,7 @@ pub struct Relation {
     pub has_default: bool,
 }
 
-/// 1 つのファイルに書かれたこと。[`Self::passed`] と [`Self::renderer`] のほかは、設定のファイル（配列を返すだけのファイル）のもの。
+/// 1 つのファイルに書かれたこと。[`Self::passed`] から後のもののほかは、設定のファイル（配列を返すだけのファイル）のもの。
 #[derive(Debug, Default, PartialEq)]
 pub struct FileFacts {
     /// `config/app.php` の `aliases`。
@@ -97,6 +103,10 @@ pub struct FileFacts {
     /// API リソースに渡した値。
     pub passed: Vec<Passed>,
     pub renderer: Option<Renderer>,
+    /// マイグレーションの、表への操作。
+    pub migration: Option<Vec<Operation>>,
+    /// `schema:dump` の書き出したもの。
+    pub snapshot: Option<Snapshot>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -105,6 +115,8 @@ pub struct Aliases {
     /// `Facade::defaultAliases()` に足している。
     pub extends_defaults: bool,
 }
+
+const MODEL_ATTRIBUTES: &str = "Illuminate\\Database\\Eloquent\\Attributes\\";
 
 /// 関係を作るメソッド。ほかのメソッドの中身は残さないので、要約するときに名前で選ぶ。
 const RELATIONS: [&str; 11] = [
@@ -141,6 +153,7 @@ pub fn of_class<'a>(
             _ => {}
         }
     }
+    reader.model(attributes);
     reader.facts.entity = reader.entity(attributes);
     let is_repository = parents
         .iter()
@@ -369,6 +382,9 @@ impl Reader<'_> {
             "casts" => {
                 self.facts.casts_method = returned(block).map(|value| self.casts(value));
             }
+            "getTable" => {
+                self.facts.table = Some(returned(block).and_then(string).map(Arc::from));
+            }
             "registerCoreContainerAliases" => self.core_bindings(block),
             _ if is_provider => {
                 let mut found = Vec::new();
@@ -380,6 +396,39 @@ impl Reader<'_> {
                 self.facts.relations.extend(relation);
             }
             _ => {}
+        }
+    }
+
+    /// モデルの表を決める属性。
+    fn model(&mut self, attributes: &[AttributeList]) {
+        for attribute in attributes.iter().flat_map(|list| list.attributes.iter()) {
+            match self
+                .names
+                .class(&attribute.name)
+                .strip_prefix(MODEL_ATTRIBUTES)
+            {
+                Some("WithoutTimestamps") => self.facts.timestamps = Some(false),
+                Some("Table") => {
+                    let list = attribute.argument_list.iter();
+                    for (at, argument) in list.flat_map(|l| l.arguments.iter()).enumerate() {
+                        let name = match argument {
+                            PartialArgument::Named(named) => text(named.name.value),
+                            _ => ["name", "key", "keyType", "incrementing", "timestamps"]
+                                .get(at)
+                                .map_or_else(String::new, ToString::to_string),
+                        };
+                        let Some(value) = argument.value() else {
+                            continue;
+                        };
+                        match &*name {
+                            "name" => self.facts.table = Some(string(value).map(Arc::from)),
+                            "timestamps" => self.facts.timestamps = boolean(value),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -456,6 +505,12 @@ impl Reader<'_> {
                     _ => None,
                 });
                 self.facts.passthru = values.map(|name| name.to_lowercase().into()).collect();
+            }
+            "table" if self.facts.table.is_none() || string(value).is_some() => {
+                self.facts.table = Some(string(value).map(Arc::from));
+            }
+            "timestamps" if self.facts.timestamps.is_none() => {
+                self.facts.timestamps = boolean(value);
             }
             // 属性の方を優先する。
             "builder" if self.facts.builder.is_none() => {
@@ -658,7 +713,7 @@ impl Reader<'_> {
 }
 
 /// 最後の文が返す式。
-fn returned<'a>(block: &'a Block<'a>) -> Option<&'a Expression<'a>> {
+pub(super) fn returned<'a>(block: &'a Block<'a>) -> Option<&'a Expression<'a>> {
     match block.statements.last()? {
         Statement::Return(r#return) => r#return.value,
         _ => None,
@@ -694,6 +749,14 @@ pub(super) fn entries<'a>(
 fn string(value: &Expression) -> Option<String> {
     match value {
         Expression::Literal(Literal::String(literal)) => Some(text(literal.value?)),
+        _ => None,
+    }
+}
+
+fn boolean(value: &Expression) -> Option<bool> {
+    match value {
+        Expression::Literal(Literal::True(_)) => Some(true),
+        Expression::Literal(Literal::False(_)) => Some(false),
         _ => None,
     }
 }

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::{Item, ItemKind, closeness, starts_with, written};
 use crate::framework::Framework;
 use crate::index::{Index, Listed, MemberKind, Visibility};
-use crate::infer::Symbol;
+use crate::infer::{Role, Symbol};
 use crate::types::Type;
 
 /// メンバーの書き方。
@@ -80,6 +80,27 @@ pub fn members(
         (closeness(&item.label, prefix), length, *rank)
     });
     found.into_iter().map(|(_, item)| item).collect()
+}
+
+/// クラス `class` のメンバーの名前のうち、文字列に `role` として書けるもの。
+pub fn named(index: &Index, role: Role, class: &str, prefix: &str) -> Vec<Item> {
+    let mut seen = HashSet::new();
+    let names = Framework::of(index).offered(role, class).into_iter();
+    let names = names.filter(|(name, _)| starts_with(name, prefix) && seen.insert(name.clone()));
+    let items = names.map(|(name, r#type)| Item {
+        detail: written(&r#type),
+        ..Item::new(&name, ItemKind::Property)
+    });
+    let mut items: Vec<_> = items.collect();
+    let length = |item: &Item| {
+        if prefix.is_empty() {
+            0
+        } else {
+            item.label.len()
+        }
+    };
+    items.sort_by_key(|item| (closeness(&item.label, prefix), length(item)));
+    items
 }
 
 /// メンバーの種類の順。

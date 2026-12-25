@@ -1,5 +1,7 @@
 //! 尋ねられた位置にある名前と、その指すもの。
 
+use std::sync::Arc;
+
 use mago_syntax::cst::{Expression, Hint, Node, Program};
 
 use crate::index::{FileSummary, Index, summarize};
@@ -16,6 +18,8 @@ pub struct Pointed {
     pub symbol: Option<Symbol>,
     /// `symbol` が分からないとき、`@method` か `@property` で書いたもの。参照と改名には使わない。
     pub documented: Option<Symbol>,
+    /// 列の名前なら、その値を持つモデル。
+    pub model: Option<Arc<str>>,
     /// この名前で終わる、いちばん短い式（`$a` や `A::B`）と、その型。
     pub expression: Option<TextRange>,
     pub r#type: Type,
@@ -45,6 +49,7 @@ impl Pointed {
             name,
             symbol,
             documented: None,
+            model: None,
             expression: None,
             r#type: Type::Missing,
         }
@@ -109,12 +114,19 @@ impl Observer for Pointed {
         if range.end == self.name.end && range.start >= self.name.start {
             self.symbol = symbol.cloned();
             self.documented = None;
+            self.model = None;
         }
     }
 
     fn documented(&mut self, range: TextRange, symbol: &Symbol) {
         if range.end == self.name.end && range.start >= self.name.start {
             self.documented = Some(symbol.clone());
+        }
+    }
+
+    fn column(&mut self, range: TextRange, model: &Arc<str>) {
+        if range == self.name {
+            self.model = Some(model.clone());
         }
     }
 }
