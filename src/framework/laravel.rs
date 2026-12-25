@@ -606,6 +606,11 @@ impl<'a> Laravel<'a> {
         Some(property)
     }
 
+    /// 見えないプロパティを、`__get` が名前で読むクラスか。
+    pub(super) fn reads_by_name(&self, class: &str) -> bool {
+        self.kind(class) == Kind::Model || self.wrapped(class).is_some()
+    }
+
     /// `Model::getAttribute` の探す順に探す。
     fn magic(&self, class: &str, name: &str, object: &Type) -> Option<Property> {
         if self.kind(class) != Kind::Model {

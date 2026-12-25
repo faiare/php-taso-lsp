@@ -143,7 +143,9 @@ fn ruled(
     });
     let mut items: Vec<_> = methods.collect();
     if through_instance {
-        let properties = framework.properties((class, object), &wanted).into_iter();
+        let properties = framework
+            .properties((class, object), from, &wanted)
+            .into_iter();
         items.extend(properties.map(|(name, property)| {
             // 指すのは関係やアクセサーのメソッドなので、代わりに型を添える。
             let item = Item {
@@ -182,6 +184,9 @@ fn is_offered(member: &Listed, access: Access) -> bool {
 }
 
 fn is_visible(index: &Index, member: &Listed, from: Option<&str>) -> bool {
+    if member.kind == MemberKind::Property {
+        return index.is_property_visible(member.user, member.name, from);
+    }
     match (member.visibility, from) {
         (Visibility::Public, _) => true,
         (_, None) => false,

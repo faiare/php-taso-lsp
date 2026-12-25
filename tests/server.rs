@@ -3581,3 +3581,58 @@ fn columns_are_completed_in_strings_opened_by_a_quote() {
     assert_eq!(labels("'')"), ["name", "price", "slug", "note"]);
     assert_eq!(labels("';"), [""; 0]);
 }
+
+/// 列は、書き出した構造の `items` から分かる。
+#[test]
+fn hovers_show_columns_of_models() {
+    let framework = "<?php\nnamespace Illuminate\\Foundation { class Application {} }
+namespace Illuminate\\Database\\Eloquent { class Model { protected $hidden = []; } }\n";
+    let model = "<?php
+/** @property int $a 説明 */
+class Item extends \\Illuminate\\Database\\Eloquent\\Model {
+    function f() { return $this->hidden; }
+}
+";
+    let dump = "CREATE TABLE `items` (
+  `title` varchar(255), `price` decimal(8,2), `a` varchar(255), `hidden` varchar(255)
+);\n";
+    let root = project(
+        "column-hovers",
+        &[
+            ("framework.php", framework),
+            ("Item.php", model),
+            ("database/schema/mysql-schema.sql", dump),
+        ],
+    );
+    let user = root.join("use.php");
+    let text = "<?php\n$x = new Item;\n$x->title;\n$x->price;\n$x->a;\n$x->hidden;\n";
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open(&user, text);
+    for (needle, hover) in [
+        ("title", "Item::$title: ?string"),
+        ("price", "Item::$price"),
+        ("a;", "Item::$a: int\n\n説明"),
+        ("hidden", "Item::$hidden: ?string"),
+    ] {
+        assert_eq!(client.hover(&user, place(text, needle)), hover, "{needle}");
+    }
+    // 定義は、見えない `$hidden` でなく、列を持つモデル。
+    let defined = client.defined(&user, place(text, "hidden"));
+    assert_eq!(defined, [("Item.php".into(), 2)]);
+    // モデルの中からは、宣言のプロパティ。
+    let path = root.join("Item.php");
+    client.did_open(&path, model);
+    let hover = client.hover(&path, place(model, "hidden;"));
+    assert!(
+        hover.starts_with("Illuminate\\Database\\Eloquent\\Model::$hidden"),
+        "{hover}"
+    );
+
+    let capabilities = json!({"textDocument": {"hover": {"contentFormat": ["markdown"]}}});
+    let mut client = Client::open(&root, &capabilities);
+    client.did_open(&user, text);
+    assert_eq!(
+        client.hover(&user, place(text, "title")),
+        "```php\nItem::$title: ?string\n```"
+    );
+}

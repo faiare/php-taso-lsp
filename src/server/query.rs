@@ -415,7 +415,7 @@ impl Query {
             pointed.r#type.class_name().cloned().map(Symbol::Class)
         } else {
             // 列には宣言がないので、モデルを答える。
-            let model = pointed.model.map(Symbol::Class);
+            let model = pointed.column.map(|(model, _)| Symbol::Class(model));
             pointed.symbol.or(pointed.documented).or(model)
         };
         let mut found: Vec<Location> = Vec::new();
@@ -508,7 +508,16 @@ fn hover(snapshot: &Snapshot, client: Client, text: &str, pointed: Option<Pointe
     } else {
         Type::Missing
     };
-    let Some(mut line) = describe(&snapshot.index, written, symbol, &evaluated) else {
+    let described = match (symbol, &pointed.column) {
+        // 列には宣言がない。同じ名前の見えないプロパティを、索引から見つけてはいけない。
+        (None, Some((model, r#type))) => {
+            let (class, name) = (model.clone(), written.into());
+            let column = Symbol::Property { class, name };
+            Some(typed(column.to_string(), &r#type.generalize()))
+        }
+        _ => describe(&snapshot.index, written, symbol, &evaluated),
+    };
+    let Some(mut line) = described else {
         return Value::Null;
     };
     let description = if pointed.symbol.is_some() {
@@ -619,13 +628,6 @@ pub fn describe(
     symbol: Option<&Symbol>,
     evaluated: &Type,
 ) -> Option<String> {
-    let typed = |name: String, r#type: &Type| {
-        if r#type.is_defined() {
-            format!("{name}: {type}")
-        } else {
-            name
-        }
-    };
     Some(match symbol {
         None | Some(Symbol::Variable(_)) => {
             // 変数でないものは、記号が分からなければ答えない。
@@ -679,6 +681,15 @@ pub fn describe(
             typed(symbol.to_string(), r#type)
         }
     })
+}
+
+/// 名前と、分かればその型。
+fn typed(name: String, r#type: &Type) -> String {
+    if r#type.is_defined() {
+        format!("{name}: {type}")
+    } else {
+        name
+    }
 }
 
 /// メソッドの引数。

@@ -733,6 +733,106 @@ fn columns_are_offered_once() {
     }
 }
 
+/// `code` の `<>` の位置で、プロパティ `name` が出る回数。
+fn offered_times(index: &Index, code: &str, name: &str) -> usize {
+    let found = offered(index, code);
+    found.iter().filter(|label| *label == name).count()
+}
+
+/// PHP は、見えないプロパティを読むと `__get` を呼ぶ。`Model` の `$hidden` は protected。
+#[test]
+fn columns_are_read_where_properties_are_not_visible() {
+    let index = migrated(&[&create("items", "$table->string('hidden');")]);
+    let item = "class Item extends Model {}";
+    for read in [
+        "show((new Item)->hidden);",
+        "class Other { function f() { show((new Item)->hidden); } }",
+    ] {
+        assert_eq!(shown(&index, &format!("{item} {read}")), [STRING], "{read}");
+        let code = format!(
+            "{item} {}",
+            read.replace("show((new Item)->hidden);", "(new Item)-><>")
+        );
+        assert_eq!(offered_times(&index, &code, "hidden"), 1, "{read}");
+    }
+    let resource = |body: &str| {
+        format!(
+            "{item} /** @mixin Item */ class R extends JsonResource {{ function f() {{ {body} }} }}"
+        )
+    };
+    assert_eq!(shown(&index, &resource("show($this->hidden);")), [STRING]);
+    assert_eq!(offered_times(&index, &resource("$this-><>"), "hidden"), 1);
+}
+
+#[test]
+fn visible_properties_win_over_columns() {
+    let index = migrated(&[&create("items", "$table->string('hidden');")]);
+    let without = migrated(&[&create("items", "$table->string('a');")]);
+    for code in [
+        "class Item extends Model { function f() { show($this->hidden); <> } }",
+        "class Item extends Model {}
+         class Other extends Model { function f(Item $item) { show($item->hidden); <> } }",
+        // PHP 8.4 以降は、宣言し直していても、共通の親の中からは読める。
+        "class Item extends Model { /** @var list<string> */ protected $hidden = ['a']; }
+         class Other extends Model { function f(Item $item) { show($item->hidden); <> } }",
+    ] {
+        let read = code.replace("<>", "");
+        let found = shown(&index, &read);
+        assert_eq!(found, shown(&without, &read), "{code}");
+        assert_ne!(found, [STRING], "{code}");
+        assert_ne!(found, [MISSING], "{code}");
+        let receiver = if code.contains("Item $item") {
+            "$item-><>"
+        } else {
+            "$this-><>"
+        };
+        let completed = code.replace("<>", receiver);
+        assert_eq!(offered_times(&index, &completed, "hidden"), 1, "{code}");
+    }
+    // public なプロパティは、外からもプロパティ。
+    let index = migrated(&[&create(
+        "items",
+        "$table->string('exists'); $table->string('timestamps');",
+    )]);
+    assert_eq!(items(&index, &["exists", "timestamps"]), ["bool"; 2]);
+    has_columns(&index, &["exists", "timestamps"], &[]);
+}
+
+#[test]
+fn invisible_properties_are_unknown_without_columns() {
+    let index = migrated(&[&create("items", "$table->string('a');")]);
+    assert_eq!(items(&index, &["hidden"]), [MISSING]);
+    has_columns(&index, &["a"], &["hidden"]);
+}
+
+#[test]
+fn documented_properties_and_casts_win_over_invisible_properties() {
+    let with = migrated(&[&create("items", "$table->string('hidden');")]);
+    let without = migrated(&[&create("items", "$table->string('a');")]);
+    let documented = "/** @property int $hidden */ class Item extends Model {}";
+    for index in [&with, &without] {
+        let read = format!("{documented} show((new Item)->hidden);");
+        assert_eq!(shown(index, &read), ["int"]);
+        let code = format!("{documented} (new Item)-><>");
+        assert_eq!(offered_times(index, &code, "hidden"), 1);
+    }
+    let code = "class Item extends Model { protected $casts = ['hidden' => 'int']; }
+        show((new Item)->hidden);";
+    assert_eq!(shown(&with, code), [INT]);
+}
+
+#[test]
+fn private_properties_of_parents_leave_the_columns_to_children() {
+    let index = migrated(&[&create("items", "$table->string('secret');")]);
+    let base = "class Base extends Model { /** @var int */ private $secret;
+        function own() { show($this->secret); } }";
+    let code =
+        format!("{base} class Item extends Base {{ function f() {{ show($this->secret); }} }}");
+    assert_eq!(shown(&index, &code), ["int", STRING]);
+    let code = format!("{base} class Item extends Base {{ function f() {{ $this-><> }} }}");
+    assert_eq!(offered_times(&index, &code, "secret"), 1);
+}
+
 #[test]
 fn related_models_have_their_columns() {
     let index = migrated(&[&create("items", "$table->string('a');")]);

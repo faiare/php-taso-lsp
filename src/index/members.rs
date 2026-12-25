@@ -204,6 +204,40 @@ impl Index {
         Some(found)
     }
 
+    /// `class` のプロパティ `name` のうち、`@property` で書いたもの。同じ名前の宣言があっても、それは見ない。
+    #[must_use]
+    pub fn documented_property(&self, class: &str, name: &str) -> Option<Found<'_, Property>> {
+        self.documented(self.lineage(self.class(class)?), name)
+    }
+
+    /// `class` で宣言したプロパティ `name` を、クラス `from` の中（外なら `None`）から使えるか。宣言がなければ真。
+    ///
+    /// `protected` のものを宣言し直しても、元の宣言から見えるクラスでは使える（PHP 8.4 から）。
+    #[must_use]
+    pub fn is_property_visible(&self, class: &str, name: &str, from: Option<&str>) -> bool {
+        let lineage = self.class(class).into_iter();
+        let lineage = lineage.flat_map(|class| self.lineage(class));
+        let mut declared = lineage.filter_map(|(owner, user)| {
+            let property = owner.properties.iter().find(|p| p.is_named(name))?;
+            Some((user, property))
+        });
+        let Some((user, nearest)) = declared.next() else {
+            return true;
+        };
+        if !nearest.private && !nearest.protected {
+            return true;
+        }
+        let Some(from) = from else {
+            return false;
+        };
+        if nearest.private {
+            return user.eq_ignore_ascii_case(from);
+        }
+        let above = declared.filter(|(_, property)| !property.private);
+        let mut users = std::iter::once(user).chain(above.map(|(user, _)| user));
+        users.any(|user| self.is_subclass(from, user) || self.is_subclass(user, from))
+    }
+
     #[must_use]
     pub fn constant(&self, class: &str, name: &str) -> Option<Found<'_, Constant>> {
         self.lineage(self.class(class)?).find_map(|(owner, user)| {
@@ -359,20 +393,11 @@ impl Index {
     ) -> Option<Found<'a, T>> {
         searched.push(&class.name);
         let declared = T::find(self, class, name);
-        let documented = self
-            .lineage(class)
-            .take_while(|(owner, _)| {
-                let declared = declared.as_ref();
-                declared.is_none_or(|found| !std::ptr::eq(found.owner, *owner))
-            })
-            .find_map(|(owner, user)| {
-                let docs = T::documented(owner.documented.as_ref()?);
-                let member = docs.iter().find(|m| m.is_named(name))?;
-                Some(Found {
-                    is_declared: false,
-                    ..Found::new(owner, user, member, member.declared_type())
-                })
-            });
+        let nearer = self.lineage(class).take_while(|(owner, _)| {
+            let declared = declared.as_ref();
+            declared.is_none_or(|found| !std::ptr::eq(found.owner, *owner))
+        });
+        let documented = self.documented::<T>(nearer, name);
         match (declared, documented) {
             (Some(mut found), Some(documented))
                 if documented.member.declared_type().is_defined() =>
@@ -397,6 +422,22 @@ impl Index {
                     })
             }
         }
+    }
+
+    /// `lineage` のクラスのうち、最も近い `@method` か `@property`。
+    fn documented<'a, T: Member>(
+        &'a self,
+        mut lineage: impl Iterator<Item = (&'a Class, &'a Arc<str>)>,
+        name: &str,
+    ) -> Option<Found<'a, T>> {
+        lineage.find_map(|(owner, user)| {
+            let docs = T::documented(owner.documented.as_ref()?);
+            let member = docs.iter().find(|m| m.is_named(name))?;
+            Some(Found {
+                is_declared: false,
+                ..Found::new(owner, user, member, member.declared_type())
+            })
+        })
     }
 
     /// `class` の親とインターフェースのうち、最も近い docblock の戻り値の型。

@@ -18,8 +18,8 @@ pub struct Pointed {
     pub symbol: Option<Symbol>,
     /// `symbol` が分からないとき、`@method` か `@property` で書いたもの。参照と改名には使わない。
     pub documented: Option<Symbol>,
-    /// 列の名前なら、その値を持つモデル。
-    pub model: Option<Arc<str>>,
+    /// 列の名前なら、その値を持つモデルと、値の型。
+    pub column: Option<(Arc<str>, Type)>,
     /// この名前で終わる、いちばん短い式（`$a` や `A::B`）と、その型。
     pub expression: Option<TextRange>,
     pub r#type: Type,
@@ -49,7 +49,7 @@ impl Pointed {
             name,
             symbol,
             documented: None,
-            model: None,
+            column: None,
             expression: None,
             r#type: Type::Missing,
         }
@@ -114,7 +114,7 @@ impl Observer for Pointed {
         if range.end == self.name.end && range.start >= self.name.start {
             self.symbol = symbol.cloned();
             self.documented = None;
-            self.model = None;
+            self.column = None;
         }
     }
 
@@ -124,9 +124,9 @@ impl Observer for Pointed {
         }
     }
 
-    fn column(&mut self, range: TextRange, model: &Arc<str>) {
+    fn column(&mut self, range: TextRange, model: &Arc<str>, r#type: &Type) {
         if range == self.name {
-            self.model = Some(model.clone());
+            self.column = Some((model.clone(), r#type.clone()));
         }
     }
 }

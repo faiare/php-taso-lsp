@@ -14,7 +14,7 @@ use super::generics::{Receiver, Signature};
 use super::narrow::{Assertion, PROPERTY};
 use super::{Absent, Analyzer, Received, Symbol};
 use crate::framework::Renders;
-use crate::index::{Class, ClassKind, Found, MemberKind, Parameter};
+use crate::index::{Class, ClassKind, Found, MemberKind, Parameter, Property};
 use crate::names::{text, variable_name, written};
 use crate::parse::TextRange;
 use crate::types::Type;
@@ -305,7 +305,7 @@ impl<'a> Analyzer<'a> {
             self.observer.documented(range, symbol);
         }
         if let Some(model) = &member.model {
-            self.observer.column(range, model);
+            self.observer.column(range, model, &member.r#type);
         }
     }
 
@@ -381,7 +381,11 @@ impl<'a> Analyzer<'a> {
                 .index
                 .class(class)
                 .and_then(|class| enum_property(class, name));
-            let found = self.index.property(class, name);
+            let found = if through_instance {
+                self.read_property(class, name)
+            } else {
+                self.index.property(class, name)
+            };
             let symbol = found.as_ref().map(|found| Symbol::Property {
                 class: found.owner.name.clone(),
                 name: found.member.name.clone(),
@@ -450,9 +454,15 @@ impl<'a> Analyzer<'a> {
         self.member_type(written, found.declared.as_ref(), receiver)
     }
 
+    /// `->name` で読む、クラス `class` のプロパティの宣言。
+    fn read_property(&self, class: &str, name: &str) -> Option<Found<'a, Property>> {
+        let from = self.class.as_deref();
+        self.framework.read_property(class, name, from)
+    }
+
     /// `object` のプロパティ `name` の、宣言された型。
     pub(super) fn declared_property(&self, object: &Type, name: &str) -> Option<Type> {
-        let found = self.index.property(object.class_name()?, name)?;
+        let found = self.read_property(object.class_name()?, name)?;
         if self.checked {
             return found.member.checked();
         }
@@ -473,7 +483,7 @@ impl<'a> Analyzer<'a> {
         let this = self.scope.value("this");
         let found = this
             .class_name()
-            .and_then(|class| self.index.property(class, name));
+            .and_then(|class| self.read_property(class, name));
         // 宣言のないもの（`__set`）と、フックのあるものは、入れた値がそのまま残るとは限らない。
         let stored = match found {
             Some(found) if !found.member.hooked => {
