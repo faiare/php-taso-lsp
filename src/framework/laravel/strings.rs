@@ -7,12 +7,13 @@ use std::sync::Arc;
 
 use mago_syntax::cst::{
     Argument, ArrayElement, AttributeList, Call, ClassLikeMember, Expression, Literal,
-    LiteralString, Node, PartialArgument, Property as DeclaredProperty, PropertyItem,
+    LiteralString, MethodBody, Node, PartialArgument, Property as DeclaredProperty, PropertyItem,
 };
 
 use super::{COLLECTION, ELOQUENT, Kind, Laravel, MODEL, attribute, class_constant, content};
 use super::{method_name, resource, strip_word};
 use crate::framework::Names;
+use crate::framework::facts::returned;
 use crate::index::{Found, Function};
 use crate::infer::{Role, Symbol};
 use crate::names::{NameScope, variable_name};
@@ -35,7 +36,7 @@ const REGISTRATIONS: [&str; 2] = [
 
 /// 名前を渡す引数。
 #[derive(Clone, Copy)]
-enum At {
+pub(super) enum At {
     Only(usize),
     All,
 }
@@ -395,7 +396,15 @@ impl Laravel<'_> {
                     self.read_in(string, model.as_ref(), written);
                 }
             }
+            "casts" | "guarded" | "Guarded" => {
+                if let Some(model) = &model {
+                    self.offer_columns(value, model, written);
+                }
+            }
             "fillable" | "Fillable" => {
+                if let Some(model) = &model {
+                    self.offer_columns(value, model, written);
+                }
                 for string in strings(value) {
                     self.attribute_in(string, model.as_ref(), "set", written);
                 }
@@ -425,6 +434,16 @@ impl Laravel<'_> {
                         }
                     }
                 }
+            }
+        }
+        for member in members {
+            if has_model
+                && let ClassLikeMember::Method(method) = member
+                && method.name.value.eq_ignore_ascii_case(b"casts")
+                && let MethodBody::Concrete(block) = &method.body
+                && let Some(value) = returned(block)
+            {
+                read("casts", value);
             }
         }
         let methods = members.iter().filter_map(|member| match member {
@@ -504,7 +523,7 @@ impl Laravel<'_> {
     }
 
     /// 名前を尋ねるモデル。コレクションでは要素、API リソースでは包んだもの。
-    fn receiving(&self, receiver: &Type) -> Option<Arc<str>> {
+    pub(super) fn receiving(&self, receiver: &Type) -> Option<Arc<str>> {
         let receiver = receiver.clone().strip_null();
         let class = receiver.class_name()?;
         match self.kind(class) {
@@ -565,6 +584,9 @@ impl Laravel<'_> {
         for name in path.split('.') {
             let range = TextRange::at(start, name.len());
             start += name.len() + 1;
+            if let Some(model) = &model {
+                written.offer(range, Role::Relation, model);
+            }
             let found = model.as_ref().and_then(|model| {
                 let method = self.declared(model, name)?;
                 let relation = self.relation(&method, &Type::class(model))?;
@@ -583,6 +605,14 @@ impl Laravel<'_> {
                 _ => None,
             };
         }
+        // `author:id,name` の列。
+        if let (Some(model), Some(columns)) = (&model, value[path.len()..].strip_prefix(':')) {
+            for column in columns.split(',') {
+                let range = TextRange::at(start, column.len());
+                start += column.len() + 1;
+                written.offer(range, Role::Column, model);
+            }
+        }
         model
     }
 
@@ -595,6 +625,9 @@ impl Laravel<'_> {
         for name in value.split('.') {
             let range = TextRange::at(start, name.len());
             start += name.len() + 1;
+            if let Some(class) = &class {
+                written.offer(range, Role::Key, class);
+            }
             let read = class
                 .as_ref()
                 .and_then(|class| self.wrapped_property(class, name));
@@ -684,7 +717,10 @@ fn symbol(method: &Found<Function>) -> Symbol {
     }
 }
 
-fn arguments<'a>(call: &'a Call<'a>, at: At) -> impl Iterator<Item = &'a Expression<'a>> {
+pub(super) fn arguments<'a>(
+    call: &'a Call<'a>,
+    at: At,
+) -> impl Iterator<Item = &'a Expression<'a>> {
     let (skip, take) = match at {
         Only(at) => (at, 1),
         All => (0, usize::MAX),

@@ -54,6 +54,8 @@ impl<'a> Method<'a> {
 pub(crate) struct Property {
     /// 宣言がなければ（データベースの列など）`None`。
     pub symbol: Option<Symbol>,
+    /// 列の値を持つモデル。
+    pub model: Option<Arc<str>>,
     pub r#type: Type,
 }
 
@@ -97,6 +99,8 @@ pub(crate) struct Names {
     pub found: Vec<(TextRange, Symbol)>,
     /// 名前として読まれるが、指すものが決まらないもの。
     pub mentions: Vec<(TextRange, Mention)>,
+    /// 持ち主のクラスと使われ方が決まるもの。その名前のメンバーがあるとは限らない。
+    offered: Vec<(TextRange, Role, Arc<str>)>,
 }
 
 impl Names {
@@ -107,6 +111,13 @@ impl Names {
         for (range, mention) in self.mentions {
             observer.mention(range, &mention);
         }
+        for (range, role, class) in self.offered {
+            observer.member_name(range, role, &class);
+        }
+    }
+
+    fn offer(&mut self, range: TextRange, role: Role, class: &Arc<str>) {
+        self.offered.push((range, role, class.clone()));
     }
 
     fn mention(&mut self, range: TextRange, role: Role, class: Option<&Arc<str>>) {
@@ -217,6 +228,12 @@ impl<'a> Framework<'a> {
             Some((name, property))
         });
         properties.collect()
+    }
+
+    /// 文字列に `role` として書ける、クラス `class` のメンバーの名前と型。
+    pub(crate) fn offered(&self, role: Role, class: &str) -> Vec<(String, Type)> {
+        let laravel = self.laravel.as_ref();
+        laravel.map_or_else(Vec::new, |laravel| laravel.offered(role, class))
     }
 
     /// メンバーをほかの値に渡すクラス `class` の、渡す先のクラス。先が決まらなければ `Some(None)`。

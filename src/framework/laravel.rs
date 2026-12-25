@@ -5,6 +5,7 @@
 
 mod columns;
 mod keys;
+mod offered;
 mod resource;
 mod strings;
 mod views;
@@ -621,6 +622,7 @@ impl<'a> Laravel<'a> {
         {
             return Some(Property {
                 symbol: Some(method(&accessor)),
+                model: None,
                 r#type: accessor.r#type.bind(object, object),
             });
         }
@@ -629,18 +631,21 @@ impl<'a> Laravel<'a> {
         {
             return Some(Property {
                 symbol: Some(method(&found)),
+                model: None,
                 r#type: r#type.bind(object, object),
             });
         }
         if let Some(cast) = self.cast(class, name) {
             return Some(Property {
                 symbol: None,
+                model: Some(class.into()),
                 r#type: cast.map_or(Type::Missing, |cast| self.cast_type(cast)),
             });
         }
         if let Some(kind) = self.column(class, name) {
             return Some(Property {
                 symbol: None,
+                model: Some(class.into()),
                 r#type: self.column_type(class, name, kind),
             });
         }
@@ -651,6 +656,7 @@ impl<'a> Laravel<'a> {
         let relation = self.relation(&found, object)?;
         Some(Property {
             symbol: Some(method(&found)),
+            model: None,
             r#type: self.related(&found, &relation),
         })
     }
@@ -1002,6 +1008,7 @@ impl<'a> Laravel<'a> {
         let name = name.to_lowercase();
         let arguments = &call.get_argument_list().arguments;
         self.members_in(call, &name, called, receiver, &mut written);
+        self.columns_in(call, &name, called, receiver, &mut written);
         self.actions_named_in(call, &name, (receiver, from), names, &mut written);
         let is_router = |r#type: &Type| {
             let class = r#type.class_name();

@@ -39,7 +39,11 @@ pub fn php_files(directory: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 /// 索引に入れるファイル。[`php_files`] と、Laravel の書き出したデータベースの構造。
-fn source_files(directory: &Path) -> io::Result<Vec<PathBuf>> {
+///
+/// # Errors
+///
+/// [`php_files`] と同じ。
+pub fn source_files(directory: &Path) -> io::Result<Vec<PathBuf>> {
     files(directory, is_source)
 }
 

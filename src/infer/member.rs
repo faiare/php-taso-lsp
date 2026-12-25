@@ -2,6 +2,8 @@
 
 //! 関数の呼び出しと、クラスのメンバー。
 
+use std::sync::Arc;
+
 use mago_syntax::cst::{
     Access, Argument, ArgumentList, Call, ClassLikeConstantSelector, ClassLikeMemberSelector,
     Expression, Identifier, Variable,
@@ -255,6 +257,7 @@ impl<'a> Analyzer<'a> {
             signature: Some(signature),
             symbol: Some(symbol),
             documented: None,
+            model: None,
         })
     }
 
@@ -300,6 +303,9 @@ impl<'a> Analyzer<'a> {
             && let Some(symbol) = &member.documented
         {
             self.observer.documented(range, symbol);
+        }
+        if let Some(model) = &member.model {
+            self.observer.column(range, model);
         }
     }
 
@@ -357,6 +363,7 @@ impl<'a> Analyzer<'a> {
                 signature: Some(signature),
                 symbol: Some(symbol),
                 documented: None,
+                model: None,
             })
         })
     }
@@ -392,6 +399,7 @@ impl<'a> Analyzer<'a> {
                     signature: None,
                     symbol: property.symbol,
                     documented: symbol,
+                    model: property.model,
                 });
             }
             let Some(found) = found else {
@@ -420,6 +428,7 @@ impl<'a> Analyzer<'a> {
                 signature: None,
                 symbol,
                 documented,
+                model: None,
             })
         });
         if member.is_none() {
@@ -553,6 +562,7 @@ impl<'a> Analyzer<'a> {
                             name: found.member.name.clone(),
                         }),
                         documented: None,
+                        model: None,
                     })
                 });
                 let range = TextRange::of(name);
@@ -573,6 +583,8 @@ pub(super) struct Member<'a> {
     pub(super) symbol: Option<Symbol>,
     /// `symbol` が分からないとき、`@method` か `@property` で書いたもの。
     documented: Option<Symbol>,
+    /// 列の値を持つモデル。
+    model: Option<Arc<str>>,
     /// 関数とメソッドでは、戻り値の型。型引数のうち、引数から決まるものは分からない。
     pub(super) r#type: Type,
     /// 宣言の見つかった関数とメソッド。
@@ -621,10 +633,12 @@ fn each_class<'a>(
             let mut types = vec![first.r#type];
             let mut symbol = first.symbol;
             let mut documented = first.documented;
+            let mut model = first.model;
             let mut signature = first.signature;
             for member in members {
                 let member = member?;
                 types.push(member.r#type);
+                model = model.filter(|known| member.model.as_ref() == Some(known));
                 documented = documented.filter(|known| member.documented.as_ref() == Some(known));
                 if member.symbol != symbol {
                     // どれを指すかは決まらない。
@@ -636,6 +650,7 @@ fn each_class<'a>(
             Some(Member {
                 symbol,
                 documented,
+                model,
                 r#type: Type::known_union(types),
                 signature,
             })

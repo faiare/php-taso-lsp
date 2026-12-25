@@ -51,7 +51,7 @@ pub fn items(
     } else if let Some(component) = &found.attribute_of {
         let prefix = &text[found.range.start as usize..found.range.end as usize];
         found.items = attributes(snapshot, path, component, prefix);
-    } else if matches!(typed, Some('\'' | '"' | '.' | '-')) {
+    } else if !found.is_text && matches!(typed, Some('\'' | '"' | '.' | '-')) {
         // 文字列かタグの中でだけ、候補を開く。
         return json!(CompletionList::default());
     }

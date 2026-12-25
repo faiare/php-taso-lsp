@@ -39,6 +39,12 @@ impl<'a> Laravel<'a> {
         Some(*kind)
     }
 
+    /// `table` が、モデル `class` の表の名前か。
+    pub(super) fn is_table_of(&self, table: &str, class: &str) -> bool {
+        let class = self.index.class(class);
+        class.and_then(|class| self.table(class)).as_deref() == Some(table)
+    }
+
     fn table(&self, class: &'a Class) -> Option<Arc<str>> {
         if let Some(written) = self.written(class, |facts| facts.table.clone()) {
             return written;

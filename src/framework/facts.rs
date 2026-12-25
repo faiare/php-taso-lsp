@@ -713,7 +713,7 @@ impl Reader<'_> {
 }
 
 /// 最後の文が返す式。
-fn returned<'a>(block: &'a Block<'a>) -> Option<&'a Expression<'a>> {
+pub(super) fn returned<'a>(block: &'a Block<'a>) -> Option<&'a Expression<'a>> {
     match block.statements.last()? {
         Statement::Return(r#return) => r#return.value,
         _ => None,

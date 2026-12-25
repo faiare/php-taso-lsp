@@ -14,7 +14,7 @@ use mago_allocator::LocalArena;
 use php_taso_lsp::completion::{ItemKind, complete};
 use php_taso_lsp::index::summarize;
 use php_taso_lsp::parse::{Syntax, parse};
-use php_taso_lsp::project::{index_files, php_files};
+use php_taso_lsp::project::{index_files, source_files};
 
 #[derive(Default)]
 struct Counts {
@@ -53,10 +53,10 @@ fn main() -> io::Result<()> {
 
 fn check(directory: &Path, all: &mut Counts) -> io::Result<()> {
     let vendor = directory.join("vendor");
-    let mut files = php_files(directory)?;
+    let mut files = source_files(directory)?;
     if !vendor.join("laravel/framework").exists() {
         let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/laravel/vendor");
-        files.extend(php_files(Path::new(sample))?);
+        files.extend(source_files(Path::new(sample))?);
     }
     let mut index = index_files(files, || {});
     let paths = index.paths();

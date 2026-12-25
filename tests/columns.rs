@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use mago_allocator::LocalArena;
-use php_taso_lsp::completion::{ItemKind, complete};
+use php_taso_lsp::completion::{Completion, ItemKind, complete};
 use php_taso_lsp::index::{Index, summarize};
 use php_taso_lsp::infer::{Observer, analyze};
 use php_taso_lsp::parse::{Syntax, TextRange, parse};
@@ -1367,4 +1367,278 @@ fn migrations_of_real_snapshots_agree_with_the_databases() {
         let found = check_fixture(database, &index);
         assert_eq!(found, kinds(&["binary", "decimal", "year"]), "{database}");
     }
+}
+
+/// 印 `^` の位置の補完と、打ちかけの名前。
+#[track_caller]
+fn completed(index: &Index, code: &str) -> (Completion, String) {
+    let mut index = index.clone();
+    let marked = format!("<?php {HEAD}{code}");
+    let offset = marked.find('^').expect("`^` がない");
+    let source = marked.replacen('^', "", 1);
+    set(&mut index, APP, &source["<?php ".len()..]);
+    let found = complete(&index, Syntax::Php, &source, offset);
+    let (start, end) = (found.range.start as usize, found.range.end as usize);
+    let typed = source.get(start..end).unwrap_or_default().to_owned();
+    if !found.items.is_empty() {
+        assert_eq!(end, offset, "{code}");
+    }
+    (found, typed)
+}
+
+fn labels(index: &Index, code: &str) -> Vec<String> {
+    let (found, _) = completed(index, code);
+    found.items.into_iter().map(|item| item.label).collect()
+}
+
+/// `Item`（表は `items`）と、その関係の先の `Author`（表は `authors`）がある索引。
+fn related() -> Index {
+    let mut index = migrated(&[
+        &create(
+            "items",
+            "$table->id(); $table->string('title'); $table->integer('price'); $table->foreignId('author_id');",
+        ),
+        &create(
+            "authors",
+            "$table->id(); $table->string('name'); $table->string('email');",
+        ),
+    ]);
+    let models = r"namespace App;
+        use Illuminate\Database\Eloquent\Model;
+        class Item extends Model {
+            protected $casts = ['flag' => 'bool'];
+            public function getSlugAttribute(): string {}
+            public function author() { return $this->belongsTo(Author::class); }
+        }
+        class Author extends Model {
+            public function items() { return $this->hasMany(Item::class); }
+        }
+        class Lost extends Model {}";
+    set(&mut index, "app/Related.php", models);
+    index
+}
+
+const ITEMS: [&str; 4] = ["id", "title", "price", "author_id"];
+const AUTHORS: [&str; 3] = ["id", "name", "email"];
+
+/// どの `code` でも、`expected` がこの順に出る。
+#[track_caller]
+fn completes(index: &Index, expected: &[&str], codes: &[&str]) {
+    for code in codes {
+        assert_eq!(labels(index, code), expected, "{code}");
+    }
+}
+
+#[test]
+fn columns_in_strings_are_properties_with_types() {
+    let index = related();
+    let (found, typed) = completed(&index, "Item::where('^');");
+    assert!(found.is_text);
+    assert_eq!(typed, "");
+    let items: Vec<_> = found
+        .items
+        .iter()
+        .map(|item| (item.label.as_str(), item.detail.as_deref(), item.kind))
+        .collect();
+    let property = ItemKind::Property;
+    assert_eq!(
+        items,
+        [
+            ("id", Some(INT), property),
+            ("title", Some(STRING), property),
+            ("price", Some(INT), property),
+            ("author_id", Some(INT), property),
+        ]
+    );
+}
+
+#[test]
+fn only_the_typed_name_is_replaced() {
+    let index = related();
+    let cases = [
+        ("Item::where('ti^');", "ti", "title"),
+        ("Item::where(\"ti^\");", "ti", "title"),
+        ("Item::where('ti^tle');", "ti", "title"),
+        ("Item::query()->orderBy('pr^", "pr", "price"),
+        ("Item::where('items.ti^');", "ti", "title"),
+        ("Item::with('au^');", "au", "author"),
+        ("Item::with('author:id,na^');", "na", "name"),
+    ];
+    for (code, prefix, label) in cases {
+        let (found, typed) = completed(&index, code);
+        assert!(found.is_text, "{code}");
+        assert_eq!(typed, prefix, "{code}");
+        let found: Vec<_> = found.items.iter().map(|item| &item.label).collect();
+        assert_eq!(found, [label], "{code}");
+    }
+}
+
+#[test]
+fn methods_of_models_queries_and_relations_take_columns() {
+    let index = related();
+    completes(
+        &index,
+        &ITEMS,
+        &[
+            "Item::where('^');",
+            "Item::query()->where('^');",
+            "Item::query()->orWhere('^');",
+            "Item::query()->whereIn('^', [1]);",
+            "Item::query()->orderBy('^');",
+            "Item::query()->orderBy('^",
+            "Item::query()->latest('^');",
+            "Item::query()->select('^');",
+            "Item::query()->select('id', '^');",
+            "Item::query()->select(['^']);",
+            "Item::query()->groupBy('^');",
+            "Item::query()->pluck('^');",
+            "Item::query()->value('^');",
+            "Item::find(1, '^');",
+            "Item::find(1, ['^']);",
+            "Item::where('id', 1)->orderBy('id')->where('^');",
+            "Item::where(function ($q) { $q->where('^'); });",
+            "Item::where(['^' => 1]);",
+            "Item::where([['^', '=', 1]]);",
+            "Item::where(\"^\");",
+        ],
+    );
+    completes(
+        &index,
+        &AUTHORS,
+        &[
+            "(new Item)->author()->where('^');",
+            "(new Item)->author()->orderBy('^",
+        ],
+    );
+}
+
+#[test]
+fn keys_of_written_attributes_are_columns() {
+    let index = related();
+    completes(
+        &index,
+        &ITEMS,
+        &[
+            "Item::create(['^']);",
+            "Item::create(['^' => 'x']);",
+            "Item::create(['title' => 'x', '^']);",
+            "(new Item)->update(['^']);",
+            "(new Item)->fill(['^']);",
+            "Item::firstOrCreate(['^']);",
+            "Item::firstOrCreate(['title' => 'x'], ['^']);",
+        ],
+    );
+    completes(&index, &AUTHORS, &["(new Item)->author->update(['^']);"]);
+}
+
+#[test]
+fn values_are_not_columns() {
+    let index = related();
+    completes(
+        &index,
+        &[],
+        &[
+            "Item::create(['title' => '^']);",
+            "(new Item)->update(['title' => '^']);",
+            "Item::where('title', '^');",
+            "Item::where('title', '=', '^');",
+            "Item::where(['title' => '^']);",
+        ],
+    );
+}
+
+#[test]
+fn values_and_operators_of_listed_conditions_are_not_columns() {
+    let index = related();
+    completes(
+        &index,
+        &[],
+        &[
+            "Item::where([['title', '=', '^']]);",
+            "Item::where([['title', '^']]);",
+            "Item::where([['title', '^', 'x']]);",
+        ],
+    );
+}
+
+#[test]
+fn only_the_tables_of_the_models_qualify_columns() {
+    let index = related();
+    completes(&index, &ITEMS, &["Item::where('items.^');"]);
+    completes(&index, &[], &["Item::where('authors.^');"]);
+}
+
+#[test]
+fn relations_are_completed_where_they_are_loaded() {
+    let index = related();
+    completes(
+        &index,
+        &["author"],
+        &[
+            "Item::with('^');",
+            "Item::with(['^']);",
+            "(new Item)->load('^');",
+            "Item::has('^');",
+        ],
+    );
+    completes(&index, &["items"], &["Item::with('author.^');"]);
+    completes(&index, &AUTHORS, &["Item::with('author:^');"]);
+    let (_, typed) = completed(&index, "Item::with('author:id,na^');");
+    assert_eq!(typed, "na");
+}
+
+#[test]
+fn values_read_from_models_have_every_kind_of_attribute() {
+    let index = related();
+    for code in [
+        "Item::all()->pluck('^');",
+        "Item::all()->where('^');",
+        "(new Item)->only(['^']);",
+    ] {
+        let found = labels(&index, code);
+        for name in ITEMS.iter().chain(&["author", "slug", "flag"]) {
+            let count = found.iter().filter(|label| *label == name).count();
+            assert_eq!(count, 1, "{code}: {name}: {found:?}");
+        }
+    }
+    let found = labels(&index, "Item::all()->sortBy('author.^');");
+    for name in AUTHORS.iter().chain(&["items"]) {
+        assert!(found.iter().any(|label| label == name), "{name}: {found:?}");
+    }
+    assert!(!found.iter().any(|label| label == "title"), "{found:?}");
+}
+
+#[test]
+fn properties_of_models_name_columns_and_relations() {
+    let index = related();
+    let class = |members: &str| {
+        format!("class Item2 extends Model {{ protected $table = 'items'; {members} }}")
+    };
+    for members in [
+        "protected $fillable = ['^'];",
+        "protected $guarded = ['^'];",
+        "protected $casts = ['^' => 'int'];",
+        "protected function casts(): array { return ['^' => 'int']; }",
+    ] {
+        assert_eq!(labels(&index, &class(members)), ITEMS, "{members}");
+    }
+    let members = "protected $with = ['^'];
+        public function owner() { return $this->belongsTo(Author::class); }";
+    assert_eq!(labels(&index, &class(members)), ["owner"]);
+}
+
+#[test]
+fn other_strings_have_no_columns() {
+    let index = related();
+    completes(
+        &index,
+        &[],
+        &[
+            "foo('^');",
+            r"\DB::table('items')->where('^');",
+            "class Repo { public function where($column) {} } (new Repo)->where('^');",
+            "Lost::where('^');",
+            "Lost::create(['^']);",
+        ],
+    );
 }
