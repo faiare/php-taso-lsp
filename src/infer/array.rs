@@ -124,7 +124,7 @@ impl Analyzer<'_> {
                     match ArrayKey::from_type(&key) {
                         Some(key) => items.set(key, value),
                         None => {
-                            unknown_keys.push(key.generalize());
+                            unknown_keys.push(key.generalize().as_key());
                             unknown_values.push(value.generalize());
                         }
                     }

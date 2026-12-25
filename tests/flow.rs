@@ -485,6 +485,22 @@ fn coalescing_unknown_values_is_unknown() {
     );
 }
 
+/// 期待は PHP の決まり。null は `""`、真偽値と小数は整数のキーになる。
+#[test]
+fn array_keys_become_what_php_stores() {
+    check(
+        "function f(?string $a, ?int $b, bool $c, float $d) {
+            $x = []; $x[$a] = 1; show($x); $x[$c] = 1; show($x);
+            show([$b => 1], [$d => 1]); }",
+        &[
+            "array<string,1>",
+            "array<string|int,int>",
+            "array<int|string,int>",
+            "array<int,int>",
+        ],
+    );
+}
+
 #[test]
 fn array_keys_that_are_not_literals_keep_their_type() {
     check(

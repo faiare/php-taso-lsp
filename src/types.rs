@@ -786,6 +786,18 @@ impl Type {
         }
     }
 
+    /// この型の値を、配列のキーにしたときの型。null は `""`、真偽値と小数は整数になる。
+    #[must_use]
+    pub fn as_key(self) -> Self {
+        match self {
+            Self::Null => Self::String,
+            Self::Bool | Self::Float => Self::Int,
+            Self::Nullable(inner) => Self::known_union([inner.as_key(), Self::String]),
+            Self::Union(types) => Self::known_union(types.iter().cloned().map(Self::as_key)),
+            other => other,
+        }
+    }
+
     /// `$array[$key]` の型。
     #[must_use]
     pub fn at(&self, key: &ArrayKey) -> Self {
@@ -818,7 +830,7 @@ impl Type {
                 Self::ArrayLiteral(items.into())
             }
             None if items.is_empty() => Self::Array {
-                key: Some(Box::new(key.generalize())),
+                key: Some(Box::new(key.generalize().as_key())),
                 value: Box::new(value),
             },
             None => self.with_general_item(key, &value),
@@ -842,9 +854,8 @@ impl Type {
         let before = self.generalize();
         let value = Self::known_union([before.value_type(), value.generalize()]);
         let key = match before {
-            Self::Array { key: before, .. } => {
-                before.map(|before| Box::new(Self::known_union([*before, key.generalize()])))
-            }
+            Self::Array { key: before, .. } => before
+                .map(|before| Box::new(Self::known_union([*before, key.generalize().as_key()]))),
             _ => None,
         };
         Self::Array {
