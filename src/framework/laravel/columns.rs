@@ -5,8 +5,8 @@ use std::sync::Arc;
 use super::{Laravel, MODEL, nullable};
 use crate::framework::facts::ClassFacts;
 use crate::framework::naming;
-use crate::framework::schema::ColumnKind;
-use crate::index::{Class, Columns};
+use crate::framework::schema::{ColumnKind, Columns};
+use crate::index::Class;
 use crate::types::Type;
 
 const PIVOT: &str = "Illuminate\\Database\\Eloquent\\Relations\\Pivot";
@@ -20,7 +20,11 @@ impl<'a> Laravel<'a> {
         }
         let find = || {
             let (file, declared) = self.index.classes(class).next()?;
-            self.index.columns(file?, &self.table(declared)?).cloned()
+            let (file, table) = (file?, self.table(declared)?);
+            // `データベース.表` と書いてあれば、表の名前だけでも探す。
+            let short = table.rsplit('.').next().unwrap_or(&table);
+            let columns = self.index.columns(file, &table);
+            columns.or_else(|| self.index.columns(file, short)).cloned()
         };
         let columns = find();
         self.columns
@@ -71,6 +75,7 @@ impl<'a> Laravel<'a> {
         }
         nullable(match kind {
             ColumnKind::Integer => Type::Int,
+            ColumnKind::Float => Type::Float,
             ColumnKind::Boolean => Type::known_union([Type::Bool, Type::Int]),
             // Laravel 9 までは、`$dates` に書いた列も日時にする。
             ColumnKind::String if self.index.property(class, "dates").is_some() => {

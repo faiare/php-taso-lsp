@@ -9,6 +9,7 @@ mod naming;
 pub(crate) mod passed;
 mod phpunit;
 pub(crate) mod schema;
+pub(crate) mod snapshot;
 mod symfony;
 pub(crate) mod views;
 

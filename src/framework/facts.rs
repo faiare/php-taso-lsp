@@ -13,6 +13,7 @@ use mago_syntax::cst::{
 
 use super::passed::Passed;
 use super::schema::Operation;
+use super::snapshot::Snapshot;
 use super::views::Renderer;
 use crate::hint::hint_type;
 use crate::names::{NameScope, text, variable_name, written};
@@ -88,7 +89,7 @@ pub struct Relation {
     pub has_default: bool,
 }
 
-/// 1 つのファイルに書かれたこと。[`Self::passed`]・[`Self::renderer`]・[`Self::migration`] のほかは、設定のファイル（配列を返すだけのファイル）のもの。
+/// 1 つのファイルに書かれたこと。[`Self::passed`] から後のもののほかは、設定のファイル（配列を返すだけのファイル）のもの。
 #[derive(Debug, Default, PartialEq)]
 pub struct FileFacts {
     /// `config/app.php` の `aliases`。
@@ -104,6 +105,8 @@ pub struct FileFacts {
     pub renderer: Option<Renderer>,
     /// マイグレーションの、表への操作。
     pub migration: Option<Vec<Operation>>,
+    /// `schema:dump` の書き出したもの。
+    pub snapshot: Option<Snapshot>,
 }
 
 #[derive(Debug, Default, PartialEq)]

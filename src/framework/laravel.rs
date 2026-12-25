@@ -23,7 +23,8 @@ use mago_syntax::cst::{
 use super::facts::{Cast, Casts, ClassFacts, FileFacts};
 use super::naming::snake;
 use super::{Method, Names, Property};
-use crate::index::{Class, ClassKind, Columns, Found, Function, Index, MemberKind, Visibility};
+use crate::framework::schema::Columns;
+use crate::index::{Class, ClassKind, Found, Function, Index, MemberKind, Visibility};
 use crate::infer::Symbol;
 use crate::names::{NameScope, string_content as content, text};
 use crate::parse::TextRange;

@@ -58,14 +58,12 @@ use lsp_types::{
     WorkDoneProgress, WorkDoneProgressBegin, WorkDoneProgressCreateParams, WorkDoneProgressEnd,
     WorkDoneProgressOptions, WorkDoneProgressReport, WorkspaceServerCapabilities,
 };
-use mago_allocator::LocalArena;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde_json::{Value, json};
 
 use crate::index::{FileSummary, Index};
-use crate::parse::Syntax;
 use crate::project::{
-    index_files, php_files_in, php_files_under, summarize_files, summarize_source,
+    index_files, source_files_in, source_files_under, summarize_file, summarize_files,
 };
 use query::{Answer, Client, Document, Kind, Query, Snapshot};
 
@@ -808,7 +806,7 @@ impl Server {
         let events = self.events.clone();
         self.background.spawn(move || {
             // 作業フォルダーがなくても、PHP の標準の宣言は要る。
-            let files = php_files_in(&folders);
+            let files = source_files_in(&folders);
             let total = files.len();
             let done = AtomicUsize::new(0);
             let index = index_files(files, || {
@@ -871,6 +869,7 @@ impl Server {
         let options = DidChangeWatchedFilesRegistrationOptions {
             watchers: vec![
                 watcher("**/*.php", None),
+                watcher("**/database/schema/*-schema.{sql,dump}", None),
                 // ディレクトリごと消えると、中のファイルは知らされないことがある。
                 watcher("**", Some(WatchKind::Delete)),
             ],
@@ -924,7 +923,7 @@ impl Server {
                 .into_iter()
                 .map(|path| {
                     // 開いたファイルがプロジェクトの外にあれば、閉じたら索引に残さない。
-                    let files = php_files_under(&folders, &path);
+                    let files = source_files_under(&folders, &path);
                     Reloaded {
                         path,
                         files: summarize_files(files, || {}),
@@ -1066,8 +1065,7 @@ fn pool(name: &'static str, threads: usize) -> io::Result<ThreadPool> {
 
 /// 開いているファイルの宣言。解析が落ちたら、宣言がないものとする。
 fn summary(path: &Path, document: &Document) -> FileSummary {
-    let source = document.text.as_bytes();
-    summarize_source(&LocalArena::new(), source, Syntax::of(path)).unwrap_or_default()
+    summarize_file(path, document.text.as_bytes()).unwrap_or_default()
 }
 
 fn error(code: ErrorCode, message: &str) -> ResponseError {

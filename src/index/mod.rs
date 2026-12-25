@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::docblock::AssertWhen;
 use crate::documented::LocalNames;
 use crate::framework::facts::{ClassFacts, FileFacts};
+use crate::framework::snapshot::Snapshot;
 use crate::names::NameScope;
 use crate::parse::TextRange;
 use crate::types::Type;
@@ -33,7 +34,6 @@ pub(crate) use declare::{anonymous_class, defined, summarize_with};
 pub use hierarchy::Ancestors;
 pub use listing::{Listed, MemberKind};
 pub use members::{Accepted, Found};
-pub(crate) use schema::Columns;
 pub use templates::{Arguments, is_traversable};
 pub use words::{Words, is_word_byte};
 
@@ -51,6 +51,20 @@ pub struct FileSummary {
     /// フレームワークの設定のファイルに書かれたこと。
     #[serde(skip)]
     pub(crate) framework: Option<Box<FileFacts>>,
+}
+
+impl FileSummary {
+    /// PHP でない、データベースの構造だけのもの。
+    pub(crate) fn of_snapshot(snapshot: Snapshot) -> Self {
+        let facts = FileFacts {
+            snapshot: Some(snapshot),
+            ..FileFacts::default()
+        };
+        Self {
+            framework: Some(Box::new(facts)),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

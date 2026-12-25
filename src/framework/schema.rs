@@ -62,10 +62,11 @@ pub enum Condition {
     Either(Box<Condition>, Box<Condition>),
 }
 
-/// 列の値として、PHP が受け取るもの。
+/// 列の値として、PHP が受け取るもの。`tests/fixtures/schema/*.json` で確かめたもの。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColumnKind {
     Integer,
+    Float,
     /// PostgreSQL では `bool`、MySQL と SQLite では `int`。
     Boolean,
     /// 日時と JSON も、変換しなければ文字列。
@@ -73,6 +74,9 @@ pub enum ColumnKind {
     /// データベースによって違うか、分からない。
     Unknown,
 }
+
+/// 表の列。足した順に並べる。
+pub type Columns = Vec<(Arc<str>, ColumnKind)>;
 
 /// 1 つのマイグレーションで読む文と値の数の上限。入れ子の `foreach` で終わらなくなるのを防ぐ。
 const MAX_STEPS: usize = 100_000;
@@ -774,7 +778,7 @@ fn remove(
 
 /// 列を 1 つ足す `Blueprint` のメソッド（小文字）の、値の種類と、書かないときの名前。
 fn column(method: &str) -> Option<(ColumnKind, Option<&'static str>)> {
-    use ColumnKind::{Boolean, Integer, String, Unknown};
+    use ColumnKind::{Boolean, Float, Integer, String, Unknown};
     Some(match method {
         "id" => (Integer, Some("id")),
         "increments"
@@ -804,11 +808,14 @@ fn column(method: &str) -> Option<(ColumnKind, Option<&'static str>)> {
         "macaddress" => (String, Some("mac_address")),
         "softdeletes" | "softdeletestz" | "softdeletesdatetime" => (String, Some("deleted_at")),
         "remembertoken" => (String, Some("remember_token")),
-        // 小数は、MySQL では `string`、SQLite では `float`。`binary` は、PostgreSQL ではリソース。
-        "float" | "double" | "decimal" | "unsignedfloat" | "unsigneddouble" | "unsigneddecimal"
-        | "year" | "binary" | "set" | "geometry" | "geography" | "point" | "linestring"
-        | "polygon" | "geometrycollection" | "multipoint" | "multilinestring" | "multipolygon"
-        | "computed" | "vector" | "tsvector" | "rawcolumn" => (Unknown, None),
+        "float" | "double" | "unsignedfloat" | "unsigneddouble" => (Float, None),
+        // `decimal` は、SQLite では `float`、ほかでは `string`。`year` は、MySQL では `string`、ほかでは
+        // `int`。`binary` は、PostgreSQL ではリソース。
+        "decimal" | "unsigneddecimal" | "year" | "binary" | "set" | "geometry" | "geography"
+        | "point" | "linestring" | "polygon" | "geometrycollection" | "multipoint"
+        | "multilinestring" | "multipolygon" | "computed" | "vector" | "tsvector" | "rawcolumn" => {
+            (Unknown, None)
+        }
         _ => return None,
     })
 }

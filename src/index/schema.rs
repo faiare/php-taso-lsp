@@ -1,19 +1,17 @@
-//! マイグレーションから分かる、データベースの表。
+//! マイグレーションと `schema:dump` から分かる、データベースの表。
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use foldhash::HashMap;
 
 use super::{FileSummary, Index};
-use crate::framework::schema::{ColumnKind, Condition, Operation};
-
-/// 表の列。足した順に並べる。
-pub(crate) type Columns = Vec<(Arc<str>, ColumnKind)>;
+use crate::framework::schema::{Columns, Condition, Operation};
 
 type Tables = HashMap<Arc<str>, Arc<Columns>>;
 
-/// マイグレーションのディレクトリと、その中のファイル。
+/// アプリの `database` ディレクトリと、その中の `migrations` と `schema` のファイル。
 ///
 /// 索引の写しごとに作り直さないように、作った表は共有する。
 #[derive(Clone, Debug, Default)]
@@ -28,9 +26,7 @@ struct Schema {
 
 impl Schemas {
     pub(super) fn add(&mut self, file: usize, path: &Path, summary: &FileSummary) {
-        if migration(summary).is_some()
-            && let Some(directory) = path.parent()
-        {
+        if let Some(directory) = database(path, summary) {
             let schema = self.0.entry(directory.into()).or_default();
             schema.files.push(file);
             schema.tables = Arc::default();
@@ -38,8 +34,7 @@ impl Schemas {
     }
 
     pub(super) fn forget(&mut self, file: usize, path: &Path, summary: &FileSummary) {
-        if migration(summary).is_some()
-            && let Some(directory) = path.parent()
+        if let Some(directory) = database(path, summary)
             && let Some(schema) = self.0.get_mut(directory)
         {
             schema.files.retain(|other| *other != file);
@@ -51,17 +46,22 @@ impl Schemas {
     }
 }
 
-fn migration(summary: &FileSummary) -> Option<&Vec<Operation>> {
-    summary.framework.as_ref()?.migration.as_ref()
+/// 表を決めるファイル `path` のある、`database` ディレクトリ。
+fn database<'a>(path: &'a Path, summary: &FileSummary) -> Option<&'a Path> {
+    let facts = summary.framework.as_ref()?;
+    let directory = path.parent()?;
+    let name = directory.file_name()?;
+    let is_migration = facts.migration.is_some() && name.eq_ignore_ascii_case("migrations");
+    (facts.snapshot.is_some() || is_migration).then(|| directory.parent())?
 }
 
 impl Index {
     /// `file` から使う表 `name` の列。
     ///
-    /// `file` を含むアプリかパッケージの `database/migrations` を、内側から順に探す。
+    /// `file` を含むアプリかパッケージの `database` を、内側から順に探す。
     pub(crate) fn columns(&self, file: &Path, name: &str) -> Option<&Arc<Columns>> {
         file.ancestors().skip(1).find_map(|root| {
-            let names = ["database/migrations", "Database/Migrations"];
+            let names = ["database", "Database"];
             let mut schemas = names
                 .iter()
                 .filter_map(|name| self.schemas.0.get(&*root.join(name)));
@@ -72,14 +72,30 @@ impl Index {
         })
     }
 
-    /// `files` を、Laravel と同じに名前の順に適用した表。
+    /// `files` を、Laravel と同じに適用した表。書き出した構造から始め、それに含まれていないマイグレーションを、
+    /// 名前の順に重ねる。
     fn migrated(&self, files: &[usize]) -> Tables {
         let files = files.iter().filter_map(|file| self.files[*file].as_ref());
         let mut files: Vec<_> = files.collect();
         files.sort_unstable_by_key(|(path, _)| path.file_name());
         let mut tables = Tables::default();
-        for operations in files.iter().filter_map(|(_, summary)| migration(summary)) {
-            apply(operations, &mut tables);
+        let mut migrated = HashSet::new();
+        for (_, summary) in &files {
+            let facts = summary.framework.as_ref();
+            if let Some(snapshot) = facts.and_then(|facts| facts.snapshot.as_ref()) {
+                let known = snapshot.tables.iter();
+                tables.extend(known.map(|(name, columns)| (name.clone(), columns.clone())));
+                migrated.extend(snapshot.migrated.iter().map(|name| &**name));
+            }
+        }
+        for (path, summary) in files {
+            let facts = summary.framework.as_ref();
+            let name = path.file_stem().and_then(|name| name.to_str());
+            if let Some(operations) = facts.and_then(|facts| facts.migration.as_ref())
+                && !name.is_some_and(|name| migrated.contains(name))
+            {
+                apply(operations, &mut tables);
+            }
         }
         tables
     }

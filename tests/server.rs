@@ -420,6 +420,41 @@ fn files_changed_on_the_disk_are_read_again() {
 }
 
 #[test]
+fn snapshots_of_the_database_changed_on_the_disk_are_read_again() {
+    let framework = "<?php\nnamespace Illuminate\\Foundation { class Application {} }
+namespace Illuminate\\Database\\Eloquent { class Model {} }\n";
+    let model = "<?php\nclass Item extends \\Illuminate\\Database\\Eloquent\\Model {}\n";
+    let root = project(
+        "snapshot",
+        &[("framework.php", framework), ("Item.php", model)],
+    );
+    let user = root.join("use.php");
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open(&user, "<?php\n(new Item)->\n");
+    let columns = |client: &mut Client| -> Vec<String> {
+        let list = client.request("textDocument/completion", &at(&user, 1, 12));
+        let items = list["items"].as_array().into_iter().flatten();
+        let labels = items.filter_map(|item| item["label"].as_str());
+        let columns = labels.filter(|label| label.starts_with("column_"));
+        columns.map(str::to_owned).collect()
+    };
+    assert_eq!(columns(&mut client), [""; 0]);
+
+    let dump = root.join("database/schema/mysql-schema.sql");
+    write_file(&dump, "CREATE TABLE `items` (`column_a` int);\n");
+    client.file_changed(&dump, 1);
+    assert_eq!(columns(&mut client), ["column_a"]);
+
+    write_file(&dump, "CREATE TABLE `items` (`column_b` int);\n");
+    client.file_changed(&dump, 2);
+    assert_eq!(columns(&mut client), ["column_b"]);
+
+    fs::remove_file(&dump).unwrap();
+    client.file_changed(&dump, 3);
+    assert_eq!(columns(&mut client), [""; 0]);
+}
+
+#[test]
 fn changes_of_files_are_asked_for_when_the_client_registers_them() {
     let root = project("registered", &[]);
     let watching = |supported: bool| {
@@ -442,7 +477,11 @@ fn changes_of_files_are_asked_for_when_the_client_registers_them() {
     );
     assert_eq!(
         registrations[0]["registerOptions"]["watchers"],
-        json!([{"globPattern": "**/*.php"}, {"globPattern": "**", "kind": 4}])
+        json!([
+            {"globPattern": "**/*.php"},
+            {"globPattern": "**/database/schema/*-schema.{sql,dump}"},
+            {"globPattern": "**", "kind": 4},
+        ])
     );
 }
 

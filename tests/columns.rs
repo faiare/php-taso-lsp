@@ -3,6 +3,8 @@
 //! 索引はサンプルのもので、Laravel のソースは本物。そこに、マイグレーションと試すコードを足す。
 //! サンプルの表（`users`・`posts`・`comments`）とは重ならない名前を使う。
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -11,7 +13,7 @@ use php_taso_lsp::completion::{ItemKind, complete};
 use php_taso_lsp::index::{Index, summarize};
 use php_taso_lsp::infer::{Observer, analyze};
 use php_taso_lsp::parse::{Syntax, TextRange, parse};
-use php_taso_lsp::project::index_directory;
+use php_taso_lsp::project::{index_directory, summarize_file};
 use php_taso_lsp::types::Type;
 
 static SAMPLE: LazyLock<Index> = LazyLock::new(|| {
@@ -191,7 +193,8 @@ fn columns_of_uncertain_types_are_offered_without_a_type() {
         r"$table->decimal('a'); $table->float('b'); $table->binary('c');
           $table->foreignIdFor(\App\Models\User::class);",
     )]);
-    assert_eq!(items(&index, &["a", "b", "c", "user_id"]), [MISSING; 4]);
+    assert_eq!(items(&index, &["a", "c", "user_id"]), [MISSING; 3]);
+    assert_eq!(items(&index, &["b"]), ["?float"]);
     has_columns(&index, &["a", "b", "c", "user_id"], &[]);
 }
 
@@ -771,4 +774,597 @@ fn replacing_and_removing_migrations_changes_the_answers() {
     index.remove(&root().join(path));
     assert_eq!(items(&index, &["a", "b"]), [MISSING, MISSING]);
     assert_eq!(items(&replaced, &["a", "b"]), [MISSING, INT]);
+}
+
+// ここから、`php artisan schema:dump` の書き出したファイル。
+
+const DUMP: &str = "database/schema/mysql-schema.sql";
+
+/// ファイル `path` を、その名前に合わせて読んで索引に入れる。
+fn set_bytes(index: &mut Index, path: &str, source: &[u8]) {
+    let path = root().join(path);
+    let summary = summarize_file(&path, source).expect("要約できる");
+    index.set(path, summary);
+}
+
+/// サンプルのアプリに、書き出した構造を足した索引。
+fn dumped(sql: &str) -> Index {
+    let mut index = SAMPLE.clone();
+    set_bytes(&mut index, DUMP, sql.as_bytes());
+    index
+}
+
+/// 書き出した構造に、名前を指定したマイグレーションを足す。
+fn dumped_with(sql: &str, migrations: &[(&str, &str)]) -> Index {
+    let mut index = dumped(sql);
+    for (name, up) in migrations {
+        let path = format!("database/migrations/{name}.php");
+        set(&mut index, &path, &migration(up));
+    }
+    index
+}
+
+/// 表 `table` を使うモデルの、列 `name` の型。
+fn column_of(index: &Index, table: &str, name: &str) -> String {
+    let code = format!(
+        "class Item extends Model {{ protected $table = '{table}'; }} show((new Item)->{name});"
+    );
+    shown(index, &code).remove(0)
+}
+
+/// 型の合併を、順によらず比べられる形にする。
+fn parts(found: &str) -> BTreeSet<&str> {
+    match found.strip_prefix('?') {
+        Some(rest) => rest.split('|').chain(["null"]).collect(),
+        None => found.split('|').collect(),
+    }
+}
+
+#[test]
+fn snapshots_give_nullable_types_to_columns() {
+    let index = dumped(
+        "CREATE TABLE `items` (
+           `a` bigint unsigned NOT NULL, `b` int NOT NULL, `c` tinyint(1) NOT NULL,
+           `d` smallint, `e` mediumint, `f` integer,
+           `g` float, `h` double NOT NULL, `i` real, `j` double precision,
+           `k` boolean NOT NULL,
+           `l` varchar(255) NOT NULL, `m` character varying(10), `n` char(4), `o` text,
+           `p` longtext, `q` enum('x','y'), `r` json, `s` jsonb, `t` uuid,
+           `u` date, `v` datetime, `w` timestamp(0) without time zone, `x` time
+         );",
+    );
+    for name in ["a", "b", "c", "d", "e", "f"] {
+        assert_eq!(column_of(&index, "items", name), INT, "{name}");
+    }
+    for name in ["g", "h", "i", "j"] {
+        assert_eq!(column_of(&index, "items", name), "?float", "{name}");
+    }
+    let boolean = column_of(&index, "items", "k");
+    assert_eq!(parts(&boolean), BTreeSet::from(["bool", "int", "null"]));
+    for name in [
+        "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x",
+    ] {
+        assert_eq!(column_of(&index, "items", name), STRING, "{name}");
+    }
+}
+
+#[test]
+fn snapshot_columns_of_uncertain_types_have_names_only() {
+    let index = dumped(
+        "CREATE TABLE public.items (
+             a numeric(8,2), b decimal(8,2), c year, d blob, e bytea,
+             f integer[], g character varying(255)[] DEFAULT '{}'::character varying[],
+             h public.mood, i geometry, j integer
+         );",
+    );
+    let unknown = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+    assert_eq!(items(&index, &unknown), [MISSING; 9]);
+    assert_eq!(items(&index, &["j"]), [INT]);
+    has_columns(&index, &unknown, &[]);
+}
+
+#[test]
+fn timestamps_of_snapshots_are_dates() {
+    let index = dumped(
+        "CREATE TABLE `items` (`created_at` timestamp NULL DEFAULT NULL, `updated_at` timestamp NULL);",
+    );
+    assert_eq!(items(&index, &["created_at", "updated_at"]), [CARBON; 2]);
+}
+
+#[test]
+fn constraints_and_indexes_of_snapshots_are_not_columns() {
+    let index = dumped(
+        "CREATE TABLE `items` (
+           `a` int NOT NULL,
+           `b` int NOT NULL,
+           PRIMARY KEY (`a`),
+           UNIQUE KEY `u_index` (`a`),
+           KEY `k_index` (`a`,`b`),
+           FULLTEXT KEY `f_index` (`b`),
+           SPATIAL KEY `s_index` (`b`),
+           CONSTRAINT `c_foreign` FOREIGN KEY (`b`) REFERENCES `others` (`id`) ON DELETE CASCADE,
+           CHECK ((`a` > 0)),
+           foreign key(\"b\") references \"others\"(\"id\")
+         );
+         CREATE INDEX later_index ON items (a);",
+    );
+    has_columns(
+        &index,
+        &["a", "b"],
+        &[
+            "PRIMARY",
+            "primary",
+            "KEY",
+            "key",
+            "UNIQUE",
+            "FULLTEXT",
+            "SPATIAL",
+            "CONSTRAINT",
+            "CHECK",
+            "check",
+            "foreign",
+            "u_index",
+            "k_index",
+            "f_index",
+            "s_index",
+            "c_foreign",
+            "later_index",
+            "id",
+        ],
+    );
+}
+
+#[test]
+fn columns_named_like_constraints_are_columns() {
+    // `pg_dump` は、予約語でない名前を引用符で囲まない。予約語は囲む。
+    let index = dumped(
+        "CREATE TABLE public.items (
+             key character varying(255),
+             index integer,
+             \"check\" text,
+             \"primary\" text,
+             \"unique\" text,
+             \"constraint\" text,
+             \"foreign\" text,
+             CONSTRAINT items_check CHECK ((index > 0))
+         );",
+    );
+    assert_eq!(items(&index, &["key", "index"]), [STRING, INT]);
+    let names = [
+        "key",
+        "index",
+        "check",
+        "primary",
+        "unique",
+        "constraint",
+        "foreign",
+    ];
+    has_columns(&index, &names, &["items_check"]);
+}
+
+#[test]
+fn columns_named_with_unreserved_words_of_postgresql_are_columns() {
+    // `EXCLUDE` は PostgreSQL の予約語でないので、`pg_dump` は列の名前を囲まない。
+    let index = dumped(
+        "CREATE TABLE public.items (
+             id bigint NOT NULL,
+             exclude boolean NOT NULL
+         );",
+    );
+    has_columns(&index, &["id", "exclude"], &[]);
+}
+
+#[test]
+fn punctuation_in_strings_and_comments_of_snapshots_is_ignored() {
+    // MySQL（`/*!` がある）は、`\'` も引用符の中身。
+    let mysql = r#"/*!40101 SET NAMES utf8mb4 */;
+        -- CREATE TABLE `items` (`line_comment` int);
+        /* ); CREATE TABLE `items` (`block_comment` int); */
+        CREATE TABLE `items` (
+          `a` varchar(9) DEFAULT 'x\'); , (' COMMENT 'y\\',
+          `b` varchar(9) DEFAULT 'it''s; (, `z` int' COMMENT 'quoted \" ; )',
+          -- ), `dashed` int
+          `c` enum('a;','b,c','d)','(') /* , `inner` int ); */ NOT NULL,
+          `d` int
+        ) COMMENT='); CREATE TABLE `items` (`e` int);';"#;
+    let index = dumped(mysql);
+    has_columns(
+        &index,
+        &["a", "b", "c", "d"],
+        &["z", "e", "dashed", "inner", "line_comment", "block_comment"],
+    );
+    assert_eq!(items(&index, &["d"]), [INT]);
+    // 標準の文字列では、`\` に意味はない。
+    let standard = r"CREATE TABLE public.items (
+          a text DEFAULT 'C:\'::text,
+          b text DEFAULT '--not a comment',
+          c text DEFAULT '/* open',
+          d integer DEFAULT 1
+        );
+        COMMENT ON COLUMN public.items.a IS 'x''; DROP TABLE items; (';
+        CREATE TABLE public.others (e integer);";
+    let index = dumped(standard);
+    has_columns(&index, &["a", "b", "c", "d"], &["e"]);
+    assert_eq!(column_of(&index, "others", "e"), INT);
+}
+
+#[test]
+fn a_mysql_marker_inside_a_string_does_not_enable_escapes() {
+    let index = dumped(
+        r"CREATE TABLE public.items (
+            a text DEFAULT '/*! keep */'::text,
+            b text DEFAULT 'C:\'::text,
+            c integer
+        );",
+    );
+    has_columns(&index, &["a", "b", "c"], &[]);
+}
+
+/// 列 `id` の表と、記録された名前を `record` の形で書いたもの。
+fn recorded(record: &str) -> String {
+    format!("CREATE TABLE items (id integer, base text);\n{record}")
+}
+
+#[test]
+fn recorded_migrations_are_skipped_and_the_others_are_layered() {
+    let records = [
+        "INSERT INTO `migrations` (`id`, `migration`, `batch`) VALUES (1,'2026_01_01_000000_a',1);
+         INSERT INTO `migrations` (`id`, `migration`, `batch`) VALUES (2,'2026_01_03_000000_c',1);",
+        "INSERT INTO migrations VALUES(1,'2026_01_01_000000_a',1);
+         INSERT INTO migrations VALUES(2,'2026_01_03_000000_c',1);",
+        "COPY public.migrations (id, migration, batch) FROM stdin;\n\
+         1\t2026_01_01_000000_a\t1\n\
+         2\t2026_01_03_000000_c\t1\n\
+         \\.\n",
+    ];
+    for record in records {
+        let index = dumped_with(
+            &recorded(record),
+            &[
+                // 記録されたものは、もう適用しない。
+                (
+                    "2026_01_01_000000_a",
+                    &create("items", "$table->string('again');"),
+                ),
+                // 記録されていないものは、記録されたものより前の名前でも適用する。
+                (
+                    "2026_01_02_000000_b",
+                    &alter("items", "$table->integer('added');"),
+                ),
+                ("2026_01_03_000000_c", "Schema::drop('items');"),
+                (
+                    "2026_01_04_000000_d",
+                    &alter("items", "$table->renameColumn('added', 'renamed');"),
+                ),
+            ],
+        );
+        assert_eq!(
+            items(&index, &["id", "base", "renamed", "added", "again"]),
+            [INT, STRING, INT, MISSING, MISSING],
+            "{record}"
+        );
+    }
+}
+
+#[test]
+fn tables_after_copied_rows_are_read() {
+    let sql = recorded(
+        "COPY public.migrations (id, migration, batch) FROM stdin;\n\
+         1\t2026_01_01_000000_a\t1\n\
+         \\.\n\
+         CREATE TABLE public.others (after integer);\n",
+    );
+    assert_eq!(column_of(&dumped(&sql), "others", "after"), INT);
+}
+
+#[test]
+fn migrations_change_the_tables_of_snapshots() {
+    let sql = "CREATE TABLE items (a text, b text); CREATE TABLE gone (z text);
+        CREATE TABLE before_rename (r text);";
+    let condition = format!(
+        "if (Schema::hasColumn('items', 'a')) {{ {} }}",
+        alter("items", "$table->integer('c');")
+    );
+    let index = dumped_with(
+        sql,
+        &[
+            (
+                "2026_01_01_000000_a",
+                &alter(
+                    "items",
+                    "$table->integer('b')->change(); $table->string('d');",
+                ),
+            ),
+            ("2026_01_02_000000_b", &condition),
+            (
+                "2026_01_03_000000_c",
+                "Schema::drop('gone'); Schema::rename('before_rename', 'after_rename');",
+            ),
+            (
+                "2026_01_04_000000_d",
+                &alter("items", "$table->dropColumn('a');"),
+            ),
+        ],
+    );
+    assert_eq!(
+        items(&index, &["a", "b", "c", "d"]),
+        [MISSING, INT, INT, STRING]
+    );
+    assert_eq!(column_of(&index, "gone", "z"), MISSING);
+    assert_eq!(column_of(&index, "before_rename", "r"), MISSING);
+    assert_eq!(column_of(&index, "after_rename", "r"), STRING);
+}
+
+#[test]
+fn tables_of_other_schemas_are_found_by_both_names() {
+    let index = dumped("CREATE TABLE audit.logs (a integer);");
+    assert_eq!(column_of(&index, "audit.logs", "a"), INT);
+    assert_eq!(column_of(&index, "logs", "a"), INT);
+}
+
+#[test]
+fn public_tables_win_over_the_same_names_of_other_schemas() {
+    let public = "CREATE TABLE public.logs (p integer);";
+    let audit = "CREATE TABLE audit.logs (a integer);";
+    for sql in [format!("{public}\n{audit}"), format!("{audit}\n{public}")] {
+        let index = dumped(&sql);
+        assert_eq!(column_of(&index, "logs", "p"), INT, "{sql}");
+        assert_eq!(column_of(&index, "logs", "a"), MISSING, "{sql}");
+        assert_eq!(column_of(&index, "audit.logs", "a"), INT, "{sql}");
+    }
+}
+
+#[test]
+fn short_names_shared_by_other_schemas_are_not_guessed() {
+    let index = dumped("CREATE TABLE audit.logs (a integer); CREATE TABLE archive.logs (b text);");
+    assert_eq!(column_of(&index, "audit.logs", "a"), INT);
+    assert_eq!(column_of(&index, "archive.logs", "b"), STRING);
+    assert_eq!(column_of(&index, "logs", "a"), MISSING);
+    assert_eq!(column_of(&index, "logs", "b"), MISSING);
+}
+
+#[test]
+fn only_snapshots_in_the_schema_directory_are_read() {
+    let sql = b"CREATE TABLE items (a integer);";
+    for path in [
+        "database/schema/mysql-schema.sql",
+        "database/schema/pgsql-schema.dump",
+        "database/schema/my_connection-schema.sql",
+    ] {
+        let mut index = SAMPLE.clone();
+        set_bytes(&mut index, path, sql);
+        assert_eq!(items(&index, &["a"]), [INT], "{path}");
+    }
+    for path in [
+        "database/schema/dump.sql",
+        "database/schema/schema.sql",
+        "database/mysql-schema.sql",
+        "database/migrations/mysql-schema.sql",
+        "schema/mysql-schema.sql",
+        "database/schema/old/mysql-schema.sql",
+    ] {
+        let mut index = SAMPLE.clone();
+        let path = root().join(path);
+        if let Some(summary) = summarize_file(&path, sql) {
+            index.set(path.clone(), summary);
+        }
+        assert_eq!(items(&index, &["a"]), [MISSING], "{}", path.display());
+    }
+}
+
+#[test]
+fn directories_are_indexed_with_their_snapshots() {
+    let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join("columns/indexed");
+    fs::remove_dir_all(&directory).ok();
+    let files = [
+        ("database/schema/mysql-schema.sql", "a"),
+        ("modules/x/database/schema/pgsql-schema.dump", "b"),
+        ("database/schema/other.sql", "c"),
+    ];
+    for (file, column) in files {
+        let path = directory.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, format!("CREATE TABLE t_{column} ({column} integer);")).unwrap();
+    }
+    let found = index_directory(&directory).unwrap();
+    let paths: BTreeSet<_> = found
+        .paths()
+        .filter_map(|path| path.strip_prefix(&directory).ok())
+        .map(Path::to_owned)
+        .collect();
+    let expected = [
+        "database/schema/mysql-schema.sql",
+        "modules/x/database/schema/pgsql-schema.dump",
+    ];
+    assert_eq!(paths, expected.map(PathBuf::from).into());
+}
+
+/// 読めない構造があっても、マイグレーションの列は分かる。
+fn migrated_beside(source: &[u8]) -> Index {
+    let mut index = migrated(&[&create("kept", "$table->string('k');")]);
+    set_bytes(&mut index, DUMP, source);
+    assert_eq!(column_of(&index, "kept", "k"), STRING);
+    index
+}
+
+#[test]
+fn unreadable_snapshots_leave_the_migrations() {
+    let sources: [&[u8]; 5] = [
+        b"",
+        b"PGDMP\x01\x0e\x00;CREATE TABLE items (a integer);",
+        b"\x1f\x8b\x08\x00\x00\x00\x00\x00\xff\xfe\x00;(",
+        b"\xff\xfeC\x00R\x00E\x00A\x00T\x00E\x00",
+        b"CREATE TABLE items (a integer",
+    ];
+    for source in sources {
+        let index = migrated_beside(source);
+        assert_eq!(items(&index, &["a"]), [MISSING], "{source:?}");
+    }
+}
+
+#[test]
+fn broken_snapshots_do_not_panic() {
+    let broken: [&[u8]; 14] = [
+        b"'",
+        b"\"",
+        b"`",
+        b"CREATE TABLE items (a text DEFAULT 'x",
+        b"/*!x*/ CREATE TABLE items (a text DEFAULT 'x\\",
+        b"/* open",
+        b"-- open",
+        b"$$ open",
+        b"COPY public.migrations (id) FROM stdin;",
+        b"CREATE TABLE ((((;",
+        b"CREATE TABLE items );(;",
+        b"(;);",
+        b";;;;",
+        b"CREATE TABLE \xff (\xfe \xfd);",
+    ];
+    let path = root().join(DUMP);
+    for source in broken {
+        assert!(summarize_file(&path, source).is_some(), "{source:?}");
+    }
+    // どこで切れても落ちない。
+    for database in ["mysql", "pgsql", "sqlite"] {
+        let source = fixture(&format!("database/schema/{database}-schema.sql"));
+        for end in 0..source.len() {
+            let found = summarize_file(&path, &source.as_bytes()[..end]);
+            assert!(found.is_some(), "{database}: {end}");
+        }
+    }
+}
+
+#[test]
+fn replacing_and_removing_snapshots_changes_the_answers() {
+    let mut index = dumped("CREATE TABLE items (a text);");
+    let old = index.clone();
+    set_bytes(&mut index, DUMP, b"CREATE TABLE items (b integer);");
+    assert_eq!(items(&index, &["a", "b"]), [MISSING, INT]);
+    assert_eq!(items(&old, &["a", "b"]), [STRING, MISSING]);
+    index.remove(&root().join(DUMP));
+    assert_eq!(items(&index, &["a", "b"]), [MISSING, MISSING]);
+}
+
+#[test]
+fn removing_a_snapshot_applies_the_recorded_migrations_again() {
+    let sql = recorded("INSERT INTO migrations VALUES(1,'2026_01_01_000000_a',1);");
+    let up = create("items", "$table->string('from_migration');");
+    let mut index = dumped_with(&sql, &[("2026_01_01_000000_a", &up)]);
+    has_columns(&index, &["base"], &["from_migration"]);
+    index.remove(&root().join(DUMP));
+    has_columns(&index, &["from_migration"], &["base"]);
+}
+
+/// `tests/fixtures/schema` の下のファイル。
+fn fixture(path: &str) -> String {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/schema");
+    fs::read_to_string(directory.join(path)).unwrap()
+}
+
+/// 本物のデータベースの、表ごとの列と値の型。
+fn actual(database: &str) -> BTreeMap<String, BTreeMap<String, String>> {
+    serde_json::from_str(&fixture(&format!("{database}.json"))).unwrap()
+}
+
+const MODELS: &str = r"namespace SchemaFixture;
+    use Illuminate\Database\Eloquent\Model;
+    class MigrationKind extends Model {}
+    class Shop extends Model {}
+    class Product extends Model {}
+    class Nothing extends Model {}";
+
+/// 架空のルート `/schema-<database>` に、モデルと `files` を置く。
+fn fixture_index(database: &str, files: &[String]) -> Index {
+    let mut index = SAMPLE.clone();
+    let root = format!("/schema-{database}");
+    set(&mut index, &format!("{root}/app/Models.php"), MODELS);
+    for file in files {
+        let path = PathBuf::from(format!("{root}/{file}"));
+        let summary = summarize_file(&path, fixture(file).as_bytes()).unwrap();
+        index.set(path, summary);
+    }
+    index
+}
+
+/// 列の名前がすべて出て、型の分かるものは実際の値の型を含むことを確かめる。型の分からない列を返す。
+fn check_fixture(database: &str, index: &Index) -> BTreeSet<String> {
+    let properties = |class: &str| -> BTreeSet<String> {
+        let code = format!("(new \\SchemaFixture\\{class})-><>");
+        offered(index, &code).into_iter().collect()
+    };
+    let inherited = properties("Nothing");
+    let tables = actual(database);
+    assert_eq!(tables.len(), 3);
+    let mut unknown = BTreeSet::new();
+    for (table, columns) in tables {
+        let class = match table.as_str() {
+            "migration_kinds" => "MigrationKind",
+            "shops" => "Shop",
+            "products" => "Product",
+            other => panic!("知らない表 {other}"),
+        };
+        let found = properties(class);
+        for column in columns.keys() {
+            assert!(found.contains(column), "{database} {table}.{column} がない");
+        }
+        for name in found.difference(&inherited) {
+            let is_column = columns.contains_key(name);
+            assert!(is_column, "{database} {table}.{name} は列でない");
+        }
+        let values: Vec<_> = columns.keys().map(|name| format!("$x->{name}")).collect();
+        let code = format!(
+            "$x = new \\SchemaFixture\\{class}; show({});",
+            values.join(", ")
+        );
+        let types = shown(index, &code);
+        assert_eq!(types.len(), columns.len());
+        for ((name, expected), found) in columns.iter().zip(types) {
+            let at = format!("{database} {table}.{name}: {found}（実際は {expected}）");
+            if name == "created_at" || name == "updated_at" {
+                assert_eq!(found, CARBON, "{at}");
+            } else if found == MISSING {
+                unknown.insert(format!("{table}.{name}"));
+            } else {
+                assert!(parts(&found).contains(expected.as_str()), "{at}");
+                assert!(parts(&found).contains("null"), "{at}");
+            }
+        }
+    }
+    unknown
+}
+
+/// `migration_kinds` の列の名前。
+fn kinds(names: &[&str]) -> BTreeSet<String> {
+    let names = names.iter().map(|name| format!("migration_kinds.{name}"));
+    names.collect()
+}
+
+#[test]
+fn real_snapshots_agree_with_their_databases() {
+    let cases: [(&str, &[&str]); 3] = [
+        ("mysql", &["binary", "decimal", "year"]),
+        ("pgsql", &["binary", "decimal"]),
+        ("sqlite", &["binary", "decimal"]),
+    ];
+    for (database, unknown) in cases {
+        let file = format!("database/schema/{database}-schema.sql");
+        let index = fixture_index(database, &[file]);
+        let found = check_fixture(database, &index);
+        assert_eq!(found, kinds(unknown), "{database}");
+    }
+}
+
+#[test]
+fn migrations_of_real_snapshots_agree_with_the_databases() {
+    let files = [
+        "2026_01_01_000000_create_samples",
+        "2026_01_02_000000_create_shops",
+        "2026_01_03_000000_change_shops",
+    ]
+    .map(|name| format!("database/migrations/{name}.php"));
+    for database in ["mysql", "pgsql", "sqlite"] {
+        let index = fixture_index(database, &files);
+        let found = check_fixture(database, &index);
+        assert_eq!(found, kinds(&["binary", "decimal", "year"]), "{database}");
+    }
 }
