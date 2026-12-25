@@ -1,0 +1,58 @@
+{
+  "name": "php-taso-lsp",
+  "displayName": "PHP Taso LSP",
+  "description": "PHP language server written in Rust, with support for Laravel, Blade, Symfony and Doctrine",
+  "version": "0.0.0",
+  "publisher": "faiare",
+  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/faiare/php-taso-lsp.git",
+    "directory": "editors/vscode"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters"
+  ],
+  "keywords": [
+    "php",
+    "laravel",
+    "blade",
+    "symfony",
+    "language server"
+  ],
+  "engines": {
+    "vscode": "^1.91.0"
+  },
+  "main": "./dist/extension.js",
+  "extensionKind": [
+    "workspace"
+  ],
+  "activationEvents": [
+    "onLanguage:php",
+    "onLanguage:blade"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": false
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^22.20.8",
+    "@types/vscode": "~1.91.0",
+    "@vscode/test-electron": "^4.0.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "mocha": "^11.8.2",
+    "typescript": "^7.1.2",
+    "vscode-languageclient": "^12.0.0"
+  }
+}

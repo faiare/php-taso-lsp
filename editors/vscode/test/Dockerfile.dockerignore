@@ -1,0 +1,8 @@
+.git
+target
+tools/*/target
+tests
+**/node_modules
+editors/vscode/dist
+editors/vscode/.vscode-test
+editors/vscode/test/dist

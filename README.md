@@ -141,6 +141,9 @@ vim.lsp.config('php_taso_lsp', {
 vim.lsp.enable('php_taso_lsp')
 ```
 
+For Visual Studio Code, there is an extension in [`editors/vscode`](editors/vscode) that includes the
+server. It is not published yet, and has to be built from source.
+
 Notes for client configuration:
 
 - Install the dependencies with Composer first. The server reads `vendor` to learn about them.
