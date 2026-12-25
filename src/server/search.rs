@@ -15,6 +15,7 @@ use super::query::{Answer, Client, Snapshot};
 use super::uri;
 use super::writer::Writer;
 use crate::infer::Symbol;
+use crate::locale::{Locale, localized};
 use crate::parse::TextRange;
 use crate::references::{Location, Project, References, Stopped, find, find_in_file, short};
 use crate::rename::{Refusal, Rename, prepare, rename};
@@ -90,7 +91,7 @@ impl Search<'_> {
             Err(error) => return Some(Err(error)),
         };
         if let Err(refusal) = prepare(&self.project(), self.path, &symbol) {
-            return refused(&refusal);
+            return refused(&refusal, self.client.locale);
         }
         Some(Ok(json!(PrepareRenameResponse::RangeWithPlaceholder {
             range: self.client.encoding.range(self.text.as_bytes(), name),
@@ -111,7 +112,7 @@ impl Search<'_> {
         };
         let mut result = match rename(&self.project(), self.path, &symbol, new_name) {
             Ok(result) => result,
-            Err(refusal) => return refused(&refusal),
+            Err(refusal) => return refused(&refusal, self.client.locale),
         };
         // まだ保存していないファイルの名前は、変えられない。
         result.files.retain(|(from, _)| from.exists());
@@ -119,7 +120,7 @@ impl Search<'_> {
         let notice = self.notice(&result, &mut writer);
         let edits = result.edits.iter().map(|place| (place, new_name));
         let Some(edit) = writer.workspace_edit(edits, &result.files) else {
-            return Some(Err(failed("変えるファイルを読めない")));
+            return Some(Err(failed(&unreadable(self.client.locale))));
         };
         Some(Ok(Answer {
             value: json!(edit),
@@ -162,7 +163,7 @@ impl Search<'_> {
         match result {
             Ok(found) => Some(Ok(found)),
             Err(Stopped::Cancelled) => None,
-            Err(stopped) => Some(Err(failed(&stopped.to_string()))),
+            Err(stopped) => Some(Err(failed(&stopped.text(self.client.locale)))),
         }
     }
 
@@ -181,23 +182,38 @@ impl Search<'_> {
 
     /// 名前を変える記号と、その書かれた範囲（`$` と名前空間を除く）。
     fn renamed(&self) -> Result<(Symbol, TextRange), ResponseError> {
+        let locale = self.client.locale;
         let Some(pointed) = &self.pointed else {
-            return Err(failed("ここには、名前を変えられるものがない"));
+            return Err(failed(&localized!(
+                locale,
+                "There is nothing to rename here",
+                "ここには、名前を変えられるものがない"
+            )));
         };
         if php_files::contains(self.path) {
-            return Err(failed("PHP の標準の宣言は変えられない"));
+            return Err(failed(&localized!(
+                locale,
+                "Built-in PHP declarations cannot be renamed",
+                "PHP の標準の宣言は変えられない"
+            )));
         }
         let whole = self.written(pointed.name);
         let written = short(whole).trim_start_matches('$');
         let name = pointed.name.last(written.len());
         if whole.contains('\\') && self.offset < name.start {
-            return Err(failed("名前空間の名前は変えられない"));
+            return Err(failed(&localized!(
+                locale,
+                "Namespaces cannot be renamed",
+                "名前空間の名前は変えられない"
+            )));
         }
         if whole == "$this" {
-            return Err(failed(&Refusal::Predefined(whole.into()).to_string()));
+            return Err(failed(&Refusal::Predefined(whole.into()).text(locale)));
         }
         let Some(symbol) = pointed.searched(self.program) else {
-            return Err(failed(&format!(
+            return Err(failed(&localized!(
+                locale,
+                "{whole} cannot be renamed because it is unclear what it refers to",
                 "{whole} の指すものが分からないので変えられない"
             )));
         };
@@ -214,7 +230,9 @@ impl Search<'_> {
         if same {
             Ok((symbol, name))
         } else {
-            Err(failed(&format!(
+            Err(failed(&localized!(
+                locale,
+                "{written} is another way to write {symbol}, so it cannot be renamed from here",
                 "{written} は {symbol} の別の書き方なので、ここからは名前を変えられない"
             )))
         }
@@ -222,21 +240,28 @@ impl Search<'_> {
 
     /// 変えなかったものがあれば、利用者に見せる文。
     fn notice(&self, result: &Rename, writer: &mut Writer) -> Option<String> {
+        let locale = self.client.locale;
         let mut lines = Vec::new();
         lines.extend(writer.left(&result.maybe));
         lines.extend(writer.remaining(&result.remaining));
         if !result.unknown_ancestors.is_empty() {
-            lines.push(format!(
-                "{} が見つからないので、上書きの関係を確かめられませんでした",
-                result.unknown_ancestors.join("、")
+            let missing = result
+                .unknown_ancestors
+                .join(&localized!(locale, ", ", "、"));
+            lines.push(localized!(
+                locale,
+                "Overrides could not be checked because these were not found: {missing}",
+                "{missing} が見つからないので、上書きの関係を確かめられませんでした"
             ));
         }
         if !self.client.renames_files {
             for (from, to) in &result.files {
                 let to = to.file_name().unwrap_or_default().display();
-                lines.push(format!(
-                    "ファイルの名前は変えていません: {} → {to}",
-                    writer.relative(from)
+                let from = writer.relative(from);
+                lines.push(localized!(
+                    locale,
+                    "The file was not renamed: {from} → {to}",
+                    "ファイルの名前は変えていません: {from} → {to}"
                 ));
             }
         }
@@ -252,9 +277,18 @@ pub(super) fn failed(message: &str) -> ResponseError {
     error(ErrorCode::RequestFailed, &uri::readable(message))
 }
 
-fn refused<T>(refusal: &Refusal) -> Outcome<T> {
+/// 編集を作るためのファイルを読めないことを知らせる文。
+pub(super) fn unreadable(locale: Locale) -> String {
+    localized!(
+        locale,
+        "Cannot read a file to change",
+        "変えるファイルを読めない"
+    )
+}
+
+fn refused<T>(refusal: &Refusal, locale: Locale) -> Outcome<T> {
     match refusal {
         Refusal::Stopped(Stopped::Cancelled) => None,
-        refusal => Some(Err(failed(&refusal.to_string()))),
+        refusal => Some(Err(failed(&refusal.text(locale)))),
     }
 }

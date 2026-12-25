@@ -7,6 +7,7 @@ mod arguments;
 mod context;
 mod imports;
 mod members;
+mod message;
 mod mismatch;
 mod project;
 mod syntax;
@@ -25,18 +26,17 @@ use crate::parse::TextRange;
 use crate::stubs;
 use crate::types::Type;
 use context::Context;
+pub use message::Message;
 use mismatch::Mismatches;
 pub use project::{is_checked, is_complete};
 
 /// ファイルの内容。読めなければ `None`。
 pub type Read<'a> = dyn Fn(&Path) -> Option<Vec<u8>> + 'a;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Diagnostic {
     pub range: TextRange,
-    pub kind: Kind,
-    /// 利用者に見せる文。
-    pub message: String,
+    pub message: Message,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -81,8 +81,7 @@ pub fn diagnose(
         let name = text(&program.source_text[range.start as usize..range.end as usize]);
         Diagnostic {
             range,
-            kind: Kind::UndefinedVariable,
-            message: format!("変数 `{name}` に値を入れている所がありません"),
+            message: Message::UndefinedVariable(name),
         }
     }));
     found.extend(missing.views(path, index, read));
@@ -238,8 +237,7 @@ impl<'a> Missing<'a> {
         });
         let found = missing.map(|(range, name, _)| Diagnostic {
             range: *range,
-            kind: Kind::UndefinedView,
-            message: format!("ビュー `{name}` がありません"),
+            message: Message::UndefinedView(name.clone()),
         });
         found.collect()
     }
@@ -288,20 +286,13 @@ impl<'a> Missing<'a> {
             });
         }
         let found = certain.map(|call| {
-            let (called, argument) = (&call.called, &call.argument);
-            let (kind, message) = match call.fault {
-                Fault::Missing { .. } => (
-                    Kind::MissingArgument,
-                    format!("`{called}` に渡す引数 `${argument}` がありません"),
-                ),
-                Fault::Unknown => (
-                    Kind::UnknownArgument,
-                    format!("`{called}` に引数 `${argument}` はありません"),
-                ),
+            let (called, argument) = (call.called.clone(), call.argument.clone());
+            let message = match call.fault {
+                Fault::Missing { .. } => Message::MissingArgument { called, argument },
+                Fault::Unknown => Message::UnknownArgument { called, argument },
             };
             Diagnostic {
                 range: call.range,
-                kind,
                 message,
             }
         });
@@ -352,16 +343,16 @@ impl<'a> Missing<'a> {
             if is_name && !*complete.get_or_insert_with(knows_every_name) {
                 continue;
             }
-            let Some((kind, message)) = wanted.judge(index, context.is_made(*range)) else {
+            let Some(message) = wanted.judge(index, context.is_made(*range)) else {
                 continue;
             };
-            if kind == Kind::UndefinedClass
+            if matches!(message, Message::UndefinedClass(_))
                 && *in_archive.get_or_insert_with(|| self.uses_archive(index))
             {
                 continue;
             }
             if let Wanted::Member { object, name, .. } = wanted
-                && kind == Kind::UndefinedProperty
+                && matches!(message, Message::UndefinedProperty { .. })
                 && (context.writes_unknown
                     || context.writes(name)
                     || members::may_be_created(index, read, object, name))
@@ -370,7 +361,6 @@ impl<'a> Missing<'a> {
             }
             found.push(Diagnostic {
                 range: *range,
-                kind,
                 message,
             });
         }
@@ -391,8 +381,8 @@ impl Wanted {
         names.iter().map(String::as_str)
     }
 
-    /// 索引から分かる限りで、どこにもなければ、誤りの種類と文。
-    fn judge(&self, index: &Index, is_exact: bool) -> Option<(Kind, String)> {
+    /// 索引から分かる限りで、どこにもなければ、その誤り。
+    fn judge(&self, index: &Index, is_exact: bool) -> Option<Message> {
         let is_elsewhere = |name: &String| stubs::is_known_elsewhere(name);
         match self {
             Self::Class(name) => {
@@ -403,16 +393,14 @@ impl Wanted {
                 {
                     return None;
                 }
-                let message = format!("クラス `{name}` が見つかりません");
-                Some((Kind::UndefinedClass, message))
+                Some(Message::UndefinedClass(name.clone()))
             }
             Self::Function(names) => {
                 let name = names.last()?;
                 if names.iter().any(is_elsewhere) {
                     return None;
                 }
-                let message = format!("関数 `{name}` が見つかりません");
-                Some((Kind::UndefinedFunction, message))
+                Some(Message::UndefinedFunction(name.clone()))
             }
             Self::Constant(names) => {
                 let name = names.last()?;
@@ -421,25 +409,17 @@ impl Wanted {
                 if names.iter().any(is_elsewhere) || is_made(name) {
                     return None;
                 }
-                let message = format!("定数 `{name}` が見つかりません");
-                Some((Kind::UndefinedConstant, message))
+                Some(Message::UndefinedConstant(name.clone()))
             }
             Self::Member { object, kind, name } => {
                 let class = members::certain_owner(index, object, *kind, name, is_exact)?;
-                let class = &class.name;
+                let (class, name) = (class.name.to_string(), name.clone());
                 Some(match kind {
-                    MemberKind::Method => (
-                        Kind::UndefinedMethod,
-                        format!("`{class}` にメソッド `{name}` はありません"),
-                    ),
-                    MemberKind::Property => (
-                        Kind::UndefinedProperty,
-                        format!("`{class}` にプロパティ `${name}` はありません"),
-                    ),
-                    MemberKind::Constant | MemberKind::Case => (
-                        Kind::UndefinedClassConstant,
-                        format!("`{class}` に定数 `{name}` はありません"),
-                    ),
+                    MemberKind::Method => Message::UndefinedMethod { class, name },
+                    MemberKind::Property => Message::UndefinedProperty { class, name },
+                    MemberKind::Constant | MemberKind::Case => {
+                        Message::UndefinedClassConstant { class, name }
+                    }
                 })
             }
         }

@@ -30,14 +30,15 @@ pub fn report(snapshot: &Snapshot, path: &Path, client: Client) -> Value {
     };
     let found = diagnose(program, path, &snapshot.index, &read, &knows_every_name);
     let found = found.into_iter().map(|diagnostic| {
-        let (severity, code) = described(diagnostic.kind);
+        let kind = diagnostic.message.kind();
+        let (severity, code) = described(kind);
         Diagnostic {
             range: client.encoding.range(&source, diagnostic.range),
             severity: Some(severity),
             code: Some(NumberOrString::String(code.into())),
             source: Some(env!("CARGO_PKG_NAME").into()),
-            message: diagnostic.message,
-            tags: (client.unnecessary_tag && diagnostic.kind == Kind::UnusedImport)
+            message: diagnostic.message.text(client.locale),
+            tags: (client.unnecessary_tag && kind == Kind::UnusedImport)
                 .then(|| vec![DiagnosticTag::UNNECESSARY]),
             ..Diagnostic::default()
         }

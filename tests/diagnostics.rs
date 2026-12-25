@@ -7,6 +7,7 @@ use std::{env, fs};
 use mago_allocator::LocalArena;
 use php_taso_lsp::diagnostics::{Kind, diagnose, is_checked, is_complete};
 use php_taso_lsp::index::{Index, summarize};
+use php_taso_lsp::locale::Locale;
 use php_taso_lsp::parse::parse;
 use php_taso_lsp::project::{index_directory, php_files};
 use php_taso_lsp::stubs;
@@ -44,7 +45,7 @@ fn found(index: &Index, source: &str) -> Vec<(Kind, String)> {
     );
     let found = found.into_iter().map(|diagnostic| {
         let range = diagnostic.range.start as usize..diagnostic.range.end as usize;
-        (diagnostic.kind, source[range].to_owned())
+        (diagnostic.message.kind(), source[range].to_owned())
     });
     found.collect()
 }
@@ -76,15 +77,17 @@ fn silent(source: &str) {
 }
 
 #[track_caller]
-fn message(source: &str, expected: &str) {
+fn message(source: &str, english: &str, japanese: &str) {
     let arena = LocalArena::new();
     let source = format!("<?php {source}");
     let program = parse(&arena, source.as_bytes());
     let mut index = PHP.clone();
     index.set("a.php".into(), summarize(program));
     let found = diagnose(program, Path::new("a.php"), &index, &read, &|| true);
-    let found: Vec<_> = found.iter().map(|d| d.message.as_str()).collect();
-    assert_eq!(found, [expected], "{source}");
+    for (locale, expected) in [(Locale::English, english), (Locale::Japanese, japanese)] {
+        let found: Vec<_> = found.iter().map(|d| d.message.text(locale)).collect();
+        assert_eq!(found, [expected], "{source}");
+    }
 }
 
 #[test]
@@ -96,12 +99,17 @@ fn only_the_first_syntax_error_is_reported() {
         "function f( { } class { $x = new Gone; use Foo;",
         &[(Syntax, "{")],
     );
-    message("f(1;", "`)` がありません");
+    message("f(1;", "Expected `)`", "`)` がありません");
     message(
         "class A { function f() {",
+        "Unexpected end of file, expected `}`",
         "`}` がないまま、ファイルが終わっています",
     );
-    message("$a = 'x", "文字列が閉じられていません");
+    message(
+        "$a = 'x",
+        "Unterminated string",
+        "文字列が閉じられていません",
+    );
 }
 
 #[test]
@@ -120,9 +128,21 @@ fn undefined_names_are_reported() {
             (UndefinedClass, "Missing"),
         ],
     );
-    message("new Gone;", "クラス `Gone` が見つかりません");
-    message("namespace A; gone();", "関数 `gone` が見つかりません");
-    message("echo GONE;", "定数 `GONE` が見つかりません");
+    message(
+        "new Gone;",
+        "Class `Gone` not found",
+        "クラス `Gone` が見つかりません",
+    );
+    message(
+        "namespace A; gone();",
+        "Function `gone` not found",
+        "関数 `gone` が見つかりません",
+    );
+    message(
+        "echo GONE;",
+        "Constant `GONE` not found",
+        "定数 `GONE` が見つかりません",
+    );
 }
 
 #[test]
@@ -215,13 +235,19 @@ fn undefined_members_are_reported() {
     );
     message(
         "namespace N; class A {} (new A)->gone();",
+        "Method `gone` does not exist on `N\\A`",
         "`N\\A` にメソッド `gone` はありません",
     );
     message(
         "class A {} (new A)->gone;",
+        "Property `$gone` does not exist on `A`",
         "`A` にプロパティ `$gone` はありません",
     );
-    message("class A {} A::GONE;", "`A` に定数 `GONE` はありません");
+    message(
+        "class A {} A::GONE;",
+        "Constant `GONE` does not exist on `A`",
+        "`A` に定数 `GONE` はありません",
+    );
 }
 
 #[test]
@@ -352,7 +378,11 @@ fn unused_imports_are_reported() {
         "namespace A { use DateTime; } namespace B { use DateTime; new DateTime; }",
         &[(UnusedImport, "use DateTime;")],
     );
-    message("use DateTime;", "`DateTime` は使われていません");
+    message(
+        "use DateTime;",
+        "`DateTime` is not used",
+        "`DateTime` は使われていません",
+    );
 }
 
 #[test]
@@ -498,6 +528,7 @@ fn variables_without_a_value_are_reported() {
     );
     message(
         "function f() { return $total; }",
+        "Variable `$total` is never assigned a value",
         "変数 `$total` に値を入れている所がありません",
     );
 }
@@ -558,6 +589,7 @@ fn calls_without_enough_arguments_are_reported() {
     );
     message(
         "class A { function m($a, $b) {} } (new A)->m(1);",
+        "Missing argument `$b` in call to `A::m`",
         "`A::m` に渡す引数 `$b` がありません",
     );
 }
@@ -624,6 +656,7 @@ fn arguments_that_are_always_refused_are_reported() {
     );
     message(
         "function f(int $a) {} f([1]);",
+        "Parameter `$a` of `f` expects `int`, but `array<int,int>` is given",
         "`f` の引数 `$a` は `int` なので、`array<int,int>` は渡せません",
     );
 }
@@ -738,6 +771,7 @@ fn values_that_the_return_type_always_refuses_are_reported() {
     );
     message(
         "function f(): int { return []; }",
+        "The return type is `int`, but `array` is returned",
         "戻り値の型は `int` なので、`array` は返せません",
     );
     silent(

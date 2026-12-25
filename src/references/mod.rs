@@ -25,6 +25,7 @@ use crate::folders::Folders;
 use crate::framework;
 use crate::index::Index;
 use crate::infer::Symbol;
+use crate::locale::{Locale, localized};
 use crate::parse::{Syntax, TextRange};
 
 pub(crate) use documented::{Named, documented};
@@ -74,12 +75,23 @@ pub enum Stopped {
     Unreadable(PathBuf),
 }
 
+impl Stopped {
+    /// 利用者に見せる文。
+    #[must_use]
+    pub fn text(&self, locale: Locale) -> String {
+        match self {
+            Self::Cancelled => localized!(locale, "Cancelled", "取り消した"),
+            Self::Unreadable(path) => {
+                let path = path.display();
+                localized!(locale, "Cannot read {path}", "{path} を読めない")
+            }
+        }
+    }
+}
+
 impl fmt::Display for Stopped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Cancelled => f.write_str("取り消した"),
-            Self::Unreadable(path) => write!(f, "{} を読めない", path.display()),
-        }
+        f.write_str(&self.text(Locale::default()))
     }
 }
 

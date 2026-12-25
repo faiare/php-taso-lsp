@@ -45,7 +45,7 @@ fn written(name: &str, source: &[u8]) -> Option<PathBuf> {
     match write(&DIRECTORY, name, source) {
         Ok(path) => Some(path),
         Err(error) => {
-            eprintln!("{} に {name} を書けない: {error}", DIRECTORY.display());
+            eprintln!("cannot write {name} to {}: {error}", DIRECTORY.display());
             None
         }
     }
@@ -128,7 +128,7 @@ fn ensure_private(directory: &Path, own: &File) -> io::Result<()> {
     }
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "ほかの利用者が書き換えられるディレクトリ",
+        "other users can write to the directory",
     ))
 }
 

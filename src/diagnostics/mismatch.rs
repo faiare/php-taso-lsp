@@ -4,7 +4,7 @@
 
 use mago_syntax::cst::{Expression, Literal, Program, Statement};
 
-use super::{Diagnostic, Kind, arguments, is_made_by};
+use super::{Diagnostic, Message, arguments, is_made_by};
 use crate::index::{Class, ClassKind, Index, Parameter};
 use crate::infer::{Observer, Received, Symbol};
 use crate::parse::TextRange;
@@ -50,24 +50,20 @@ impl Mismatch {
     }
 
     pub(super) fn diagnostic(&self) -> Diagnostic {
-        let (accepted, given) = (&self.accepted, self.given.generalize());
-        let (kind, message) = match &self.place {
+        let (accepted, given) = (self.accepted.clone(), self.given.generalize());
+        let message = match &self.place {
             Place::Argument {
                 called, parameter, ..
-            } => (
-                Kind::ArgumentType,
-                format!(
-                    "`{called}` の引数 `${parameter}` は `{accepted}` なので、`{given}` は渡せません"
-                ),
-            ),
-            Place::Return => (
-                Kind::ReturnType,
-                format!("戻り値の型は `{accepted}` なので、`{given}` は返せません"),
-            ),
+            } => Message::ArgumentType {
+                called: called.clone(),
+                parameter: parameter.clone(),
+                accepted,
+                given,
+            },
+            Place::Return => Message::ReturnType { accepted, given },
         };
         Diagnostic {
             range: self.range,
-            kind,
             message,
         }
     }

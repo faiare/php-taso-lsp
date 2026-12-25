@@ -28,6 +28,7 @@ use crate::folders::Folders;
 use crate::index::{ClassKind, Found, Function, Index, summarize};
 use crate::infer::Symbol;
 use crate::keys::{self, App};
+use crate::locale::Locale;
 use crate::parse::{Syntax, TextRange};
 use crate::references::Project;
 use crate::types::Type;
@@ -95,6 +96,8 @@ impl Snapshot {
 /// 相手の受け取れる形。
 #[derive(Clone, Copy)]
 pub struct Client {
+    /// 利用者に見せる文の言語。
+    pub locale: Locale,
     pub encoding: Encoding,
     links: bool,
     pub implementation_links: bool,
@@ -130,8 +133,9 @@ pub struct Client {
 }
 
 impl Client {
-    /// `capabilities` は、相手の宣言した機能の、届いたままの形。
-    pub fn new(capabilities: &Value) -> Self {
+    /// `params` は、`initialize` のパラメーターの、届いたままの形。
+    pub fn new(params: &Value) -> Self {
+        let capabilities = &params["capabilities"];
         let document = &capabilities["textDocument"];
         let completion = &document["completion"];
         let item = &completion["completionItem"];
@@ -146,6 +150,7 @@ impl Client {
         let document_changes = edit["documentChanges"] == true;
         let symbols = &document["documentSymbol"];
         Self {
+            locale: locale(params),
             encoding: Encoding::choose(&capabilities["general"]["positionEncodings"]),
             links: document["definition"]["linkSupport"] == true,
             implementation_links: document["implementation"]["linkSupport"] == true,
@@ -170,6 +175,14 @@ impl Client {
                 .is_array(),
         }
     }
+}
+
+/// `initialize` のパラメーターの `locale`。なければ英語。
+pub fn locale(params: &Value) -> Locale {
+    params["locale"]
+        .as_str()
+        .map(Locale::of)
+        .unwrap_or_default()
 }
 
 /// 配列 `list` に `value` があるか。

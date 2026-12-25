@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use crate::framework;
 use crate::index::Index;
 use crate::infer::Symbol;
+use crate::locale::{Locale, localized};
 use crate::parse::TextRange;
 use crate::references::{
     Hits, Location, Member, MemberKind, Occurrences, Project, Scopes, Stopped, Target,
@@ -65,35 +66,62 @@ pub enum Refusal {
     Outdated(PathBuf),
 }
 
-impl fmt::Display for Refusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Refusal {
+    /// 利用者に見せる文。
+    #[must_use]
+    pub fn text(&self, locale: Locale) -> String {
         let place = |location: &Option<Location>| match location {
             Some(location) => location.path.display().to_string(),
-            None => "PHP の標準の宣言".to_owned(),
+            None => localized!(locale, "a built-in PHP declaration", "PHP の標準の宣言"),
         };
         match self {
-            Self::Stopped(stopped) => stopped.fmt(f),
-            Self::InvalidName(name) => write!(f, "{name} は、PHP の名前として使えない"),
-            Self::Predefined(name) => {
-                write!(f, "{name} は、PHP が意味を決めている名前なので変えられない")
-            }
-            Self::NotDeclared(name) => write!(f, "{name} の宣言が見つからないので変えられない"),
+            Self::Stopped(stopped) => stopped.text(locale),
+            Self::InvalidName(name) => localized!(
+                locale,
+                "{name} is not a valid PHP name",
+                "{name} は、PHP の名前として使えない"
+            ),
+            Self::Predefined(name) => localized!(
+                locale,
+                "{name} cannot be renamed because PHP gives it a special meaning",
+                "{name} は、PHP が意味を決めている名前なので変えられない"
+            ),
+            Self::NotDeclared(name) => localized!(
+                locale,
+                "{name} cannot be renamed because its declaration was not found",
+                "{name} の宣言が見つからないので変えられない"
+            ),
             Self::Outside { symbol, location } => {
                 let place = place(location);
-                write!(
-                    f,
+                localized!(
+                    locale,
+                    "Cannot rename because {symbol}, which is outside the project, would also change ({place})",
                     "プロジェクトの外の {symbol} も変えることになるので変えられない（{place}）"
                 )
             }
             Self::Conflict { name, location } => {
-                write!(f, "{name} は、すでに使われている（{}）", place(location))
+                let place = place(location);
+                localized!(
+                    locale,
+                    "{name} already exists ({place})",
+                    "{name} は、すでに使われている（{place}）"
+                )
             }
-            Self::Outdated(path) => write!(
-                f,
-                "{} の内容が、調べた後に変わった。もう一度行う",
-                path.display()
-            ),
+            Self::Outdated(path) => {
+                let path = path.display();
+                localized!(
+                    locale,
+                    "{path} changed during the search. Try again",
+                    "{path} の内容が、調べた後に変わった。もう一度行う"
+                )
+            }
         }
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text(Locale::default()))
     }
 }
 

@@ -12,6 +12,7 @@ use mago_allocator::LocalArena;
 
 pub use crate::header::Edit;
 use crate::index::Index;
+use crate::locale::{Locale, localized};
 use crate::parse::{Syntax, TextRange, parse};
 
 /// ファイルの内容。読めなければ `None`。
@@ -29,12 +30,54 @@ pub enum Kind {
     Implement,
 }
 
+/// 何をする提案か。`use` 文は、`;` を除いたもの。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Title {
+    Import(String),
+    RemoveImport(String),
+    RemoveUnusedImports,
+    ImplementMethod(String),
+    /// 足すメソッドの数。
+    ImplementMethods(usize),
+}
+
+impl Title {
+    /// 利用者に見せる文。
+    #[must_use]
+    pub fn text(&self, locale: Locale) -> String {
+        match self {
+            Self::Import(statement) => {
+                localized!(locale, "Add `{statement}`", "`{statement}` を追加")
+            }
+            Self::RemoveImport(statement) => localized!(
+                locale,
+                "Remove unused `{statement}`",
+                "使っていない `{statement}` を削除"
+            ),
+            Self::RemoveUnusedImports => localized!(
+                locale,
+                "Remove all unused `use` statements",
+                "使っていない `use` をすべて削除"
+            ),
+            Self::ImplementMethod(name) => localized!(
+                locale,
+                "Implement method `{name}`",
+                "未実装のメソッド `{name}` を追加"
+            ),
+            Self::ImplementMethods(count) => localized!(
+                locale,
+                "Implement {count} missing methods",
+                "未実装のメソッドを追加（{count} 個）"
+            ),
+        }
+    }
+}
+
 /// 提案 1 つ。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Action {
     pub kind: Kind,
-    /// 利用者に見せる文。
-    pub title: String,
+    pub title: Title,
     /// 位置の順。同じ位置のものは、書く順。範囲は重ならない。
     pub edits: Vec<Edit>,
     /// これで直る誤りの範囲。診断の範囲と同じ。

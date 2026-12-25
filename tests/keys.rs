@@ -431,7 +431,11 @@ fn missing(others: &[(&str, &str)], source: &str, expected: &[&str]) {
     let found: Vec<_> = found
         .iter()
         .map(|found| {
-            assert_eq!(found.kind, Kind::UndefinedView, "{source}: {found:?}");
+            assert_eq!(
+                found.message.kind(),
+                Kind::UndefinedView,
+                "{source}: {found:?}"
+            );
             &source[found.range.start as usize..found.range.end as usize]
         })
         .collect();

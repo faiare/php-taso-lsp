@@ -6,7 +6,7 @@ use mago_allocator::LocalArena;
 use mago_syntax::cst::{ClassLikeMember, MethodBody, Node, Program};
 
 use super::signature::{Declared, Signature, Writer};
-use super::{Action, Kind, Read, touches};
+use super::{Action, Kind, Read, Title, touches};
 use crate::header::{Edit, Header, indent, newline};
 use crate::index::{Class, ClassKind, Function, Index, anonymous_class};
 use crate::parse::{Syntax, TextRange};
@@ -64,8 +64,8 @@ pub(super) fn implement(
         .map(|signature| signature.write(&mut writer));
     let written: Vec<String> = written.collect();
     let title = match &signatures[..] {
-        [only] => format!("未実装のメソッド `{}` を追加", only.name),
-        all => format!("未実装のメソッドを追加（{} 個）", all.len()),
+        [only] => Title::ImplementMethod(only.name.to_string()),
+        all => Title::ImplementMethods(all.len()),
     };
     let mut edits = writer.imports();
     edits.push(body(source, &syntax, &written));

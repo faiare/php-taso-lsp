@@ -5,7 +5,7 @@
 use foldhash::HashSet;
 use mago_syntax::cst::{Expression, Identifier, Node, Program, Statement, Trivia, TriviaKind, Use};
 
-use super::{Diagnostic, Kind};
+use super::{Diagnostic, Message};
 use crate::index::is_word_byte;
 use crate::names::{Import, ImportKind, imports, written};
 use crate::parse::TextRange;
@@ -132,8 +132,7 @@ impl Finder<'_> {
             }
             self.unused.push(Diagnostic {
                 range,
-                kind: Kind::UnusedImport,
-                message: format!("`{alias}` は使われていません"),
+                message: Message::UnusedImport(alias),
             });
         }
     }

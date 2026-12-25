@@ -13,6 +13,7 @@ use std::{env, fs, io};
 use mago_allocator::LocalArena;
 use php_taso_lsp::actions::{Action, Kind, find};
 use php_taso_lsp::index::{ClassKind, Index, summarize};
+use php_taso_lsp::locale::Locale;
 use php_taso_lsp::parse::{TextRange, parse};
 use php_taso_lsp::project::{index_directory, php_files};
 
@@ -110,7 +111,12 @@ fn main() -> io::Result<()> {
         for class in classes.filter(|class| !class.r#abstract) {
             let at = class.range.start as usize;
             if let (Some(action), _) = ask(&index, file, &source, at, Kind::Implement) {
-                println!("{}: {}: {}", file.display(), class.name, action.title);
+                println!(
+                    "{}: {}: {}",
+                    file.display(),
+                    class.name,
+                    action.title.text(Locale::Japanese)
+                );
                 wrong += 1;
             }
         }
