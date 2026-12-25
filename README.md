@@ -141,6 +141,9 @@ vim.lsp.config('php_taso_lsp', {
 vim.lsp.enable('php_taso_lsp')
 ```
 
+For Visual Studio Code, there is an extension in [`editors/vscode`](editors/vscode) that includes the
+server. It is not published yet, and has to be built from source.
+
 Notes for client configuration:
 
 - Install the dependencies with Composer first. The server reads `vendor` to learn about them.
@@ -185,7 +188,7 @@ requests each, measured by a client from sending the request to parsing the resp
 | Formatting | 0.17 ms | 0.29 ms |
 
 These are small applications and small open files; times grow with the size of the open file and
-the number of files that mention a name. The executable of version 0.3.2 is
+the number of files that mention a name. The executable of version 0.4.0 is
 6.6 MB (macOS, arm64).
 
 To measure indexing and inference on your own code:
