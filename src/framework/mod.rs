@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use mago_syntax::cst::{AttributeList, Call, ClassLikeMember};
 
-use crate::index::{Class, Found, Function, Index};
+use crate::index::{Class, ClassKind, Found, Function, Index, MemberKind, Visibility};
 use crate::infer::{Mention, Observer, Role, Symbol};
 use crate::names::NameScope;
 use crate::parse::TextRange;
@@ -184,6 +184,47 @@ impl<'a> Framework<'a> {
         self.laravel.as_ref()?.property(class, name, object)
     }
 
+    /// `from` の中（外なら `None`）から `->name` で読む、クラス `class` のプロパティの宣言。
+    ///
+    /// 見えない宣言の代わりに `__get` が読むなら、`@property` だけを探す。
+    pub(crate) fn read_property(
+        &self,
+        class: &str,
+        name: &str,
+        from: Option<&str>,
+    ) -> Option<Found<'a, crate::index::Property>> {
+        let found = self.index.property(class, name)?;
+        if self.is_hidden(class, &found, from) {
+            self.index.documented_property(class, name)
+        } else {
+            Some(found)
+        }
+    }
+
+    /// クラス `class` のプロパティ `found` が `from` の中から見えず、代わりに `__get` が読むか。
+    fn is_hidden(
+        &self,
+        class: &str,
+        found: &Found<crate::index::Property>,
+        from: Option<&str>,
+    ) -> bool {
+        let Some(laravel) = &self.laravel else {
+            return false;
+        };
+        // トレイトの中から見えるかは、使うクラスで決まる。
+        let is_trait = |from| {
+            let from = self.index.class(from);
+            from.is_some_and(|from| from.kind == ClassKind::Trait)
+        };
+        found.is_declared
+            && (found.member.private || found.member.protected)
+            && !self
+                .index
+                .is_property_visible(found.user, &found.member.name, from)
+            && !from.is_some_and(is_trait)
+            && laravel.reads_by_name(class)
+    }
+
     /// `object` のクラス `class` で呼べる、宣言だけからは分からないメソッド。呼ぶときの名前と、
     /// [`Self::method`] の答え。`name` が `wanted` のものだけを返す。
     ///
@@ -211,20 +252,53 @@ impl<'a> Framework<'a> {
         methods.collect()
     }
 
-    /// `object` のクラス `class` の、どこにも書かれていないプロパティ。名前と、[`Self::property`] の答え。
+    /// `object` のクラス `class` の、どこにも書かれていないか、宣言が `from` から見えないプロパティ。名前と、
+    /// [`Self::property`] の答え。
     pub(crate) fn properties(
         &self,
         (class, object): (&str, &Type),
+        from: Option<&str>,
         wanted: &dyn Fn(&str) -> bool,
     ) -> Vec<(String, Property)> {
         let laravel = self.laravel.as_ref();
         let mut names = laravel.map_or_else(Vec::new, |laravel| laravel.property_names(class));
+        let is_hidden = |name: &str| {
+            let found = self.index.property(class, name);
+            found.is_some_and(|found| self.is_hidden(class, &found, from))
+        };
+        // 見えない宣言と同じ名前の `@property`。メンバーの一覧には、宣言の方だけがある。
+        let documented = |name: &str| {
+            let found = self.index.documented_property(class, name)?;
+            is_hidden(name).then(|| match found.r#type.bind(object, object) {
+                open if open.has_placeholders() => Type::Missing,
+                known => known,
+            })
+        };
+        if laravel.is_some_and(|laravel| laravel.reads_by_name(class)) {
+            let members = self.index.members(class).into_iter();
+            let members = members.filter(|member| {
+                member.kind == MemberKind::Property
+                    && member.visibility != Visibility::Public
+                    && documented(member.name).is_some()
+            });
+            names.extend(members.map(|member| member.name.to_string()));
+        }
         let mut seen = HashSet::new();
         names.retain(|name| {
-            wanted(name) && self.index.property(class, name).is_none() && seen.insert(name.clone())
+            wanted(name)
+                && (self.index.property(class, name).is_none() || is_hidden(name))
+                && seen.insert(name.clone())
         });
         let properties = names.into_iter().filter_map(|name| {
-            let property = self.property(class, &name, object)?;
+            let property = self.property(class, &name, object);
+            let property = match documented(&name).filter(Type::is_defined) {
+                Some(r#type) => Property {
+                    symbol: None,
+                    model: None,
+                    r#type,
+                },
+                None => property?,
+            };
             Some((name, property))
         });
         properties.collect()

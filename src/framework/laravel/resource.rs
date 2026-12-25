@@ -197,12 +197,18 @@ impl<'a> Laravel<'a> {
     /// 包んだクラス `wrapped` のプロパティ。
     pub(super) fn wrapped_property(&self, wrapped: &str, name: &str) -> Option<Property> {
         let object = Type::class(wrapped);
-        let found = self.index.property(wrapped, name);
+        let mut found = self.index.property(wrapped, name);
+        // 外から読むので、見えないものは `__get` が読む。
+        if let Some(hidden) = &found
+            && hidden.is_declared
+            && !self.index.is_property_visible(hidden.user, name, None)
+        {
+            found = self.index.documented_property(wrapped, name);
+        }
         if let Some(found) = &found
             && found.is_declared
         {
-            let is_public = !found.member.private && !found.member.protected;
-            return is_public.then(|| Property {
+            return Some(Property {
                 symbol: Some(Symbol::Property {
                     class: found.owner.name.clone(),
                     name: found.member.name.clone(),

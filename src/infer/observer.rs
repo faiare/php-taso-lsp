@@ -176,8 +176,8 @@ pub trait Observer {
     /// クラス `class` のメンバーの名前を、`role` として書く文字列。書きかけのことも、ない名前のこともある。
     fn member_name(&mut self, _range: TextRange, _role: Role, _class: &Arc<str>) {}
 
-    /// 宣言のない、モデル `model` の列の名前。
-    fn column(&mut self, _range: TextRange, _model: &Arc<str>) {}
+    /// 宣言のない、モデル `model` の列の名前と、その値の型。
+    fn column(&mut self, _range: TextRange, _model: &Arc<str>, _type: &Type) {}
 
     /// 名前の宣言が見つからない。[`Self::reference`] の `None` のうち、何を探したかが分かるもの。
     fn absent(&mut self, _range: TextRange, _absent: Absent) {}
