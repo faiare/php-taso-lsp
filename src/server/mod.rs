@@ -62,6 +62,7 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde_json::{Value, json};
 
 use crate::index::{FileSummary, Index};
+use crate::locale::{Locale, localized};
 use crate::project::{
     index_files, source_files_in, source_files_under, summarize_file, summarize_files,
 };
@@ -136,7 +137,7 @@ pub fn run() -> io::Result<ExitCode> {
         .spawn(move || serve(events, &incoming, outgoing))?;
     let code = main
         .join()
-        .map_err(|_| io::Error::other("メインループが落ちた"))??;
+        .map_err(|_| io::Error::other("the main loop panicked"))??;
     // 残りの応答を書き終えてから終わる。相手が先に閉じていれば、書けなくてよい。
     writer.join().ok();
     Ok(code)
@@ -149,7 +150,7 @@ fn read(events: &Sender<Event>) {
             Ok(Some(message)) => Event::Message(message),
             // 壊れたメッセージは飛ばす。番号も読めないので、応えようがない。
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                eprintln!("読めないメッセージを飛ばした: {error}");
+                eprintln!("skipped an unreadable message: {error}");
                 continue;
             }
             Ok(None) | Err(_) => Event::Disconnected,
@@ -195,13 +196,18 @@ fn await_initialize(
                 if request.params["capabilities"].is_object() {
                     return Some((request.id, request.params));
                 }
-                let message = "capabilities がない".into();
+                let message = localized!(
+                    query::locale(&request.params),
+                    "`capabilities` is missing",
+                    "capabilities がない"
+                );
                 (request.id, ErrorCode::InvalidParams, message)
             }
             Event::Message(Message::Request(request)) => (
                 request.id,
                 ErrorCode::ServerNotInitialized,
-                "initialize の前の要求".into(),
+                // 相手の言語は、まだ分からない。
+                "The server is not initialized".into(),
             ),
             Event::Message(Message::Notification(sent)) if sent.method == Exit::METHOD => break,
             Event::Disconnected => break,
@@ -286,7 +292,7 @@ impl Server {
         let capabilities = &params["capabilities"];
         let workspace = &capabilities["workspace"];
         Ok(Self {
-            client: Client::new(capabilities),
+            client: Client::new(params),
             events,
             outgoing,
             responders: pool("responder", RESPONDERS)?,
@@ -427,7 +433,12 @@ impl Server {
     fn request(&mut self, request: Request) {
         let id = request.id;
         if self.shut_down {
-            let error = error(ErrorCode::InvalidRequest, "shutdown の後の要求");
+            let message = localized!(
+                self.client.locale,
+                "The server is shutting down",
+                "shutdown の後の要求"
+            );
+            let error = error(ErrorCode::InvalidRequest, &message);
             return self.respond(id, Err(error));
         }
         let asked = match request.method.as_str() {
@@ -463,7 +474,9 @@ impl Server {
                 if item["label"].is_string() {
                     self.start(id, Kind::Resolve(item), PathBuf::new(), Position::default());
                 } else {
-                    let error = error(ErrorCode::InvalidParams, "label がない");
+                    let message =
+                        localized!(self.client.locale, "`label` is missing", "label がない");
+                    let error = error(ErrorCode::InvalidParams, &message);
                     self.respond(id, Err(error));
                 }
                 return;
@@ -551,7 +564,11 @@ impl Server {
             }
             Initialize::METHOD => Err(error(
                 ErrorCode::InvalidRequest,
-                "initialize は 1 度だけ送れる",
+                &localized!(
+                    self.client.locale,
+                    "`initialize` can be sent only once",
+                    "initialize は 1 度だけ送れる"
+                ),
             )),
             Shutdown::METHOD => {
                 self.shut_down = true;
@@ -559,7 +576,11 @@ impl Server {
             }
             method => Err(error(
                 ErrorCode::MethodNotFound,
-                &format!("扱わない要求: {method}"),
+                &localized!(
+                    self.client.locale,
+                    "Unsupported request: {method}",
+                    "扱わない要求: {method}"
+                ),
             )),
         };
         match asked {
@@ -615,7 +636,9 @@ impl Server {
                 &self.responders
             };
             pool.spawn(move || {
-                let answer = guarded(|| query.answer(&snapshot, client, &cancelled));
+                let answer = guarded(client.locale, || {
+                    query.answer(&snapshot, client, &cancelled)
+                });
                 // 写しを先に手放し、メインループが索引を複製せずに書き換えられるようにする。
                 drop(snapshot);
                 if let Some(answer) = answer.transpose() {
@@ -671,7 +694,7 @@ impl Server {
     fn notified(&mut self, sent: Notification) {
         let method = sent.method.clone();
         if let Err(error) = self.notification(sent) {
-            eprintln!("{method} を読めない: {error}");
+            eprintln!("cannot read {method}: {error}");
         }
     }
 
@@ -692,7 +715,8 @@ impl Server {
                     NumberOrString::Number(id) => id.into(),
                     NumberOrString::String(id) => id.into(),
                 };
-                self.abandon(ErrorCode::RequestCanceled, "取り消された", |request| {
+                let message = localized!(self.client.locale, "Cancelled", "取り消された");
+                self.abandon(ErrorCode::RequestCanceled, &message, |request| {
                     request.id == id
                 });
             }
@@ -784,17 +808,14 @@ impl Server {
     /// 見せるものは、前の内容の行と列で範囲を尋ねているので、作り直さない。
     fn content_changed(&mut self, path: &Path) {
         self.revision += 1;
-        self.abandon(
-            ErrorCode::ContentModified,
-            "内容が変わった",
-            |request| {
-                request.query.path == path
-                    && !matches!(
-                        request.query.kind,
-                        Kind::Diagnostics | Kind::Outline | Kind::Tokens(None)
-                    )
-            },
-        );
+        let message = localized!(self.client.locale, "Content modified", "内容が変わった");
+        self.abandon(ErrorCode::ContentModified, &message, |request| {
+            request.query.path == path
+                && !matches!(
+                    request.query.kind,
+                    Kind::Diagnostics | Kind::Outline | Kind::Tokens(None)
+                )
+        });
     }
 
     // ディスクの内容。
@@ -1023,7 +1044,11 @@ impl Server {
         }
         self.reporting = Reporting::Begun;
         self.report(WorkDoneProgress::Begin(WorkDoneProgressBegin {
-            title: "Indexing workspace".into(),
+            title: localized!(
+                self.client.locale,
+                "Indexing workspace",
+                "ワークスペースの索引を作成中"
+            ),
             percentage: Some(0),
             ..WorkDoneProgressBegin::default()
         }));
@@ -1086,9 +1111,15 @@ fn characters(characters: &[&str]) -> Vec<String> {
 }
 
 /// `work` が落ちても、サーバーを続ける。落ちた場所は標準エラーに出る。
-fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, ResponseError> {
-    catch_unwind(AssertUnwindSafe(work))
-        .map_err(|_| error(ErrorCode::InternalError, "答えを作る途中で落ちた"))
+fn guarded<T>(locale: Locale, work: impl FnOnce() -> T) -> Result<T, ResponseError> {
+    catch_unwind(AssertUnwindSafe(work)).map_err(|_| {
+        let message = localized!(
+            locale,
+            "The server crashed while preparing the answer",
+            "答えを作る途中で落ちた"
+        );
+        error(ErrorCode::InternalError, &message)
+    })
 }
 
 #[cfg(test)]
@@ -1102,7 +1133,7 @@ mod tests {
         for panics in [true, false] {
             let sender = sender.clone();
             pool.spawn(move || {
-                let result = guarded(|| {
+                let result = guarded(Locale::default(), || {
                     assert!(!panics, "わざと落とす");
                     1
                 });

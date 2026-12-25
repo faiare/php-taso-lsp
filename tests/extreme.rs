@@ -14,6 +14,7 @@ use php_taso_lsp::formatting::{Options, Style, format};
 use php_taso_lsp::hints::hints;
 use php_taso_lsp::index::Index;
 use php_taso_lsp::infer::{Observer, Symbol, analyze};
+use php_taso_lsp::locale::Locale;
 use php_taso_lsp::parse::{Syntax, TextRange, parse};
 use php_taso_lsp::project::summarize_source;
 use php_taso_lsp::references::{Project, find};
@@ -377,7 +378,8 @@ fn extreme_declarations_are_implemented_or_left() {
             let at = TextRange::at(12, 0);
             let found = actions::find(&index, path, &source, at, &read, &|_| true, false);
             if number == 0 {
-                assert!(found[0].title.contains("999"), "{}", found[0].title);
+                let title = found[0].title.text(Locale::default());
+                assert!(title.contains("999"), "{title}");
             }
         }
     });

@@ -2,7 +2,7 @@
 
 use mago_syntax::cst::{Expression, Identifier, Node, Program, Statement, Use, UseItems};
 
-use super::{Action, Kind, touches};
+use super::{Action, Kind, Title, touches};
 use crate::completion::importable;
 use crate::diagnostics::unused_imports;
 use crate::framework::Framework;
@@ -67,7 +67,7 @@ pub(super) fn missing(
         let actions = candidates.filter_map(|full| {
             // 別の名前でしか取り込めなければ、書かれた名前は直らない。
             let (alias, edit) = header.refer(source, kind, full);
-            let title = format!("`{}` を追加", statement(kind, full, &alias));
+            let title = Title::Import(statement(kind, full, &alias));
             alias.eq_ignore_ascii_case(short).then_some(Action {
                 kind: Kind::Import,
                 title,
@@ -178,7 +178,7 @@ pub(super) fn unused(
                 let written = statement(import.kind, &import.name, &import.alias);
                 found.push(Action {
                     kind: Kind::RemoveImport,
-                    title: format!("使っていない `{written}` を削除"),
+                    title: Title::RemoveImport(written),
                     edits: removed(source, &uses, &[reported]),
                     fixes: vec![reported],
                     is_only: true,
@@ -190,7 +190,7 @@ pub(super) fn unused(
     if !gone.is_empty() && (everywhere || has_others) {
         found.push(Action {
             kind: Kind::OrganizeImports,
-            title: "使っていない `use` をすべて削除".into(),
+            title: Title::RemoveUnusedImports,
             edits: removed(source, &uses, &gone),
             fixes: gone,
             is_only: false,

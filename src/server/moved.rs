@@ -11,9 +11,10 @@ use lsp_types::{
 use serde_json::json;
 
 use super::query::{Answer, Client, Snapshot};
-use super::search::failed;
+use super::search::{failed, unreadable};
 use super::uri;
 use super::writer::{Writer, some};
+use crate::locale::{Locale, localized};
 use crate::references::Stopped;
 use crate::rename::{Moved, moved};
 
@@ -57,13 +58,13 @@ pub fn will_rename(
     let result = match moved(&snapshot.project(read, cancelled), moves) {
         Ok(result) => result,
         Err(Stopped::Cancelled) => return None,
-        Err(stopped) => return Some(Err(failed(&stopped.to_string()))),
+        Err(stopped) => return Some(Err(failed(&stopped.text(client.locale)))),
     };
     let mut writer = Writer::new(snapshot, client);
-    let notice = notice(&result, &mut writer);
+    let notice = notice(&result, &mut writer, client.locale);
     let edits = result.edits.iter().map(|(place, text)| (place, &**text));
     let Some(edit) = writer.workspace_edit(edits, &[]) else {
-        return Some(Err(failed("変えるファイルを読めない")));
+        return Some(Err(failed(&unreadable(client.locale))));
     };
     Some(Ok(Answer {
         value: json!(edit),
@@ -72,13 +73,18 @@ pub fn will_rename(
 }
 
 /// 変えなかったものがあれば、利用者に見せる文。
-fn notice(result: &Moved, writer: &mut Writer) -> Option<String> {
+fn notice(result: &Moved, writer: &mut Writer, locale: Locale) -> Option<String> {
     let mut lines = Vec::new();
     if !result.kept.is_empty() {
         let kept = result.kept.iter();
-        let kept = kept.map(|(path, reason)| format!("{}（{reason}）", writer.relative(path)));
-        let kept = some(kept.collect(), "個");
-        lines.push(format!(
+        let kept = kept.map(|(path, reason)| {
+            let (path, reason) = (writer.relative(path), reason.text(locale));
+            localized!(locale, "{path} ({reason})", "{path}（{reason}）")
+        });
+        let kept = some(kept.collect(), locale);
+        lines.push(localized!(
+            locale,
+            "Class names and references were not updated for some files: {kept}",
             "クラスの名前と参照を変えていないファイルがあります: {kept}"
         ));
     }

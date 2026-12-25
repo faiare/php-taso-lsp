@@ -6,7 +6,6 @@
 //! 一緒に移すファイルの名前の変更をすべて決めてから、参照を 1 度に書き換える。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt;
 use std::path::{Path, PathBuf};
 
 use mago_syntax::cst::{Program, Statement};
@@ -21,6 +20,7 @@ use super::{located, name};
 use crate::composer::{Autoload, Named};
 use crate::index::Index;
 use crate::infer::Symbol;
+use crate::locale::{Locale, localized};
 use crate::names::ImportKind;
 use crate::parse::TextRange;
 use crate::references::{Location, Project, Stopped, Target, constant_name, short};
@@ -60,17 +60,45 @@ pub enum Kept {
     NotUtf8,
 }
 
-impl fmt::Display for Kept {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Kept {
+    /// 利用者に見せる文。
+    #[must_use]
+    pub fn text(&self, locale: Locale) -> String {
         match self {
-            Self::NotIndexed => f.write_str("移す前のファイルが索引にない"),
-            Self::Outside => f.write_str("プロジェクトの外のファイル"),
-            Self::NotAutoloaded => f.write_str("移した先が composer.json の psr-4 にない"),
-            Self::Mismatched => f.write_str("ファイルのパスとクラスの名前が合っていない"),
-            Self::InvalidName(name) => write!(f, "{name} は、クラスの名前として使えない"),
-            Self::Conflict(name) => write!(f, "{name} は、すでに使われている"),
-            Self::NoPlace => f.write_str("名前空間を書ける場所がない"),
-            Self::NotUtf8 => f.write_str("UTF-8 でない"),
+            Self::NotIndexed => localized!(
+                locale,
+                "the original file is not indexed",
+                "移す前のファイルが索引にない"
+            ),
+            Self::Outside => {
+                localized!(locale, "outside the project", "プロジェクトの外のファイル")
+            }
+            Self::NotAutoloaded => localized!(
+                locale,
+                "the destination is not covered by psr-4 in composer.json",
+                "移した先が composer.json の psr-4 にない"
+            ),
+            Self::Mismatched => localized!(
+                locale,
+                "the file path does not match the class name",
+                "ファイルのパスとクラスの名前が合っていない"
+            ),
+            Self::InvalidName(name) => localized!(
+                locale,
+                "{name} is not a valid class name",
+                "{name} は、クラスの名前として使えない"
+            ),
+            Self::Conflict(name) => localized!(
+                locale,
+                "{name} already exists",
+                "{name} は、すでに使われている"
+            ),
+            Self::NoPlace => localized!(
+                locale,
+                "there is no place for a namespace declaration",
+                "名前空間を書ける場所がない"
+            ),
+            Self::NotUtf8 => localized!(locale, "not UTF-8", "UTF-8 でない"),
         }
     }
 }

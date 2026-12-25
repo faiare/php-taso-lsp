@@ -10,6 +10,7 @@ use std::time::Instant;
 use std::{env, fs, io};
 
 use php_taso_lsp::folders::Folders;
+use php_taso_lsp::locale::Locale;
 use php_taso_lsp::project::index_directory;
 use php_taso_lsp::references::Project;
 use php_taso_lsp::rename::moved;
@@ -57,7 +58,11 @@ fn main() -> io::Result<()> {
         taken.as_secs_f64() * 1e3
     );
     for (path, kept) in &result.kept {
-        println!("変えない: {}: {kept}", path.display());
+        println!(
+            "変えない: {}: {}",
+            path.display(),
+            kept.text(Locale::Japanese)
+        );
     }
     for place in result.maybe.iter().chain(&result.remaining) {
         let source = fs::read(&place.path)?;

@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use mago_allocator::LocalArena;
-use php_taso_lsp::actions::{Action, Kind, find};
+use php_taso_lsp::actions::{Action, Kind, Title, find};
 use php_taso_lsp::index::{Index, summarize};
+use php_taso_lsp::locale::Locale;
 use php_taso_lsp::parse::{Syntax, TextRange, parse};
 use php_taso_lsp::stubs;
 
@@ -64,7 +65,10 @@ fn apply(source: &str, action: &Action) -> String {
 #[track_caller]
 fn titles(files: &[(&str, &str)], expected: &[&str]) {
     let (found, _) = ask(files, false);
-    let found: Vec<&str> = found.iter().map(|action| &*action.title).collect();
+    let found = found
+        .iter()
+        .map(|action| action.title.text(Locale::Japanese));
+    let found: Vec<String> = found.collect();
     assert_eq!(found, expected);
 }
 
@@ -102,6 +106,41 @@ namespace Lib { class Post {} interface Shape {} trait Helps {} abstract class B
     function slug() {} const LIMIT = 1; class Oops extends \\Exception {} }
 namespace App\\Models { class Post {} }
 ";
+
+#[test]
+fn titles_are_written_in_both_languages() {
+    let statement = || "use A\\B".to_owned();
+    for (title, english, japanese) in [
+        (
+            Title::Import(statement()),
+            "Add `use A\\B`",
+            "`use A\\B` を追加",
+        ),
+        (
+            Title::RemoveImport(statement()),
+            "Remove unused `use A\\B`",
+            "使っていない `use A\\B` を削除",
+        ),
+        (
+            Title::RemoveUnusedImports,
+            "Remove all unused `use` statements",
+            "使っていない `use` をすべて削除",
+        ),
+        (
+            Title::ImplementMethod("area".into()),
+            "Implement method `area`",
+            "未実装のメソッド `area` を追加",
+        ),
+        (
+            Title::ImplementMethods(2),
+            "Implement 2 missing methods",
+            "未実装のメソッドを追加（2 個）",
+        ),
+    ] {
+        assert_eq!(title.text(Locale::English), english);
+        assert_eq!(title.text(Locale::Japanese), japanese);
+    }
+}
 
 #[test]
 fn missing_names_are_imported_one_by_one() {

@@ -390,7 +390,8 @@ fn every_notification_is_read() {
     let found = client.definition(&path, (2, 5));
     assert_eq!(found[0]["targetRange"]["start"]["line"], 1);
     let errors = client.finish();
-    assert!(!errors.contains("読めない"), "{errors}");
+    assert!(!errors.contains("cannot read"), "{errors}");
+    assert!(!errors.contains("unreadable"), "{errors}");
 }
 
 /// 仕様の「Server lifecycle」。

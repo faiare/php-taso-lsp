@@ -13,6 +13,7 @@ use std::{env, fs, io, thread};
 use mago_allocator::LocalArena;
 use php_taso_lsp::diagnostics::diagnose;
 use php_taso_lsp::infer::{Observer, analyze};
+use php_taso_lsp::locale::Locale;
 use php_taso_lsp::parse::parse;
 use php_taso_lsp::project::{index_directory, php_files};
 
@@ -55,14 +56,14 @@ fn run() -> io::Result<()> {
             slowest = (took, relative.display().to_string());
         }
         for diagnostic in found {
-            *counts.entry(diagnostic.kind).or_insert(0) += 1;
+            *counts.entry(diagnostic.message.kind()).or_insert(0) += 1;
             let before = &source[..diagnostic.range.start as usize];
             let line = before.iter().filter(|byte| **byte == b'\n').count() + 1;
             println!(
                 "{:?}\t{}:{line}\t{}",
-                diagnostic.kind,
+                diagnostic.message.kind(),
                 relative.display(),
-                diagnostic.message
+                diagnostic.message.text(Locale::Japanese)
             );
         }
         arena.reset();

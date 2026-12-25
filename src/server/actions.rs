@@ -129,7 +129,7 @@ pub fn answer(
         let edits = edits.iter().map(|(place, text)| (place, *text));
         let edit = writer.workspace_edit(edits, &[])?;
         let mut written = json!(CodeAction {
-            title: action.title.clone(),
+            title: action.title.text(client.locale),
             kind: Some(described(action.kind).0),
             edit: Some(edit),
             is_preferred: (client.prefers_actions && action.is_only).then_some(true),

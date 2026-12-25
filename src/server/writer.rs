@@ -10,6 +10,7 @@ use lsp_types::{
 
 use super::query::{Client, Snapshot};
 use super::uri;
+use crate::locale::{Locale, localized};
 use crate::references::Location;
 
 /// 変えなかったもののうち、場所まで知らせる数。
@@ -58,10 +59,11 @@ impl<'a> Writer<'a> {
     /// 指すものが分からないので変えなかった、`maybe` を知らせる文。
     pub fn left(&mut self, maybe: &[Location]) -> Option<String> {
         (!maybe.is_empty()).then(|| {
-            format!(
-                "同じ名前で、指すものが分からない {} か所は変えていません: {}",
-                maybe.len(),
-                self.lines(maybe)
+            let (count, lines) = (maybe.len(), self.lines(maybe));
+            localized!(
+                self.client.locale,
+                "Not renamed because it is unclear what they refer to ({count}): {lines}",
+                "同じ名前で、指すものが分からない {count} か所は変えていません: {lines}"
             )
         })
     }
@@ -69,10 +71,11 @@ impl<'a> Writer<'a> {
     /// 索引に入らないファイルとコメントに残る、前の名前を知らせる文。
     pub fn remaining(&mut self, places: &[Location]) -> Option<String> {
         (!places.is_empty()).then(|| {
-            format!(
-                "コメントや PHP 以外のファイルに残る前の名前 {} か所は変えていません: {}",
-                places.len(),
-                self.lines(places)
+            let (count, lines) = (places.len(), self.lines(places));
+            localized!(
+                self.client.locale,
+                "The old name remains in comments or non-PHP files ({count}): {lines}",
+                "コメントや PHP 以外のファイルに残る前の名前 {count} か所は変えていません: {lines}"
             )
         })
     }
@@ -88,7 +91,7 @@ impl<'a> Writer<'a> {
             });
         }
         lines.dedup();
-        some(lines, "行")
+        some(lines, self.client.locale)
     }
 
     /// `edits` は、置き換える範囲と新しい内容で、ファイルの順。`files` は、続けて行うファイルの名前の変更。
@@ -143,12 +146,16 @@ impl<'a> Writer<'a> {
 }
 
 /// 初めの [`SHOWN`] 個と、残りの数。
-pub fn some(mut places: Vec<String>, unit: &str) -> String {
+pub fn some(mut places: Vec<String>, locale: Locale) -> String {
     let rest = places.len().saturating_sub(SHOWN);
     places.truncate(SHOWN);
-    let mut shown = places.join("、");
-    if rest > 0 {
-        shown += &format!("、ほか {rest} {unit}");
+    let shown = places.join(&localized!(locale, ", ", "、"));
+    if rest == 0 {
+        return shown;
     }
-    shown
+    localized!(
+        locale,
+        "{shown}, and {rest} more",
+        "{shown}、ほか {rest} 件"
+    )
 }

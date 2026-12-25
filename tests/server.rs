@@ -945,7 +945,7 @@ fn indexing_is_reported_only_when_it_can_be_shown() {
             continue;
         }
         assert_eq!(reports[0]["kind"], "begin");
-        assert_eq!(reports[0]["title"], "Indexing workspace");
+        assert_eq!(reports[0]["title"], "ワークスペースの索引を作成中");
         assert_eq!(reports.last().unwrap()["kind"], "end");
         let middle = &reports[1..reports.len() - 1];
         assert!(!middle.is_empty());
@@ -1581,7 +1581,7 @@ fn renaming_tells_what_is_left() {
     assert_eq!(
         client.shown(),
         [
-            "同じ名前で、指すものが分からない 7 か所は変えていません: a.php:3、a.php:4、a.php:5、a.php:6、a.php:7、ほか 2 行\n\
+            "同じ名前で、指すものが分からない 7 か所は変えていません: a.php:3、a.php:4、a.php:5、a.php:6、a.php:7、ほか 2 件\n\
           Lost が見つからないので、上書きの関係を確かめられませんでした"
         ]
     );
@@ -1594,6 +1594,72 @@ fn renaming_tells_what_is_left() {
         assert_eq!(edits[0]["range"]["start"]["character"], 41);
     }
     assert_eq!(client.shown(), [""; 0]);
+}
+
+/// 相手の `locale` で文の言語が決まる。扱わない言語と、伝えられないときは英語。
+#[test]
+fn messages_follow_the_locale() {
+    let uses = "$x->run();\n".repeat(7);
+    let text =
+        format!("<?php\nclass A extends Lost {{ function run() {{}} }}\nstrlen('');\n{uses}");
+    let root = project("locale", &[("a.php", &text), ("b.php", "<?php\nf(1;\n")]);
+    let path = root.join("a.php");
+    let capabilities = json!({"window": {"workDoneProgress": true}});
+    let english = [
+        "Indexing workspace",
+        "Expected `)`",
+        "Not renamed because it is unclear what they refer to (7): \
+         a.php:4, a.php:5, a.php:6, a.php:7, a.php:8, and 2 more\n\
+         Overrides could not be checked because these were not found: Lost",
+        "Cannot rename because strlen, which is outside the project, would also change \
+         (a built-in PHP declaration)",
+        "Class names and references were not updated for some files: \
+         gone.php (the original file is not indexed)",
+        "Unsupported request: a/b",
+    ];
+    let japanese = [
+        "ワークスペースの索引を作成中",
+        "`)` がありません",
+        "同じ名前で、指すものが分からない 7 か所は変えていません: \
+         a.php:4、a.php:5、a.php:6、a.php:7、a.php:8、ほか 2 件\n\
+         Lost が見つからないので、上書きの関係を確かめられませんでした",
+        "プロジェクトの外の strlen も変えることになるので変えられない（PHP の標準の宣言）",
+        "クラスの名前と参照を変えていないファイルがあります: \
+         gone.php（移す前のファイルが索引にない）",
+        "扱わない要求: a/b",
+    ];
+    for (locale, expected) in [
+        (None, english),
+        (Some("fr-FR"), english),
+        (Some("en-US"), english),
+        (Some("ja"), japanese),
+        (Some("ja-JP"), japanese),
+    ] {
+        let mut client = Client::start();
+        client.initialize_in(locale, &root, &capabilities);
+        let asked = client.receive();
+        assert_eq!(asked["method"], "window/workDoneProgress/create");
+        let reply = json!({"jsonrpc": "2.0", "id": asked["id"], "result": null});
+        client.write(&reply.to_string());
+        let report = client.request(
+            "textDocument/diagnostic",
+            &json!({"textDocument": {"uri": uri(&root.join("b.php"))}}),
+        );
+        assert_eq!(report["items"][0]["message"], expected[1]);
+        let progress = client.others.iter().find_map(|sent| {
+            let title = sent["params"]["value"]["title"].as_str();
+            title.map(str::to_owned)
+        });
+        assert_eq!(progress.as_deref(), Some(expected[0]));
+        client.shown();
+        client.rename(&path, place(&text, "run()"), "go");
+        assert_eq!(client.shown(), [expected[2]]);
+        assert_eq!(client.refusal(&path, place(&text, "strlen")), expected[3]);
+        client.will_rename(&[(&root.join("gone.php"), &root.join("new.php"))]);
+        assert_eq!(client.shown(), [expected[4]]);
+        let id = client.send("a/b", &json!({}));
+        assert_eq!(client.response(id)["error"]["message"], expected[5]);
+    }
 }
 
 #[test]

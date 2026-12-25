@@ -79,15 +79,27 @@ impl Client {
     }
 
     pub fn initialize(&mut self, root: &Path, capabilities: &Value) -> Value {
-        let result = self.request(
-            "initialize",
-            &json!({
-                "processId": null,
-                "rootUri": uri(root),
-                "workspaceFolders": [{"uri": uri(root), "name": "test"}],
-                "capabilities": capabilities,
-            }),
-        );
+        self.initialize_in(Some("ja"), root, capabilities)
+    }
+
+    /// 画面の言語 `locale` を伝えて、`initialize` を済ませる。
+    pub fn initialize_in(
+        &mut self,
+        locale: Option<&str>,
+        root: &Path,
+        capabilities: &Value,
+    ) -> Value {
+        let mut params = json!({
+            "processId": null,
+            "rootUri": uri(root),
+            "workspaceFolders": [{"uri": uri(root), "name": "test"}],
+            "capabilities": capabilities,
+        });
+        // 省けるが、`null` とは書けない。
+        if let Some(locale) = locale {
+            params["locale"] = json!(locale);
+        }
+        let result = self.request("initialize", &params);
         self.notify("initialized", &json!({}));
         result
     }

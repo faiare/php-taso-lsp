@@ -114,7 +114,10 @@ pub fn source_files_under(folders: &Folders, path: &Path) -> Vec<PathBuf> {
 
 fn source_files_of(folder: &Path) -> Vec<PathBuf> {
     source_files(folder).unwrap_or_else(|error| {
-        eprintln!("作業フォルダー {} を開けない: {error}", folder.display());
+        eprintln!(
+            "cannot open the workspace folder {}: {error}",
+            folder.display()
+        );
         Vec::new()
     })
 }

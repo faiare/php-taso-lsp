@@ -4,7 +4,7 @@ use mago_syntax::cst::Program;
 use mago_syntax::error::{Expected, ParseError, SyntaxError};
 use mago_syntax::token::TokenKind;
 
-use super::{Diagnostic, Kind};
+use super::{Diagnostic, Message};
 use crate::parse::TextRange;
 
 /// 最初の誤り。
@@ -22,42 +22,36 @@ pub(super) fn first_error(program: &Program) -> Option<Diagnostic> {
         ParseError::UnexpectedToken(expected, _, span) => match missing(expected) {
             Some(token) => (
                 before(program, span.start.offset),
-                format!("`{token}` がありません"),
+                Message::MissingToken(token),
             ),
             None => {
                 let range = TextRange::of(span);
                 let written = &program.source_text[range.start as usize..range.end as usize];
                 let written = String::from_utf8_lossy(written);
                 let line = written.lines().next().unwrap_or_default();
-                (range, format!("ここに `{line}` は書けません"))
+                (range, Message::UnexpectedToken(line.to_owned()))
             }
         },
         ParseError::UnexpectedEndOfFile(expected, _, position) => {
             let message = match missing(expected) {
-                Some(token) => format!("`{token}` がないまま、ファイルが終わっています"),
-                None => ENDED.into(),
+                Some(token) => Message::EndedBefore(token),
+                None => Message::Ended,
             };
             (before(program, position.offset), message)
         }
         ParseError::UnclosedLiteralString(_, span) => {
-            (TextRange::of(span), "文字列が閉じられていません".into())
+            (TextRange::of(span), Message::UnclosedString)
         }
         ParseError::SyntaxError(SyntaxError::UnexpectedEndOfFile(_, position)) => {
-            (before(program, position.offset), ENDED.into())
+            (before(program, position.offset), Message::Ended)
         }
         ParseError::SyntaxError(error) => (
             whole_character(program.source_text, TextRange::of(error)),
-            "ここにこの文字は書けません".into(),
+            Message::UnexpectedCharacter,
         ),
     };
-    Some(Diagnostic {
-        range,
-        kind: Kind::Syntax,
-        message,
-    })
+    Some(Diagnostic { range, message })
 }
-
-const ENDED: &str = "書きかけのまま、ファイルが終わっています";
 
 /// 書き忘れとみなせる記号。
 fn missing(expected: &Expected) -> Option<&'static str> {

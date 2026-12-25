@@ -196,7 +196,8 @@ cargo run --release --example analyze -- path/to/project
 
 ## Limitations
 
-- Messages, such as diagnostics and code action titles, are in Japanese.
+- Messages, such as diagnostics and code action titles, are in Japanese when the primary language of
+  the client's `locale` is `ja`, and in English otherwise. Logs on standard error are in English.
 - Only `\n` ends a line. The specification also allows a lone `\r`.
 - Files larger than 4 MB are not indexed. Files larger than 512 KB are not formatted.
 - Space around a directive can change slightly in the output, because PHP removes a line break that
