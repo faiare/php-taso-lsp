@@ -5,8 +5,10 @@
 
 pub(crate) mod facts;
 mod laravel;
+mod naming;
 pub(crate) mod passed;
 mod phpunit;
+pub(crate) mod schema;
 mod symfony;
 pub(crate) mod views;
 

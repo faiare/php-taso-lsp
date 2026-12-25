@@ -9,6 +9,7 @@ mod listing;
 mod members;
 mod narrow;
 mod passed;
+mod schema;
 mod templates;
 mod users;
 mod views;
@@ -32,6 +33,7 @@ pub(crate) use declare::{anonymous_class, defined, summarize_with};
 pub use hierarchy::Ancestors;
 pub use listing::{Listed, MemberKind};
 pub use members::{Accepted, Found};
+pub(crate) use schema::Columns;
 pub use templates::{Arguments, is_traversable};
 pub use words::{Words, is_word_byte};
 
@@ -328,6 +330,7 @@ pub struct Index {
     makers: passed::Makers,
     views: views::Views,
     users: users::Users,
+    schemas: schema::Schemas,
     constants: HashMap<Box<str>, Vec<Location>>,
     php: Arc<Php>,
 }
@@ -391,6 +394,7 @@ impl Index {
         self.makers.add(file, &summary);
         self.views.add(file, &summary);
         self.users.add(file, &summary);
+        self.schemas.add(file, &path, &summary);
         self.files[file] = Some((path, Arc::new(summary)));
     }
 
@@ -402,7 +406,7 @@ impl Index {
 
     /// 番号は、同じファイルが戻ったときのために残す。
     fn forget(&mut self, file: usize) {
-        let Some((_, summary)) = self.files[file].take() else {
+        let Some((path, summary)) = self.files[file].take() else {
             return;
         };
         for class in &summary.classes {
@@ -422,6 +426,7 @@ impl Index {
         self.makers.forget(file, &summary);
         self.views.forget(file, &summary);
         self.users.forget(file, &summary);
+        self.schemas.forget(file, &path, &summary);
     }
 
     #[must_use]

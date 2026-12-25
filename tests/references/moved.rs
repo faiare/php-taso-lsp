@@ -787,7 +787,20 @@ fn move_every_class(sample: &str) {
             if path.starts_with(root.join("bootstrap/cache")) {
                 continue;
             }
-            let source = fs::read_to_string(&path).unwrap();
+            let mut source = fs::read_to_string(&path).unwrap();
+            // 書かなければ、クラスの名前を変えると表も変わり、列が分からなくなる。
+            for (class, table) in [
+                ("Post", "posts"),
+                ("User", "users"),
+                ("Comment", "comments"),
+            ] {
+                if path.ends_with(format!("app/Models/{class}.php")) {
+                    let at = source.find("\n{\n").unwrap() + "\n{\n".len();
+                    source.insert_str(at, &format!("    protected $table = '{table}';\n"));
+                    let summary = summarize(parse(&LocalArena::new(), source.as_bytes()));
+                    index.set(path.clone(), summary);
+                }
+            }
             sources.insert(path, source);
         }
     }

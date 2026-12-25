@@ -3,6 +3,7 @@
 //! 仕組みは Laravel のソースのとおりにたどり、名前の対応はできるだけ、索引にあるソースから集めた
 //! [`super::facts`] を使う。
 
+mod columns;
 mod keys;
 mod resource;
 mod strings;
@@ -20,8 +21,9 @@ use mago_syntax::cst::{
 };
 
 use super::facts::{Cast, Casts, ClassFacts, FileFacts};
+use super::naming::snake;
 use super::{Method, Names, Property};
-use crate::index::{Class, ClassKind, Found, Function, Index, MemberKind, Visibility};
+use crate::index::{Class, ClassKind, Columns, Found, Function, Index, MemberKind, Visibility};
 use crate::infer::Symbol;
 use crate::names::{NameScope, string_content as content, text};
 use crate::parse::TextRange;
@@ -108,6 +110,8 @@ pub(super) struct Laravel<'a> {
     builders: RefCell<HashMap<String, Option<Arc<str>>>>,
     /// API リソースと、包むクラス。
     wrapped: RefCell<HashMap<String, Option<Arc<str>>>>,
+    /// モデルと、その表の列。
+    columns: RefCell<HashMap<String, Option<Arc<Columns>>>>,
 }
 
 impl<'a> Laravel<'a> {
@@ -122,6 +126,7 @@ impl<'a> Laravel<'a> {
             user: OnceCell::new(),
             builders: RefCell::default(),
             wrapped: RefCell::default(),
+            columns: RefCell::default(),
         })
     }
 
@@ -599,7 +604,7 @@ impl<'a> Laravel<'a> {
         Some(property)
     }
 
-    /// `Model::getAttribute` の探す順に、列でないものを探す。
+    /// `Model::getAttribute` の探す順に探す。
     fn magic(&self, class: &str, name: &str, object: &Type) -> Option<Property> {
         if self.kind(class) != Kind::Model {
             return None;
@@ -630,6 +635,12 @@ impl<'a> Laravel<'a> {
             return Some(Property {
                 symbol: None,
                 r#type: cast.map_or(Type::Missing, |cast| self.cast_type(cast)),
+            });
+        }
+        if let Some(kind) = self.column(class, name) {
+            return Some(Property {
+                symbol: None,
+                r#type: self.column_type(class, name, kind),
             });
         }
         let found = self.declared(class, name)?;
@@ -925,6 +936,9 @@ impl<'a> Laravel<'a> {
             let casts = facts.casts_method.iter().chain(&facts.casts);
             let entries = casts.flat_map(|casts| &casts.entries);
             names.extend(entries.map(|(name, _)| name.to_string()));
+        }
+        if let Some(columns) = self.columns(class) {
+            names.extend(columns.iter().map(|(name, _)| name.to_string()));
         }
         names
     }
@@ -1225,18 +1239,6 @@ fn lower_first(name: &str) -> String {
     let mut chars = name.chars();
     let first = chars.next().into_iter().flat_map(char::to_lowercase);
     first.chain(chars.as_str().chars()).collect()
-}
-
-/// `Str::snake` と同じ形。
-fn snake(name: &str) -> String {
-    let mut snake = String::new();
-    for char in name.chars() {
-        if char.is_uppercase() && !snake.is_empty() {
-            snake.push('_');
-        }
-        snake.extend(char.to_lowercase());
-    }
-    snake
 }
 
 /// Blade の `directive` のブロックの中だけで使える変数。

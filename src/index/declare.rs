@@ -23,7 +23,7 @@ use super::{
 use crate::compact::{Compact, Strings};
 use crate::docblock::{Name, Tag, TagKind, TypeSyntax, tags};
 use crate::documented::{DocScope, LocalNames};
-use crate::framework::{facts, passed, views};
+use crate::framework::{facts, passed, schema, views};
 use crate::hint::{hint_type, parameter_type, with_default};
 use crate::names::{NameScope, text, variable_name, written};
 use crate::parse::{Syntax, TextRange};
@@ -196,6 +196,11 @@ impl<'a> Collector<'a> {
             Statement::Return(r#return) => {
                 let facts = r#return.value.map(|value| facts::of_returned(value, names));
                 self.summary.framework = facts.flatten();
+                // `return new class extends Migration { ... };`
+                if let Some(Expression::AnonymousClass(class)) = r#return.value {
+                    let parents = class.extends.iter().flat_map(|e| e.types.iter());
+                    self.migration(&resolve(parents, names), class.members.as_slice(), names);
+                }
                 return;
             }
             Statement::Function(function) => {
@@ -263,8 +268,15 @@ impl<'a> Collector<'a> {
         };
         class.deprecated = is_deprecated(docblock.as_ref(), marks, names);
         let members = members.as_slice();
+        self.migration(&class.parents, members, names);
         class.framework = facts::of_class(&class.name, &class.parents, attributes, members, names);
         self.summary.classes.push(class);
+    }
+
+    fn migration(&mut self, parents: &[Arc<str>], members: &[ClassLikeMember], names: &NameScope) {
+        if let Some(operations) = schema::of_migration(parents, members, names) {
+            self.summary.framework.get_or_insert_default().migration = Some(operations);
+        }
     }
 
     fn conditional(&mut self, body: &IfBody, names: &mut Arc<NameScope>) {

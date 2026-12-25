@@ -167,6 +167,7 @@ app/Services/PostReport.php:30 $comments type: Illuminate\Database\Eloquent\Coll
 app/Services/PostReport.php:31 $post type: App\Models\Post
 app/Services/PostReport.php:32 comments def: App\Models\Post::comments
 app/Services/PostReport.php:34 count def: Illuminate\Support\Collection::count
+app/Services/PostReport.php:38 $counts type: array<string, int>
 app/Services/PostReport.php:43 Comment def: App\Models\Comment
 app/Services/PostReport.php:48 $post def: @post
 app/Services/PostReport.php:49 comments def: App\Models\Post::comments
