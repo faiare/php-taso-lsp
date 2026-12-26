@@ -310,6 +310,24 @@ impl<'a> Framework<'a> {
         laravel.map_or_else(Vec::new, |laravel| laravel.offered(role, class))
     }
 
+    /// 文字列に書いた、モデル `class` の列 `name` を読んだものと、それを書いた `@property`。その名前の列が
+    /// なければ `None`。
+    ///
+    /// 列の名前なので、同じ名前の宣言されたプロパティは見ない。
+    pub(crate) fn written_column(
+        &self,
+        class: &str,
+        name: &str,
+    ) -> Option<(Property, Option<Symbol>)> {
+        let column = self.laravel.as_ref()?.written_column(class, name)?;
+        let documented = self.index.documented_property(class, name);
+        let documented = documented.map(|found| Symbol::Property {
+            class: found.owner.name.clone(),
+            name: found.member.name.clone(),
+        });
+        Some((column, documented))
+    }
+
     /// メンバーをほかの値に渡すクラス `class` の、渡す先のクラス。先が決まらなければ `Some(None)`。
     pub(crate) fn wrapped(&self, class: &str) -> Option<Option<Arc<str>>> {
         self.laravel.as_ref()?.wrapped(class)

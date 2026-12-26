@@ -51,7 +51,8 @@ Framework rules are active when the framework is among the indexed files.
 - **Eloquent columns**: the columns of a model are read from the application's schema dump
   (`php artisan schema:dump` for MySQL, MariaDB, PostgreSQL or SQLite) and its migrations, without
   connecting to a database. They are completed as properties and in strings such as `where('…')`,
-  `create(['…' => …])` and `with('author:…')`, together with the names of relations.
+  `create(['…' => …])` and `with('author:…')`, together with the names of relations. Hovers and
+  definitions work in both places; a column without an accessor or `@property` leads to its model.
 - **Blade**: templates are analyzed as PHP. Variables passed from `view()` calls and components
   keep their types.
 - **Symfony and Doctrine**: repositories and entities, property names in strings, event

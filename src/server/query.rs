@@ -414,7 +414,7 @@ impl Query {
         let symbol = if written == "$this" {
             pointed.r#type.class_name().cloned().map(Symbol::Class)
         } else {
-            // 列には宣言がないので、モデルを答える。
+            // 列には宣言がないので、アクセサーも `@property` もなければ、モデルを答える。
             let model = pointed.column.map(|(model, _)| Symbol::Class(model));
             pointed.symbol.or(pointed.documented).or(model)
         };

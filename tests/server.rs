@@ -3636,3 +3636,277 @@ class Item extends \\Illuminate\\Database\\Eloquent\\Model {
         "```php\nItem::$title: ?string\n```"
     );
 }
+
+/// ディスクにない試しのコードの `before` の後の名前の位置。
+fn after(text: &str, before: &str, name: &str) -> (usize, usize) {
+    let (line, column) = place(text, &format!("{before}{name}"));
+    (line, column + before.len())
+}
+
+#[test]
+fn columns_in_strings_are_answered_like_properties() {
+    let root = laravel();
+    let text = "<?php
+use App\\Models\\Post;
+use App\\Models\\User;
+$post = new Post;
+$post->title;
+$post->status;
+$user = new User;
+$user->name;
+Post::query()->where('title', 'a');
+Post::query()->orderBy('slug');
+Post::create(['body' => 'a']);
+Post::query()->where([['user_id', '=', 'a']]);
+Post::with('author:id,name');
+Post::query()->where('posts.title', 'a');
+";
+    let tried = root.join("app/Tried.php");
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open(&tried, text);
+    let post = root.join("app/Models/Post.php");
+    let model = fs::read_to_string(&post).unwrap();
+    client.did_open(&post, &model);
+
+    let post_class = (post.clone(), "Post extends Model implements Publishable");
+    let user_class = (
+        root.join("app/Models/User.php"),
+        "User extends Authenticatable",
+    );
+    let title = client.hover(&tried, after(text, "$post->", "title"));
+    assert_eq!(title, "App\\Models\\Post::$title: ?string");
+    let status = client.hover(&tried, after(text, "$post->", "status"));
+    let name = client.hover(&tried, after(text, "$user->", "name"));
+    assert_eq!(name, "App\\Models\\User::$name: ?string");
+    for (path, source, before, column, hover, (file, declaration)) in [
+        (&tried, text, "where('", "title", &*title, &post_class),
+        (
+            &tried,
+            text,
+            "orderBy('",
+            "slug",
+            "App\\Models\\Post::$slug: ?string",
+            &post_class,
+        ),
+        (
+            &tried,
+            text,
+            "create(['",
+            "body",
+            "App\\Models\\Post::$body: ?string",
+            &post_class,
+        ),
+        (
+            &tried,
+            text,
+            "where([['",
+            "user_id",
+            "App\\Models\\Post::$user_id: ?int",
+            &post_class,
+        ),
+        (&tried, text, "with('author:id,", "name", &name, &user_class),
+        (&tried, text, "where('posts.", "title", &title, &post_class),
+        (
+            &post,
+            &model,
+            "$fillable = ['",
+            "title",
+            &title,
+            &post_class,
+        ),
+        (&post, &model, "return ['", "status", &status, &post_class),
+    ] {
+        let at = after(source, before, column);
+        assert_eq!(client.hover(path, at), hover, "{before}{column}");
+        assert_eq!(
+            pointed_texts(&client.definition(path, at)),
+            [(file.clone(), (*declaration).to_owned())],
+            "{before}{column}"
+        );
+    }
+
+    // 表の名前を書いた文字列は、列の部分だけを指す。
+    let (line, column) = after(text, "where('posts.", "title");
+    let hover = client.request("textDocument/hover", &at(&tried, line, column));
+    assert_eq!(
+        hover["range"],
+        json!({
+            "start": {"line": line, "character": column},
+            "end": {"line": line, "character": column + "title".len()},
+        })
+    );
+}
+
+/// 本物の `posts` に列を足すマイグレーションと、そのモデルを、ディスクに置かずに開く。
+fn open_tried_model(client: &mut Client, root: &Path) -> (PathBuf, &'static str) {
+    let migration = "<?php
+use Illuminate\\Database\\Migrations\\Migration;
+use Illuminate\\Database\\Schema\\Blueprint;
+use Illuminate\\Support\\Facades\\Schema;
+return new class extends Migration {
+    public function up(): void {
+        Schema::table('posts', function (Blueprint $table) {
+            $table->decimal('price');
+            $table->string('hidden');
+            $table->string('timestamps');
+        });
+    }
+};
+";
+    let model = "<?php
+namespace App\\Models;
+/**
+ * @property int $title 説明
+ */
+class Tried extends \\Illuminate\\Database\\Eloquent\\Model {
+    protected $table = 'posts';
+    protected $hidden = ['body'];
+    public function getSlugAttribute(): string { return ''; }
+    protected function casts(): array { return ['status' => 'integer']; }
+}
+";
+    client.did_open(
+        &root.join("database/migrations/2026_02_01_000000_tried.php"),
+        migration,
+    );
+    let path = root.join("app/Models/Tried.php");
+    client.did_open(&path, model);
+    (path, model)
+}
+
+#[test]
+fn columns_in_strings_follow_accessors_docblocks_and_hidden_declarations() {
+    let root = laravel();
+    let mut client = Client::open(&root, &json!({}));
+    let (model_path, model) = open_tried_model(&mut client, &root);
+    let text = "<?php
+use App\\Models\\Tried;
+$tried = new Tried;
+$tried->slug;
+$tried->title;
+$tried->price;
+Tried::query()->where('slug', 'a');
+Tried::query()->where('title', 'a');
+Tried::query()->where('price', 'a');
+Tried::query()->where('hidden', 'a');
+Tried::query()->where('timestamps', 'a');
+";
+    let path = root.join("app/Tried.php");
+    client.did_open(&path, text);
+
+    // アクセサー、`@property`、型の決まらない列は、`->` で読むのと同じ。
+    for column in ["slug", "title", "price"] {
+        let property = after(text, "$tried->", column);
+        let string = after(text, "where('", column);
+        let hover = client.hover(&path, property);
+        assert_eq!(client.hover(&path, string), hover, "{column}");
+        let defined = client.definition(&path, property);
+        assert_eq!(client.definition(&path, string), defined, "{column}");
+    }
+    let line = |needle: &str| place(model, needle).0 as u64;
+    let class = line("class Tried");
+    for (column, hover, declared) in [
+        (
+            "title",
+            "App\\Models\\Tried::$title: int\n\n説明",
+            line("@property"),
+        ),
+        ("price", "App\\Models\\Tried::$price", class),
+        // 同じ名前の宣言されたプロパティがあっても、列。
+        ("hidden", "App\\Models\\Tried::$hidden: ?string", class),
+        (
+            "timestamps",
+            "App\\Models\\Tried::$timestamps: ?string",
+            class,
+        ),
+    ] {
+        let at = after(text, "where('", column);
+        assert_eq!(client.hover(&path, at), hover, "{column}");
+        let defined = client.defined(&path, at);
+        assert_eq!(defined, [("Tried.php".to_owned(), declared)], "{column}");
+    }
+    let slug = after(text, "where('", "slug");
+    let hover = client.hover(&path, slug);
+    assert!(hover.contains("getSlugAttribute"), "{hover}");
+    let defined = client.defined(&path, slug);
+    assert_eq!(
+        defined,
+        [("Tried.php".to_owned(), line("getSlugAttribute"))]
+    );
+
+    // モデルの中の `$hidden` と `casts()` のキー。
+    for (before, column, hover) in [
+        ("$hidden = ['", "body", "App\\Models\\Tried::$body: ?string"),
+        ("return ['", "status", "App\\Models\\Tried::$status: ?int"),
+    ] {
+        let at = after(model, before, column);
+        assert_eq!(client.hover(&model_path, at), hover, "{column}");
+        let defined = client.defined(&model_path, at);
+        assert_eq!(defined, [("Tried.php".to_owned(), class)], "{column}");
+    }
+}
+
+#[test]
+fn strings_that_are_not_columns_have_no_answer() {
+    let root = laravel();
+    let text = "<?php
+use App\\Models\\Post;
+Post::query()->where('nothing', 'a');
+Post::query()->where('titl', 'a');
+Post::query()->where('author', 'a');
+Post::query()->where('users.title', 'a');
+Post::query()->where('posts.title', 'a');
+Post::query()->orderBy('');
+";
+    let path = root.join("app/Tried.php");
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open(&path, text);
+    for (before, name) in [
+        ("where('", "nothing"),
+        // 書きかけの名前。
+        ("where('", "titl'"),
+        // 関係の名前は、列ではない。
+        ("where('", "author"),
+        ("where('users.", "title"),
+        // 表の名前の部分。
+        ("where('", "posts."),
+        ("orderBy('", "'"),
+    ] {
+        let at = after(text, before, name);
+        assert_eq!(client.hover(&path, at), "", "{before}{name}");
+        assert_eq!(client.definition(&path, at), json!([]), "{before}{name}");
+    }
+}
+
+#[test]
+fn columns_in_strings_are_not_referenced_or_renamed() {
+    let root = laravel();
+    let mut client = Client::open(&root, &renames());
+    open_tried_model(&mut client, &root);
+    let text = "<?php
+use App\\Models\\Post;
+use App\\Models\\Tried;
+Post::query()->where('title', 'a');
+Post::query()->where('posts.body', 'a');
+Tried::query()->where('slug', 'a');
+Tried::query()->where('title', 'a');
+";
+    let path = root.join("app/Tried.php");
+    client.did_open(&path, text);
+    for (before, name) in [
+        ("Post::query()->where('", "title"),
+        ("where('posts.", "body"),
+        // アクセサーと `@property` のある列。
+        ("Tried::query()->where('", "slug"),
+        ("Tried::query()->where('", "title"),
+    ] {
+        let asked = after(text, before, name);
+        let found = client.references(&path, asked, true);
+        assert_eq!(found, [""; 0], "{before}");
+        let id = client.send("textDocument/prepareRename", &at(&path, asked.0, asked.1));
+        let prepared = client.response(id);
+        assert!(prepared["result"].is_null(), "{before}: {prepared}");
+        let renamed = client.rename(&path, asked, "renamed");
+        assert!(renamed["error"].is_object(), "{before}: {renamed}");
+    }
+}
