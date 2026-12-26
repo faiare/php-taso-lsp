@@ -11,6 +11,7 @@ mod folders;
 mod formatting;
 mod hints;
 mod implementation;
+mod input;
 mod moved;
 mod php_files;
 mod pointed;
@@ -22,8 +23,8 @@ mod tokens;
 mod uri;
 mod writer;
 
-use std::collections::{HashMap, HashSet};
-use std::io::{self, BufReader};
+use std::collections::{BTreeMap, HashSet};
+use std::io::{self, BufRead, BufReader};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -119,10 +120,10 @@ struct Reloaded {
 pub fn run() -> io::Result<ExitCode> {
     let (events, incoming) = channel();
     let (outgoing, messages) = channel::<Message>();
-    let input = events.clone();
+    let received = events.clone();
     thread::Builder::new()
         .name("reader".into())
-        .spawn(move || read(&input))?;
+        .spawn(move || read(&mut BufReader::new(io::stdin()), &received))?;
     let writer = thread::Builder::new()
         .name("writer".into())
         .spawn(move || {
@@ -143,21 +144,26 @@ pub fn run() -> io::Result<ExitCode> {
     Ok(code)
 }
 
-fn read(events: &Sender<Event>) {
-    let mut input = BufReader::new(io::stdin());
+/// 入力が閉じるまで読み、最後に必ず [`Event::Disconnected`] を送る。
+fn read(input: &mut impl BufRead, events: &Sender<Event>) {
+    // 途中で落ちても知らせないと、メインループが、もう来ない入力を待ち続ける。落ちた場所は標準エラーに出る。
+    catch_unwind(AssertUnwindSafe(|| read_messages(input, events))).ok();
+    events.send(Event::Disconnected).ok();
+}
+
+fn read_messages(input: &mut impl BufRead, events: &Sender<Event>) {
     loop {
-        let event = match Message::read(&mut input) {
-            Ok(Some(message)) => Event::Message(message),
+        match input::read(input) {
+            Ok(Some(message)) => {
+                if events.send(Event::Message(message)).is_err() {
+                    return;
+                }
+            }
             // 壊れたメッセージは飛ばす。番号も読めないので、応えようがない。
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                 eprintln!("skipped an unreadable message: {error}");
-                continue;
             }
-            Ok(None) | Err(_) => Event::Disconnected,
-        };
-        let ended = matches!(event, Event::Disconnected);
-        if events.send(event).is_err() || ended {
-            return;
+            Ok(None) | Err(_) => return,
         }
     }
 }
@@ -265,7 +271,8 @@ struct Server {
     /// `snapshot` が変わるたびに増やす。
     revision: u64,
 
-    requests: HashMap<u64, Pending>,
+    /// 届いた順の番号で引く。待っていた要求には、この順で取りかかる。
+    requests: BTreeMap<u64, Pending>,
     next_ticket: u64,
 
     /// ディスクから読む回。最初の索引作りが 1 回目。
@@ -304,7 +311,7 @@ impl Server {
                 ..Snapshot::default()
             },
             revision: 0,
-            requests: HashMap::new(),
+            requests: BTreeMap::new(),
             next_ticket: 0,
             received: 0,
             applied: 0,
@@ -680,7 +687,7 @@ impl Server {
     fn abandon(&mut self, code: ErrorCode, message: &str, matches: impl Fn(&Pending) -> bool) {
         let abandoned: Vec<Pending> = self
             .requests
-            .extract_if(|_, request| matches(request))
+            .extract_if(.., |_, request| matches(request))
             .map(|(_, request)| request)
             .collect();
         for request in abandoned {
@@ -1145,5 +1152,66 @@ mod tests {
             Err(ErrorCode::InternalError as i32)
         );
         assert_eq!(results.recv().unwrap(), Ok(1));
+    }
+
+    /// 読もうとすると落ちる入力。
+    struct Panicking;
+
+    impl io::Read for Panicking {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("わざと落とす");
+        }
+    }
+
+    impl BufRead for Panicking {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            panic!("わざと落とす");
+        }
+
+        fn consume(&mut self, _: usize) {}
+    }
+
+    #[test]
+    fn a_panic_while_reading_disconnects() {
+        let (events, incoming) = channel();
+        read(&mut Panicking, &events);
+        assert!(matches!(incoming.try_recv(), Ok(Event::Disconnected)));
+        assert!(incoming.try_recv().is_err());
+    }
+
+    #[test]
+    fn requests_waiting_for_the_index_are_answered_in_the_order_they_arrived() {
+        let (events, incoming) = channel();
+        let (outgoing, _messages) = channel();
+        let mut server = Server::new(&json!({"capabilities": {}}), events, outgoing).unwrap();
+        // 1 つのスレッドは、渡された順に答える。
+        server.responders = pool("test", 1).unwrap();
+        // 最初の索引を作っている途中にする。
+        server.received = 1;
+        server.reading = Some(1);
+        let count = 32;
+        for id in 0..count {
+            let request = Request::new(
+                RequestId::from(id),
+                DocumentSymbolRequest::METHOD.into(),
+                json!({"textDocument": {"uri": "file:///nowhere/a.php"}}),
+            );
+            server.handle(Event::Message(request.into()));
+        }
+        assert!(incoming.try_recv().is_err(), "索引ができる前に答えた");
+
+        server.handle(Event::Indexed(Box::default()));
+
+        let answered: Vec<u64> = (0..count)
+            .map(|_| match incoming.recv() {
+                Ok(Event::Answered { ticket, .. }) => ticket,
+                _ => panic!("答えでないものが届いた"),
+            })
+            .collect();
+        // 番号は、届いた順に 0 から付く。
+        assert_eq!(
+            answered,
+            (0..u64::try_from(count).unwrap()).collect::<Vec<_>>()
+        );
     }
 }
