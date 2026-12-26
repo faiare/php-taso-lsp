@@ -6,6 +6,8 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use mago_allocator::LocalArena;
 use php_taso_lsp::folders::Folders;
@@ -913,6 +915,159 @@ fn broken_input_does_not_stop_the_server() {
     }
     client.did_change(&path, &json!([{"text": "<?php\nclass A {}\nnew A;\n"}]));
     assert_eq!(client.defined(&path, (2, 4)), [("a.php".into(), 1)]);
+}
+
+#[test]
+fn lone_surrogates_in_documents_do_not_lose_edits() {
+    let root = project("surrogate", &[]);
+    let nests = json!({"textDocument": {
+        "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
+    }});
+    let mut client = Client::open(&root, &nests);
+    let path = root.join("a.php");
+    // 名前と、名前の始まりの行と列。
+    let outline = |client: &mut Client, path: &Path| -> Vec<(String, u64, u64)> {
+        let params = json!({"textDocument": {"uri": uri(path)}});
+        let symbols = client.request("textDocument/documentSymbol", &params);
+        symbols
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|symbol| {
+                let start = &symbol["selectionRange"]["start"];
+                (
+                    symbol["name"].as_str().unwrap().to_owned(),
+                    start["line"].as_u64().unwrap(),
+                    start["character"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let named = |name: &str, line, column| (name.to_owned(), line, column);
+    // 対のないサロゲートは serde_json で作れないので、本文を文字列で書く。`text` は JSON の中身。
+    let insert = |client: &mut Client, version: u32, line: u32, text: &str| {
+        client.write(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{}","version":{version}}},"contentChanges":[{{"range":{{"start":{{"line":{line},"character":0}},"end":{{"line":{line},"character":0}}}},"text":"{text}"}}]}}}}"#,
+            uri(&path)
+        ));
+    };
+    let rename = |client: &mut Client, line: u32, (start, end): (u32, u32), name: &str| {
+        let range = json!({
+            "start": {"line": line, "character": start},
+            "end": {"line": line, "character": end},
+        });
+        client.did_change(&path, &json!([{"range": range, "text": name}]));
+    };
+
+    client.did_open(&path, "<?php\nfunction first() {}\n");
+    assert_eq!(outline(&mut client, &path), [named("first", 1, 9)]);
+
+    insert(&mut client, 2, 1, r"// \ud800\n");
+    assert_eq!(outline(&mut client, &path), [named("first", 2, 9)]);
+
+    rename(&mut client, 2, (9, 14), "second");
+    assert_eq!(outline(&mut client, &path), [named("second", 2, 9)]);
+
+    // 同じ行の後ろにあるものの列は、サロゲートを 1 つ分と数える。
+    insert(&mut client, 4, 3, r"/* \ud800 */ function third() {}\n");
+    assert_eq!(
+        outline(&mut client, &path),
+        [named("second", 2, 9), named("third", 3, 17)]
+    );
+
+    rename(&mut client, 3, (17, 22), "fourth");
+    assert_eq!(
+        outline(&mut client, &path),
+        [named("second", 2, 9), named("fourth", 3, 17)]
+    );
+
+    // 開くときの本文にあっても、開ける。
+    let opened = root.join("b.php");
+    client.write(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"php","version":1,"text":"<?php\n/* \ud800 */ function first() {{}}\n"}}}}}}"#,
+        uri(&opened)
+    ));
+    assert_eq!(outline(&mut client, &opened), [named("first", 1, 17)]);
+}
+
+#[test]
+fn deleting_half_of_an_emoji_keeps_later_columns_aligned_with_the_editor() {
+    let root = project("half_emoji", &[]);
+    let nests = json!({"textDocument": {
+        "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
+    }});
+    let mut client = Client::open(&root, &nests);
+    let path = root.join("a.php");
+    // 名前と、名前の始まりの列。
+    let outline = |client: &mut Client| -> (String, u64) {
+        let params = json!({"textDocument": {"uri": uri(&path)}});
+        let symbols = client.request("textDocument/documentSymbol", &params);
+        let [symbol] = symbols.as_array().unwrap().as_slice() else {
+            panic!("{symbols}");
+        };
+        (
+            symbol["name"].as_str().unwrap().to_owned(),
+            symbol["selectionRange"]["start"]["character"]
+                .as_u64()
+                .unwrap(),
+        )
+    };
+    let replace = |client: &mut Client, (start, end): (u32, u32), text: &str| {
+        let range = json!({
+            "start": {"line": 1, "character": start},
+            "end": {"line": 1, "character": end},
+        });
+        client.did_change(&path, &json!([{"range": range, "text": text}]));
+    };
+
+    client.did_open(&path, "<?php\n/* 😀 */ function f() {}\n");
+    assert_eq!(outline(&mut client), ("f".to_owned(), 18));
+
+    // 絵文字は列 3〜5。後ろの片側だけを消す。
+    replace(&mut client, (4, 5), "");
+    assert_eq!(outline(&mut client), ("f".to_owned(), 17));
+
+    replace(&mut client, (17, 18), "second");
+    assert_eq!(outline(&mut client), ("second".to_owned(), 17));
+}
+
+#[test]
+fn a_huge_content_length_does_not_crash_the_server() {
+    let root = project("huge_length", &[]);
+    let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "processId": null, "rootUri": uri(&root), "capabilities": {},
+    }})
+    .to_string();
+    for length in ["18446744073709551615", "9999999999999999"] {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_php-taso-lsp"))
+            .env_remove("RUST_MIN_STACK")
+            .env("TMPDIR", env!("CARGO_TARGET_TMPDIR"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // `take` した入力は、書き終えると閉じる。
+        write!(
+            process.stdin.take().unwrap(),
+            "Content-Length: {}\r\n\r\n{initialize}Content-Length: {length}\r\n\r\n{{}}",
+            initialize.len()
+        )
+        .unwrap();
+        // 終わらなければ止め、終了コードがないので失敗する。
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while process.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        process.kill().ok();
+        let output = process.wait_with_output().unwrap();
+        let errors = String::from_utf8_lossy(&output.stderr);
+        // `shutdown` していないので 1。
+        assert_eq!(output.status.code(), Some(1), "{length}: {errors}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains(r#""id":1"#));
+        assert!(!errors.contains("panicked"), "{length}: {errors}");
+        assert!(!errors.contains("allocation"), "{length}: {errors}");
+    }
 }
 
 #[test]
