@@ -8,6 +8,9 @@ use std::io::{self, BufRead, Read as _};
 use lsp_server::Message;
 use memchr::memchr;
 
+/// 本文が届く前に確保する大きさの上限。ほとんどのメッセージは、伸ばさずに収まる。
+const FIRST_CAPACITY: u64 = 8 << 10;
+
 /// メッセージを 1 つ読む。入力が閉じていれば、途中まで届いていても `None`。
 ///
 /// # Errors
@@ -17,8 +20,8 @@ pub(super) fn read(input: &mut impl BufRead) -> io::Result<Option<Message>> {
     let Some(length) = content_length(input)? else {
         return Ok(None);
     };
-    // 長さは相手の言い値なので、先に確保せず、届いた分だけを持つ。
-    let mut body = Vec::new();
+    // 長さは相手の言い値なので、先に確保するのは少しだけにし、あとは届いた分だけを持つ。
+    let mut body = Vec::with_capacity(length.min(FIRST_CAPACITY) as usize);
     input.take(length).read_to_end(&mut body)?;
     if (body.len() as u64) < length {
         return Ok(None);

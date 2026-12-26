@@ -991,6 +991,47 @@ fn lone_surrogates_in_documents_do_not_lose_edits() {
 }
 
 #[test]
+fn deleting_half_of_an_emoji_keeps_later_columns_aligned_with_the_editor() {
+    let root = project("half_emoji", &[]);
+    let nests = json!({"textDocument": {
+        "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
+    }});
+    let mut client = Client::open(&root, &nests);
+    let path = root.join("a.php");
+    // 名前と、名前の始まりの列。
+    let outline = |client: &mut Client| -> (String, u64) {
+        let params = json!({"textDocument": {"uri": uri(&path)}});
+        let symbols = client.request("textDocument/documentSymbol", &params);
+        let [symbol] = symbols.as_array().unwrap().as_slice() else {
+            panic!("{symbols}");
+        };
+        (
+            symbol["name"].as_str().unwrap().to_owned(),
+            symbol["selectionRange"]["start"]["character"]
+                .as_u64()
+                .unwrap(),
+        )
+    };
+    let replace = |client: &mut Client, (start, end): (u32, u32), text: &str| {
+        let range = json!({
+            "start": {"line": 1, "character": start},
+            "end": {"line": 1, "character": end},
+        });
+        client.did_change(&path, &json!([{"range": range, "text": text}]));
+    };
+
+    client.did_open(&path, "<?php\n/* 😀 */ function f() {}\n");
+    assert_eq!(outline(&mut client), ("f".to_owned(), 18));
+
+    // 絵文字は列 3〜5。後ろの片側だけを消す。
+    replace(&mut client, (4, 5), "");
+    assert_eq!(outline(&mut client), ("f".to_owned(), 17));
+
+    replace(&mut client, (17, 18), "second");
+    assert_eq!(outline(&mut client), ("second".to_owned(), 17));
+}
+
+#[test]
 fn a_huge_content_length_does_not_crash_the_server() {
     let root = project("huge_length", &[]);
     let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
