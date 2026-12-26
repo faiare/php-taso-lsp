@@ -3910,3 +3910,86 @@ Tried::query()->where('title', 'a');
         assert!(renamed["error"].is_object(), "{before}: {renamed}");
     }
 }
+
+#[test]
+fn definitions_in_strings_lead_to_keys_columns_and_relations() {
+    let root = laravel();
+    let mut client = Client::open(&root, &json!({}));
+    // ルートとビューはサンプルにないので、保存していない文書で足す。
+    let routes = "<?php
+use Illuminate\\Support\\Facades\\Route;
+Route::get('/', fn () => 1)->name('tried.home');
+";
+    client.did_open(&root.join("routes/web.php"), routes);
+    client.did_open(&root.join("resources/views/tried/page.blade.php"), "page\n");
+    let text = "<?php
+use App\\Models\\Post;
+config('app.name');
+route('tried.home');
+view('tried.page');
+Post::query()->where('title', 'a');
+Post::query()->with('author');
+$text = 'just text';
+define('TRIED_LIMIT', 1);
+";
+    let path = root.join("app/Tried.php");
+    client.did_open(&path, text);
+
+    let config = root.join("vendor/laravel/framework/config/app.php");
+    let config = fs::read_to_string(config).unwrap();
+    let post = fs::read_to_string(root.join("app/Models/Post.php")).unwrap();
+    let line = |text: &str, needle: &str| place(text, needle).0 as u64;
+    for (before, name, file, declared) in [
+        (
+            "config('",
+            "app.name",
+            "app.php",
+            line(&config, "'name' =>"),
+        ),
+        (
+            "route('",
+            "tried.home",
+            "web.php",
+            line(routes, "tried.home"),
+        ),
+        ("view('", "tried.page", "page.blade.php", 0),
+        (
+            "where('",
+            "title",
+            "Post.php",
+            line(&post, "class Post extends"),
+        ),
+        (
+            "with('",
+            "author",
+            "Post.php",
+            line(&post, "function author"),
+        ),
+        (
+            "define('",
+            "TRIED_LIMIT",
+            "Tried.php",
+            line(text, "define("),
+        ),
+    ] {
+        let found = client.defined(&path, after(text, before, name));
+        assert_eq!(found, [(file.to_owned(), declared)], "{before}{name}");
+    }
+    let at = after(text, "$text = '", "just");
+    assert_eq!(client.definition(&path, at), json!([]));
+}
+
+#[test]
+fn definitions_on_component_names_lead_to_their_templates() {
+    let root = laravel();
+    let mut client = Client::open(&root, &json!({}));
+    let component = root.join("resources/views/components/tried-card.blade.php");
+    client.did_open(&component, "card\n");
+    let text = "<div>\n<x-tried-card title=\"a\" />\n<x-tried-card>b</x-tried-card>\n</div>\n";
+    let page = root.join("resources/views/tried.blade.php");
+    client.did_open(&page, text);
+    for line in [1, 2] {
+        let found = client.defined(&page, (line, "<x-".len()));
+        assert_eq!(found, [("tried-card.blade.php".to_owned(), 0)], "{line}");
+    }
+}

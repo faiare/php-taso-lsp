@@ -780,3 +780,114 @@ fn renaming_a_relation_edits_the_resources() {
     assert_eq!(count(&renamed.maybe, "SummaryResource.php"), 2);
     assert_eq!(count(&renamed.edits, "SummaryResource.php"), 0);
 }
+
+#[test]
+fn accessors_and_relations_are_found_wherever_they_are_declared() {
+    // 宣言する場所ごとに、古い形のアクセサー・`Attribute` のアクセサー・関係を、ほかにない名前で置く。
+    let members = |place: &str| {
+        let upper = place[..1].to_uppercase() + &place[1..];
+        format!(
+            "function get{upper}OldAttribute(): string {{}}
+            /** @return Attribute<int, never> */ function {place}New(): Attribute {{}}
+            function {place}Owner() {{ return $this->belongsTo(Other::class); }}"
+        )
+    };
+    let places = ["own", "parent", "used", "nested", "mixed", "deeper"];
+    let [own, parent, used, nested, mixed, deeper] = places.map(members);
+    let shown: String = places
+        .iter()
+        .map(|place| format!("show($x->{place}Old, $x->{place}New, $x->{place}Owner);"))
+        .collect();
+    let source = format!(
+        r"namespace App; use Illuminate\Database\Eloquent\{{Model, Casts\Attribute}};
+        class Other extends Model {{}}
+        trait Nested {{ {nested} }}
+        trait Used {{ use Nested; {used} }}
+        class Deeper {{ {deeper} }}
+        /** @mixin Deeper */ class Mixed1 {{ {mixed} }}
+        class Base extends Model {{ {parent} }}
+        /** @mixin Mixed1 */ class Item extends Base {{ use Used; {own} }}
+        $x = new Item; {shown}"
+    );
+    types(
+        &source,
+        &["string", "int", r"?App\Other"].repeat(places.len()),
+    );
+    points(
+        &[(
+            APP,
+            &source.replace(
+                "$x = new Item;",
+                "$x = new Item; $x->‹ownOld›; $x->‹parentNew›; $x->‹nestedOwner›; $x->‹deeperOld›;",
+            ),
+        )],
+        &[
+            r"App\Item::getOwnOldAttribute",
+            r"App\Base::parentNew",
+            r"App\Nested::nestedOwner",
+            r"App\Deeper::getDeeperOldAttribute",
+        ],
+    );
+}
+
+#[test]
+fn accessors_and_relations_are_found_through_aliases_contracts_and_mixins() {
+    // トレイトの `as` の別名。
+    types(
+        r"namespace App; use Illuminate\Database\Eloquent\Model;
+        class Other extends Model {}
+        trait Renamed { public function makeAliased(): string {}
+            public function makeFriend() { return $this->belongsTo(Other::class); } }
+        class Item extends Model {
+            use Renamed { makeAliased as public getAliasedAttribute; makeFriend as public friend; }
+        }
+        $x = new Item; show($x->aliased, $x->friend);",
+        &["string", r"?App\Other"],
+    );
+    // 抽象モデルの実装するインターフェースにだけある宣言。
+    types(
+        r"namespace App; use Illuminate\Database\Eloquent\{Model, Casts\Attribute, Relations\BelongsTo};
+        class Other extends Model {}
+        interface Contract {
+            function getPromisedAttribute(): string;
+            /** @return Attribute<int, never> */ function counted(): Attribute;
+            /** @return BelongsTo<Other, $this> */ function keeper(): BelongsTo;
+        }
+        abstract class Item extends Model implements Contract {}
+        function f(Item $x) { show($x->promised, $x->counted, $x->keeper); }",
+        &["string", "int", r"?App\Other"],
+    );
+    // 互いに `@mixin` するクラス。どこにもない名前でも止まる。
+    types(
+        r"namespace App; use Illuminate\Database\Eloquent\Model;
+        /** @mixin Second */ class First { function getFirstlyAttribute(): int {} }
+        /** @mixin First */ class Second { function getSecondlyAttribute(): string {} }
+        /** @mixin First */ class Item extends Model {}
+        $x = new Item; show($x->firstly, $x->secondly, $x->nowhere);",
+        &["int", "string", "<missing>"],
+    );
+}
+
+#[test]
+fn accessors_are_matched_by_name_for_each_model() {
+    // メソッドの名前は大文字と小文字を区別せず、`_` は除いて比べる。`Model` のメソッドは読まれない。
+    types(
+        r"namespace App; use Illuminate\Database\Eloquent\{Model, Casts\Attribute};
+        class Item extends Model {
+            function GETSHOUTATTRIBUTE(): string {}
+            function getFooBarAttribute(): string {}
+            /** @return Attribute<int, never> */ function bazQux(): Attribute {}
+        }
+        $x = new Item; show($x->shout, $x->foo_bar, $x->baz_qux, $x->save, $x->getKey);",
+        &["string", "string", "int", "<missing>", "<missing>"],
+    );
+    // 同じ名前のアクセサーは、モデルごとに決まる。
+    types(
+        r"namespace App; use Illuminate\Database\Eloquent\Model;
+        class Left extends Model { function getLabelAttribute(): int {} }
+        class Right extends Model { function getLabelAttribute(): string {} }
+        class Bare extends Model {}
+        show((new Left)->label, (new Right)->label, (new Bare)->label, (new Left)->label);",
+        &["int", "string", "<missing>", "int"],
+    );
+}

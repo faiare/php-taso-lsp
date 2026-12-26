@@ -13,9 +13,10 @@ mod views;
 use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
-use foldhash::HashMap;
+use foldhash::{HashMap, HashSet};
 use mago_syntax::cst::{
     Access, ArrayElement, Call, ClassLikeConstantSelector, ClassLikeMemberSelector, Expression,
     Literal, Node,
@@ -114,6 +115,8 @@ pub(super) struct Laravel<'a> {
     wrapped: RefCell<HashMap<String, Option<Arc<str>>>>,
     /// モデルと、その表の列。
     columns: RefCell<HashMap<String, Option<Arc<Columns>>>>,
+    /// モデルと、[`Self::added_names`]。
+    added: RefCell<HashMap<String, Rc<HashSet<String>>>>,
 }
 
 impl<'a> Laravel<'a> {
@@ -129,6 +132,7 @@ impl<'a> Laravel<'a> {
             builders: RefCell::default(),
             wrapped: RefCell::default(),
             columns: RefCell::default(),
+            added: RefCell::default(),
         })
     }
 
@@ -622,7 +626,7 @@ impl<'a> Laravel<'a> {
         };
         // メソッドの名前は大文字と小文字を区別しないので、`full_name` を `FullName` にはしない。
         let joined = name.replace('_', "");
-        if let Some(accessor) = self.declared(class, &format!("get{joined}Attribute"))
+        if let Some(accessor) = self.added(class, &format!("get{joined}Attribute"))
             && !self.is_built_in(&accessor)
         {
             return Some(Property {
@@ -631,7 +635,7 @@ impl<'a> Laravel<'a> {
                 r#type: accessor.r#type.bind(object, object),
             });
         }
-        if let Some(found) = self.declared(class, &joined)
+        if let Some(found) = self.added(class, &joined)
             && let Some(r#type) = attribute(&found)
         {
             return Some(Property {
@@ -654,7 +658,7 @@ impl<'a> Laravel<'a> {
                 r#type: self.column_type(class, name, kind),
             });
         }
-        let found = self.declared(class, name)?;
+        let found = self.added(class, name)?;
         if self.is_built_in(&found) {
             return None;
         }
@@ -664,6 +668,52 @@ impl<'a> Laravel<'a> {
             model: None,
             r#type: self.related(&found, &relation),
         })
+    }
+
+    /// モデル `class` の、宣言したメソッド `name`。`Model` そのものにしかなければ `None` のことがある。
+    ///
+    /// ほとんどの列にはアクセサーがない。読むたびに `Model` のトレイトまでたどらないように、どこにも宣言の
+    /// ない名前を先に除く。
+    fn added(&self, class: &str, name: &str) -> Option<Found<'a, Function>> {
+        let is_written = self.added_names(class).contains(&name.to_ascii_lowercase());
+        is_written.then(|| self.declared(class, name)).flatten()
+    }
+
+    /// [`Self::declared`] がモデル `class` で見つけうるメソッドの、小文字にした名前。`Model` そのもののものは除く。
+    fn added_names(&self, class: &str) -> Rc<HashSet<String>> {
+        if let Some(known) = self.added.borrow().get(class) {
+            return known.clone();
+        }
+        let lineage = |class: &str| {
+            let class = self.index.class(class).into_iter();
+            class.flat_map(|class| self.index.lineage(class).map(|(class, _)| class))
+        };
+        let built_in: HashSet<&str> = lineage(MODEL).map(|class| &*class.name).collect();
+        let mut seen: HashSet<&str> = HashSet::default();
+        let mut names = HashSet::default();
+        let mut pending: Vec<&Class> = lineage(class).collect();
+        while let Some(class) = pending.pop() {
+            if !seen.insert(&class.name) {
+                continue;
+            }
+            if !built_in.contains(&*class.name) {
+                let methods = class.methods.iter().map(|method| &method.name);
+                let aliases = class.aliases.iter().map(|alias| &alias.alias);
+                names.extend(methods.chain(aliases).map(|name| name.to_ascii_lowercase()));
+            }
+            let docs = class.documented.iter();
+            let mixins = docs.flat_map(|docs| &docs.mixins);
+            pending.extend(
+                mixins
+                    .filter_map(Type::class_name)
+                    .flat_map(|name| lineage(name)),
+            );
+        }
+        let names = Rc::new(names);
+        self.added
+            .borrow_mut()
+            .insert(class.to_owned(), names.clone());
+        names
     }
 
     /// `Model` そのもののメソッドか。関係やアクセサーとしては読まれない。
