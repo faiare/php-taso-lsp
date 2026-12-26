@@ -1,4 +1,4 @@
-//! 文字列に書ける列と関係の名前。補完だけが使い、参照としては扱わない。
+//! 文字列に書ける列と関係の名前。補完・ホバー・定義だけが使い、参照としては扱わない。
 
 use std::sync::Arc;
 
@@ -189,6 +189,15 @@ impl Laravel<'_> {
             let start = start + value.len() - column.len();
             written.offer(TextRange::at(start, column.len()), Role::Column, model);
         }
+    }
+
+    /// 文字列に書いた、モデル `class` の列 `name` を読んだもの。その名前の列がなければ `None`。
+    pub(in crate::framework) fn written_column(&self, class: &str, name: &str) -> Option<Property> {
+        if self.kind(class) != Kind::Model {
+            return None;
+        }
+        self.column(class, name)?;
+        self.property(class, name, &Type::class(class))
     }
 
     /// `role` として書ける、モデル `class` のメンバーの名前と型。

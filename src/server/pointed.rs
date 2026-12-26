@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use mago_syntax::cst::{Expression, Hint, Node, Program};
 
+use crate::framework::Framework;
 use crate::index::{FileSummary, Index, summarize};
-use crate::infer::{Observer, Symbol, analyze};
+use crate::infer::{Observer, Role, Symbol, analyze};
 use crate::parse::TextRange;
 use crate::references::{Scopes, constant_name, documented};
 use crate::types::Type;
@@ -18,7 +19,7 @@ pub struct Pointed {
     pub symbol: Option<Symbol>,
     /// `symbol` が分からないとき、`@method` か `@property` で書いたもの。参照と改名には使わない。
     pub documented: Option<Symbol>,
-    /// 列の名前なら、その値を持つモデルと、値の型。
+    /// 列の名前なら、その値を持つモデルと、値の型。文字列に書いた列では、`symbol` がアクセサーでも入れる。
     pub column: Option<(Arc<str>, Type)>,
     /// この名前で終わる、いちばん短い式（`$a` や `A::B`）と、その型。
     pub expression: Option<TextRange>,
@@ -76,19 +77,35 @@ impl Pointed {
         ))
     }
 
-    /// `with('author.posts')` のように、推論が指すものを決めた文字列の中の名前。
+    /// `with('author.posts')` のように、推論が指すものを決めた文字列の中の名前と、`where('title')` のような列。
     fn in_string(program: &Program, index: &Index, offset: u32) -> Option<Self> {
         let mut here = Here {
             offset,
             found: None,
+            column: None,
         };
         analyze(program, index, &mut here);
-        let (name, symbol) = here.found?;
-        Some(Self::new(name, Some(symbol)))
+        if let Some((name, symbol)) = here.found {
+            return Some(Self::new(name, Some(symbol)));
+        }
+        let (name, model) = here.column?;
+        let written = program
+            .source_text
+            .get(name.start as usize..name.end as usize)?;
+        let written = str::from_utf8(written).ok()?;
+        let (column, documented) = Framework::of(index).written_column(&model, written)?;
+        Some(Self {
+            documented,
+            column: Some((model, column.r#type)),
+            ..Self::new(name, column.symbol)
+        })
     }
 
-    /// 参照を探す記号。[`Self::symbol`] に、推論が評価しない場所の変数を加えたもの。
+    /// 参照を探す記号。[`Self::symbol`] に、推論が評価しない場所の変数を加えたもの。列は、参照として探さない。
     pub fn searched(&self, program: &Program) -> Option<Symbol> {
+        if self.column.is_some() {
+            return None;
+        }
         self.symbol.clone().or_else(|| {
             let variable = Scopes::of(program).at(self.name)?;
             Some(Symbol::Variable(*variable.ranges.first()?))
@@ -135,15 +152,28 @@ impl Observer for Pointed {
 struct Here {
     offset: u32,
     found: Option<(TextRange, Symbol)>,
+    /// 列かもしれない名前と、そのモデル。
+    column: Option<(TextRange, Arc<str>)>,
+}
+
+impl Here {
+    fn is_in(&self, range: TextRange) -> bool {
+        range.start <= self.offset && self.offset <= range.end
+    }
 }
 
 impl Observer for Here {
     fn reference(&mut self, range: TextRange, symbol: Option<&Symbol>) {
-        if range.start <= self.offset
-            && self.offset <= range.end
+        if self.is_in(range)
             && let Some(symbol) = symbol
         {
             self.found = Some((range, symbol.clone()));
+        }
+    }
+
+    fn member_name(&mut self, range: TextRange, role: Role, class: &Arc<str>) {
+        if self.is_in(range) && matches!(role, Role::Column | Role::Key) {
+            self.column = Some((range, class.clone()));
         }
     }
 }

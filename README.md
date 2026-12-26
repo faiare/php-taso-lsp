@@ -51,7 +51,8 @@ Framework rules are active when the framework is among the indexed files.
 - **Eloquent columns**: the columns of a model are read from the application's schema dump
   (`php artisan schema:dump` for MySQL, MariaDB, PostgreSQL or SQLite) and its migrations, without
   connecting to a database. They are completed as properties and in strings such as `where('…')`,
-  `create(['…' => …])` and `with('author:…')`, together with the names of relations.
+  `create(['…' => …])` and `with('author:…')`, together with the names of relations. Hovers and
+  definitions work in both places; a column without an accessor or `@property` leads to its model.
 - **Blade**: templates are analyzed as PHP. Variables passed from `view()` calls and components
   keep their types.
 - **Symfony and Doctrine**: repositories and entities, property names in strings, event
@@ -188,7 +189,7 @@ requests each, measured by a client from sending the request to parsing the resp
 | Formatting | 0.17 ms | 0.29 ms |
 
 These are small applications and small open files; times grow with the size of the open file and
-the number of files that mention a name. The executable of version 0.4.0 is
+the number of files that mention a name. The executable of version 0.4.1 is
 6.6 MB (macOS, arm64).
 
 To measure indexing and inference on your own code:
