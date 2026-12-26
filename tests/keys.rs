@@ -11,8 +11,8 @@ use mago_allocator::LocalArena;
 use php_taso_lsp::completion::complete;
 use php_taso_lsp::diagnostics::{Kind, diagnose};
 use php_taso_lsp::index::Index;
-use php_taso_lsp::infer::KeyKind;
-use php_taso_lsp::keys::{self, App};
+use php_taso_lsp::infer::{KeyKind, analyze};
+use php_taso_lsp::keys::{App, Sought};
 use php_taso_lsp::parse::Syntax;
 use php_taso_lsp::project::{index_directory, summarize_source};
 
@@ -104,7 +104,12 @@ fn targets(path: &str, marked: &str) -> Vec<(String, String)> {
     let arena = LocalArena::new();
     let program = Syntax::of(&tried.path).parse(&arena, source.as_bytes());
     let offset = u32::try_from(offset + 1).unwrap();
-    let Some(written) = keys::at(program, &tried.index, offset) else {
+    let mut sought = Sought {
+        offset,
+        found: None,
+    };
+    analyze(program, &tried.index, &mut sought);
+    let Some(written) = sought.found else {
         return Vec::new();
     };
     let read = |path: &Path| tried.read(path);

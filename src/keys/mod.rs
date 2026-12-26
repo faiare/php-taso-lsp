@@ -11,11 +11,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use mago_allocator::LocalArena;
-use mago_syntax::cst::Program;
 
 use crate::framework::{COMPONENTS, component_class};
 use crate::index::{Class, Index};
-use crate::infer::{KeyKind, Observer, analyze};
+use crate::infer::{KeyKind, Observer};
 use crate::parse::{Syntax, TextRange, parse};
 use routes::Routes;
 
@@ -43,30 +42,22 @@ pub struct Written {
     pub range: TextRange,
 }
 
-/// `offset` にある名前。
-#[must_use]
-pub fn at(program: &Program, index: &Index, offset: u32) -> Option<Written> {
-    struct Here {
-        offset: u32,
-        found: Option<Written>,
-    }
-    impl Observer for Here {
-        fn key(&mut self, range: TextRange, kind: KeyKind, name: &str, _: bool) {
-            if range.start <= self.offset && self.offset <= range.end {
-                self.found = Some(Written {
-                    kind,
-                    name: name.to_owned(),
-                    range,
-                });
-            }
+/// 推論が知らせてくる名前のうち、`offset` にあるもの。
+pub struct Sought {
+    pub offset: u32,
+    pub found: Option<Written>,
+}
+
+impl Observer for Sought {
+    fn key(&mut self, range: TextRange, kind: KeyKind, name: &str, _: bool) {
+        if range.start <= self.offset && self.offset <= range.end {
+            self.found = Some(Written {
+                kind,
+                name: name.to_owned(),
+                range,
+            });
         }
     }
-    let mut here = Here {
-        offset,
-        found: None,
-    };
-    analyze(program, index, &mut here);
-    here.found
 }
 
 /// Laravel のアプリ。

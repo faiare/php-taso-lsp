@@ -6,7 +6,8 @@ use mago_syntax::cst::{Expression, Hint, Node, Program};
 
 use crate::framework::Framework;
 use crate::index::{FileSummary, Index, summarize};
-use crate::infer::{Observer, Role, Symbol, analyze};
+use crate::infer::{KeyKind, Observer, Role, Symbol, analyze};
+use crate::keys::{Sought, Written};
 use crate::parse::TextRange;
 use crate::references::{Scopes, constant_name, documented};
 use crate::types::Type;
@@ -26,16 +27,46 @@ pub struct Pointed {
     pub r#type: Type,
 }
 
+/// 尋ねられた位置にあるもの。
+pub struct Spot {
+    pub pointed: Option<Pointed>,
+    /// 設定やビューの名前。
+    pub key: Option<Written>,
+}
+
+impl Spot {
+    /// `offset` にあるもの。名前の直後も含める。推論は 1 回だけ動かす。
+    pub fn at(program: &Program, index: &Index, offset: u32) -> Self {
+        let mut key = Sought {
+            offset,
+            found: None,
+        };
+        let pointed = Pointed::at(program, index, &mut key);
+        Self {
+            pointed,
+            key: key.found,
+        }
+    }
+}
+
 impl Pointed {
-    /// `offset` にある名前。名前の直後も含める。空白・文章・ただの文字列の中では `None`。
-    pub fn at(program: &Program, index: &Index, offset: u32) -> Option<Self> {
+    /// `key` の位置にある名前。空白・文章・ただの文字列の中では `None`。同じ推論で `key` も探す。
+    fn at(program: &Program, index: &Index, key: &mut Sought) -> Option<Self> {
+        let offset = key.offset;
         let Some(name) = name_at(program, offset) else {
             return Self::in_docblock(program, index, offset)
                 .or_else(|| Self::in_define(program, offset))
-                .or_else(|| Self::in_string(program, index, offset));
+                .or_else(|| Self::in_string(program, index, key));
         };
         let mut pointed = Self::new(name, None);
-        analyze(program, index, &mut pointed);
+        analyze(
+            program,
+            index,
+            &mut Named {
+                pointed: &mut pointed,
+                key,
+            },
+        );
         if pointed.symbol.is_none() && pointed.documented.is_none() {
             // 宣言している名前そのもの。
             pointed.symbol = declarations(&summarize(program))
@@ -78,9 +109,9 @@ impl Pointed {
     }
 
     /// `with('author.posts')` のように、推論が指すものを決めた文字列の中の名前と、`where('title')` のような列。
-    fn in_string(program: &Program, index: &Index, offset: u32) -> Option<Self> {
+    fn in_string(program: &Program, index: &Index, key: &mut Sought) -> Option<Self> {
         let mut here = Here {
-            offset,
+            key,
             found: None,
             column: None,
         };
@@ -113,62 +144,78 @@ impl Pointed {
     }
 }
 
-impl Observer for Pointed {
+/// 名前 `pointed` について分かったことと、同じ位置の `key`。
+struct Named<'a> {
+    pointed: &'a mut Pointed,
+    key: &'a mut Sought,
+}
+
+impl Observer for Named<'_> {
     fn expression(&mut self, range: TextRange, r#type: &Type) {
-        let ends_here = range.end == self.name.end && range.start <= self.name.start;
+        let ends_here =
+            range.end == self.pointed.name.end && range.start <= self.pointed.name.start;
         if ends_here
             && self
+                .pointed
                 .expression
                 .is_none_or(|known| range.start >= known.start)
         {
-            self.expression = Some(range);
-            self.r#type = r#type.clone();
+            self.pointed.expression = Some(range);
+            self.pointed.r#type = r#type.clone();
         }
     }
 
     fn reference(&mut self, range: TextRange, symbol: Option<&Symbol>) {
         // `App\Models\Post` の指すものは、最後の `Post` の範囲で知らせてくる。
-        if range.end == self.name.end && range.start >= self.name.start {
-            self.symbol = symbol.cloned();
-            self.documented = None;
-            self.column = None;
+        if range.end == self.pointed.name.end && range.start >= self.pointed.name.start {
+            self.pointed.symbol = symbol.cloned();
+            self.pointed.documented = None;
+            self.pointed.column = None;
         }
     }
 
     fn documented(&mut self, range: TextRange, symbol: &Symbol) {
-        if range.end == self.name.end && range.start >= self.name.start {
-            self.documented = Some(symbol.clone());
+        if range.end == self.pointed.name.end && range.start >= self.pointed.name.start {
+            self.pointed.documented = Some(symbol.clone());
         }
     }
 
     fn column(&mut self, range: TextRange, model: &Arc<str>, r#type: &Type) {
-        if range == self.name {
-            self.column = Some((model.clone(), r#type.clone()));
+        if range == self.pointed.name {
+            self.pointed.column = Some((model.clone(), r#type.clone()));
         }
+    }
+
+    fn key(&mut self, range: TextRange, kind: KeyKind, name: &str, is_required: bool) {
+        self.key.key(range, kind, name, is_required);
     }
 }
 
-/// 推論が知らせてくる、`offset` を含む名前。
-struct Here {
-    offset: u32,
+/// 推論が知らせてくる、文字列の中の名前。
+struct Here<'a> {
+    key: &'a mut Sought,
     found: Option<(TextRange, Symbol)>,
     /// 列かもしれない名前と、そのモデル。
     column: Option<(TextRange, Arc<str>)>,
 }
 
-impl Here {
+impl Here<'_> {
     fn is_in(&self, range: TextRange) -> bool {
-        range.start <= self.offset && self.offset <= range.end
+        range.start <= self.key.offset && self.key.offset <= range.end
     }
 }
 
-impl Observer for Here {
+impl Observer for Here<'_> {
     fn reference(&mut self, range: TextRange, symbol: Option<&Symbol>) {
         if self.is_in(range)
             && let Some(symbol) = symbol
         {
             self.found = Some((range, symbol.clone()));
         }
+    }
+
+    fn key(&mut self, range: TextRange, kind: KeyKind, name: &str, is_required: bool) {
+        self.key.key(range, kind, name, is_required);
     }
 
     fn member_name(&mut self, range: TextRange, role: Role, class: &Arc<str>) {

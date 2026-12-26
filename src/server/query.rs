@@ -13,11 +13,10 @@ use lsp_types::{
     MarkupKind, Position, Range, Uri,
 };
 use mago_allocator::LocalArena;
-use mago_syntax::cst::Program;
 use serde_json::{Value, json};
 
 use super::actions::{self, Asked};
-use super::pointed::{Pointed, declarations, documented_members};
+use super::pointed::{Pointed, Spot, declarations, documented_members};
 use super::position::Encoding;
 use super::search::Search;
 use super::tokens::{self, Legend};
@@ -27,7 +26,7 @@ use super::{
 use crate::folders::Folders;
 use crate::index::{ClassKind, Found, Function, Index, summarize};
 use crate::infer::Symbol;
-use crate::keys::{self, App};
+use crate::keys::{App, Written};
 use crate::locale::Locale;
 use crate::parse::{Syntax, TextRange};
 use crate::references::Project;
@@ -348,7 +347,7 @@ impl Query {
             return Some(Ok(answer.into()));
         }
         let offset = u32::try_from(offset).unwrap_or(u32::MAX);
-        let pointed = Pointed::at(program, index, offset);
+        let Spot { pointed, key } = Spot::at(program, index, offset);
         proceed()?;
         let search = |pointed| Search {
             snapshot,
@@ -363,7 +362,7 @@ impl Query {
         };
         let value = match &self.kind {
             Kind::Definition => {
-                self.definition(snapshot, client, text, (program, offset), pointed, &proceed)?
+                self.definition(snapshot, client, text, Spot { pointed, key }, &proceed)?
             }
             Kind::Implementation => search(pointed).implementations()?,
             Kind::Hover => hover(snapshot, client, text, pointed),
@@ -393,8 +392,7 @@ impl Query {
         snapshot: &Snapshot,
         client: Client,
         text: &str,
-        (program, offset): (&Program, u32),
-        pointed: Option<Pointed>,
+        Spot { pointed, key }: Spot,
         proceed: &dyn Fn() -> Option<()>,
     ) -> Option<Value> {
         let is_unknown = |pointed: &Pointed| {
@@ -403,7 +401,8 @@ impl Query {
                 && pointed.r#type == Type::Missing
         };
         if pointed.as_ref().is_none_or(is_unknown)
-            && let Some(answer) = self.key_definition(snapshot, client, text, program, offset)
+            && let Some(answer) =
+                key.and_then(|key| self.key_definition(snapshot, client, text, &key))
         {
             return Some(answer);
         }
@@ -446,10 +445,8 @@ impl Query {
         snapshot: &Snapshot,
         client: Client,
         text: &str,
-        program: &Program,
-        offset: u32,
+        written: &Written,
     ) -> Option<Value> {
-        let written = keys::at(program, &snapshot.index, offset)?;
         let read = |path: &Path| snapshot.source(path).map(Cow::into_owned);
         let app = App::of(&self.path, &snapshot.index, &read)?;
         let found = app.find(written.kind, &written.name).into_iter();
