@@ -18,9 +18,10 @@ use php_taso_lsp::project::{index_directory, php_files};
 use php_taso_lsp::references::{Location, Project, find};
 use php_taso_lsp::symbols::search::select;
 use serde_json::{Value, json};
+use taso_lsp_testing::client::{at, place, uri, write_file};
 
 use annotations::{SAMPLES, annotations};
-use client::{Client, at, place, project, uri, write_file};
+use client::{Client, project};
 use symbol::parse_symbol;
 
 #[allow(dead_code, reason = "一部の項目だけを使う")]
@@ -1032,7 +1033,7 @@ fn deleting_half_of_an_emoji_keeps_later_columns_aligned_with_the_editor() {
 }
 
 /// 対のないサロゲートも送れるように、本文を文字列で書いて開き、変える文書。`text` は JSON の中身。
-/// [`Client::did_change`] は版が 2 のままなので、この文書には使わない。
+/// 版はここで数えるので、[`Client::did_change`] と混ぜない。
 struct Typed {
     uri: String,
     version: u32,
@@ -3751,7 +3752,7 @@ fn code_actions_follow_the_client() {
     client.finish();
 
     // `CodeAction` を受け取れない相手には、扱うと言わない。
-    let (client, announced) = open(json!({}), json!({}));
+    let (mut client, announced) = open(json!({}), json!({}));
     assert_eq!(announced, Value::Null);
     client.finish();
 }

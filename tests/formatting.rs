@@ -10,8 +10,9 @@ use php_taso_lsp::parse::{TextRange, parse};
 use php_taso_lsp::project::php_files;
 use rayon::prelude::*;
 use serde_json::{Value, json};
+use taso_lsp_testing::client::{place, uri};
 
-use client::{Client, place, project, uri};
+use client::{Client, project};
 
 #[allow(dead_code, reason = "一部の項目だけを使う")]
 mod client;

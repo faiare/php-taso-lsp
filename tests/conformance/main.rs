@@ -4,7 +4,7 @@
 //! 決まりを確かめる。照合は `tests/server.rs` のすべてのやり取りにも働く。
 //!
 //! 確かめていないもの:
-//! - 単独の `\r` を行の終わりとすること。わざと従っていない（`src/server/position.rs`）。
+//! - 単独の `\r` を行の終わりとすること。わざと従っていない（`taso-lsp-base` の `position`）。
 //! - 読めないメッセージへの、番号が `null` の応答。`lsp-server` の型では送れない。
 //! - 知らせに書かれた文字コードが UTF-8 でないときの誤り。`lsp-server` は `Content-Type` を読まない。
 
@@ -13,13 +13,15 @@ use std::io::Write as _;
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
+use taso_lsp_testing::client::{at, place, uri};
+use taso_lsp_testing::{samples, spec};
 
-use client::{Client, at, place, project, spec, uri};
+use client::rules::check_result;
+use client::{Client, project};
 
 #[allow(dead_code, reason = "一部の項目だけを使う")]
 #[path = "../client/mod.rs"]
 mod client;
-mod samples;
 
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
@@ -96,45 +98,14 @@ fn params_of(message: &Value, uri: &str) -> Vec<Value> {
     }
 }
 
-/// 照合する側が、誤りを見つけられること。
+/// 機能ごとの決まりに合わない答えを、見つけられること。型の照合は `taso-lsp-testing` の試験が確かめる。
 #[test]
-fn the_checker_accepts_samples_and_rejects_mistakes() {
-    for list in ["requests", "notifications"] {
-        for message in spec::sent_by_clients(list) {
-            let Some(name) = message["params"]["name"].as_str() else {
-                continue;
-            };
-            let samples = samples::of(name, "file:///a.php");
-            assert!(!samples.is_empty(), "{name}");
-            for sample in samples {
-                spec::check(name, &sample).unwrap();
-            }
-        }
-    }
-
+fn answers_against_the_rules_of_a_feature_are_rejected() {
     let range = |start: u32, end: u32| {
         json!({
             "start": {"line": 0, "character": start}, "end": {"line": 0, "character": end},
         })
     };
-    for (name, value) in [
-        ("Position", json!({"line": 0})),
-        ("Position", json!({"line": -1, "character": 0})),
-        ("Position", json!({"line": 0, "character": 1_u64 << 31})),
-        ("Position", json!({"line": 0, "character": 0, "colum": 0})),
-        ("Range", range(2, 1)),
-        ("MarkupContent", json!({"kind": "html", "value": ""})),
-        ("Location", json!({"uri": "/a.php", "range": range(0, 1)})),
-        (
-            "Location",
-            json!({"uri": "file:///a b.php", "range": range(0, 1)}),
-        ),
-        ("CompletionItem", json!({"label": "a", "detail": null})),
-        ("CompletionItem", json!({"label": "a", "kind": 26})),
-    ] {
-        assert!(spec::check(name, &value).is_err(), "{name}: {value}");
-    }
-
     let edit = |start, end| json!({"range": range(start, end), "newText": ""});
     let nothing = json!({});
     for (method, params, result) in [
@@ -253,7 +224,7 @@ fn the_checker_accepts_samples_and_rejects_mistakes() {
         ),
     ] {
         let response = json!({"id": 1, "result": result});
-        let checked = spec::check_response(method, &params, &response, &nothing);
+        let checked = spec::check_response(method, &params, &response, &nothing, check_result);
         assert!(checked.is_err(), "{method}: {result}");
     }
     let nests = json!({"textDocument": {
@@ -266,28 +237,8 @@ fn the_checker_accepts_samples_and_rejects_mistakes() {
     };
     for (name, holds) in [(range(1, 2), true), (range(0, 2), false)] {
         let method = "textDocument/documentSymbol";
-        let checked = spec::check_response(method, &nothing, &symbol(name), &nests);
+        let checked = spec::check_response(method, &nothing, &symbol(name), &nests, check_result);
         assert_eq!(checked.is_ok(), holds, "{checked:?}");
-    }
-    for response in [
-        json!({}),
-        json!({"result": null, "error": {"code": 1, "message": ""}}),
-    ] {
-        assert!(spec::check_response("shutdown", &nothing, &response, &nothing).is_err());
-    }
-    for (message, expected) in [
-        (
-            json!({"id": 1, "method": "workspace/diagnostic/refresh"}),
-            "宣言していない",
-        ),
-        (
-            json!({"method": "textDocument/didOpen", "params": {}}),
-            "送れない",
-        ),
-        (json!({"method": "window/none"}), "仕様にない"),
-    ] {
-        let error = spec::check_sent(&message, &nothing).unwrap_err();
-        assert!(error.contains(expected), "{error}");
     }
 }
 
