@@ -1031,6 +1031,328 @@ fn deleting_half_of_an_emoji_keeps_later_columns_aligned_with_the_editor() {
     assert_eq!(outline(&mut client), ("second".to_owned(), 17));
 }
 
+/// 対のないサロゲートも送れるように、本文を文字列で書いて開き、変える文書。`text` は JSON の中身。
+/// [`Client::did_change`] は版が 2 のままなので、この文書には使わない。
+struct Typed {
+    uri: String,
+    version: u32,
+}
+
+impl Typed {
+    fn open(client: &mut Client, path: &Path, text: &str) -> Self {
+        let uri = uri(path);
+        client.write(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"php","version":1,"text":"{text}"}}}}}}"#
+        ));
+        Self { uri, version: 1 }
+    }
+
+    /// `line` 行目の、UTF-16 の列 `start` から `end` までを置き換える。
+    fn replace(&mut self, client: &mut Client, line: u32, (start, end): (u32, u32), text: &str) {
+        self.version += 1;
+        let Self { uri, version } = self;
+        client.write(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{uri}","version":{version}}},"contentChanges":[{{"range":{{"start":{{"line":{line},"character":{start}}},"end":{{"line":{line},"character":{end}}}}},"text":"{text}"}}]}}}}"#
+        ));
+    }
+}
+
+/// アウトラインの名前。
+fn outline_names(client: &mut Client, path: &Path) -> Vec<String> {
+    let params = json!({"textDocument": {"uri": uri(path)}});
+    let symbols = client.request("textDocument/documentSymbol", &params);
+    let symbols = symbols.as_array().unwrap().iter();
+    symbols
+        .map(|symbol| symbol["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// ファイル全体の整形の答え。
+fn format_document(client: &mut Client, path: &Path) -> Value {
+    client.request(
+        "textDocument/formatting",
+        &json!({
+            "textDocument": {"uri": uri(path)},
+            "options": {"tabSize": 4, "insertSpaces": true},
+        }),
+    )
+}
+
+/// 整形の編集が足す文字をつなげたもの。編集がなければ失敗する。
+fn formatted_text(edits: &Value) -> String {
+    let edits = edits
+        .as_array()
+        .unwrap_or_else(|| panic!("整形しない: {edits}"));
+    assert!(!edits.is_empty());
+    edits
+        .iter()
+        .map(|edit| edit["newText"].as_str().unwrap())
+        .collect()
+}
+
+/// 改名の編集の、始まりの行と列と、足す文字。位置の順。
+fn renamed_places(response: &Value) -> Vec<(u64, u64, String)> {
+    let edits = response["result"]["documentChanges"][0]["edits"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{response}"));
+    let mut places: Vec<_> = edits
+        .iter()
+        .map(|edit| {
+            let start = &edit["range"]["start"];
+            (
+                start["line"].as_u64().unwrap(),
+                start["character"].as_u64().unwrap(),
+                edit["newText"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    places.sort();
+    places
+}
+
+#[test]
+fn an_emoji_changed_by_its_second_half_becomes_another_emoji() {
+    let root = project("emoji_second_half", &[]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    let mut typed = Typed::open(&mut client, &path, r"<?php\nfunction 😀() {}\n");
+    assert_eq!(outline_names(&mut client, &path), ["😀"]);
+
+    // 絵文字は列 9〜11。
+    typed.replace(&mut client, 1, (10, 11), r"\ude01");
+    assert_eq!(outline_names(&mut client, &path), ["😁"]);
+}
+
+#[test]
+fn halves_of_an_emoji_sent_in_separate_changes_are_joined() {
+    let root = project("emoji_separate_changes", &[]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    let mut typed = Typed::open(&mut client, &path, r"<?php\nfunction 😀() {}\n");
+
+    typed.replace(&mut client, 1, (10, 11), "");
+    assert_eq!(outline_names(&mut client, &path), ["\u{FFFD}"]);
+
+    typed.replace(&mut client, 1, (10, 10), r"\ude01");
+    assert_eq!(outline_names(&mut client, &path), ["😁"]);
+}
+
+#[test]
+fn edits_that_look_like_no_change_are_not_lost() {
+    let root = project("emoji_unseen_edit", &[]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    let mut typed = Typed::open(&mut client, &path, r"<?php\nfunction \ud800() {}\n");
+    assert_eq!(outline_names(&mut client, &path), ["\u{FFFD}"]);
+
+    // 見せる文字はどちらも `U+FFFD` だが、もとの値は変わる。
+    typed.replace(&mut client, 1, (9, 10), r"\ud83d");
+    assert_eq!(outline_names(&mut client, &path), ["\u{FFFD}"]);
+
+    typed.replace(&mut client, 1, (10, 10), r"\ude01");
+    assert_eq!(outline_names(&mut client, &path), ["😁"]);
+}
+
+#[test]
+fn formatting_does_not_write_half_of_an_emoji() {
+    let root = project("emoji_formatting", &[]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    let mut typed = Typed::open(&mut client, &path, r"<?php\n\n$a   =   '\ud83d';\n");
+    assert_eq!(format_document(&mut client, &path), Value::Null);
+
+    typed.replace(&mut client, 2, (11, 11), r"\ude00");
+    let written = formatted_text(&format_document(&mut client, &path));
+    assert!(written.contains("$a = '😀';"), "{written}");
+    assert!(!written.contains('\u{FFFD}'), "{written}");
+}
+
+#[test]
+fn lines_away_from_half_of_an_emoji_are_formatted() {
+    let root = project("emoji_formatting_away", &[]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    Typed::open(
+        &mut client,
+        &path,
+        r"<?php\n\n$a = '\ud83d';\n$kept = 1;\n$b   =   2;\n",
+    );
+
+    let edits = format_document(&mut client, &path);
+    let written = formatted_text(&edits);
+    assert!(written.contains("$b = 2;"), "{written}");
+    assert!(!written.contains('\u{FFFD}'), "{written}");
+}
+
+#[test]
+fn names_with_half_of_an_emoji_are_not_renamed() {
+    let root = project("emoji_rename", &[]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &renames());
+    Typed::open(
+        &mut client,
+        &path,
+        r"<?php\nfunction f() {\n    $a\ud83d = 1;\n    $b = 2;\n    return $a\ud83d + $b;\n}\n",
+    );
+
+    let reason = client.refusal(&path, (2, 5));
+    assert!(
+        reason.contains("絵文字の片側だけの文字が残っているので変えられない"),
+        "{reason}"
+    );
+
+    // 片側を含まない名前は変えられる。片側は 1 つ分と数える。
+    let renamed = client.rename(&path, (3, 5), "total");
+    assert_eq!(
+        renamed_places(&renamed),
+        [(3, 5, "total".to_owned()), (4, 18, "total".to_owned())]
+    );
+}
+
+#[test]
+fn methods_with_half_of_an_emoji_are_not_added() {
+    let child = "<?php\nclass A extends Base {}\n";
+    let root = project("emoji_actions", &[("a.php", child)]);
+    let path = root.join("a.php");
+    let capabilities = json!({"textDocument": {"codeAction": {
+        "codeActionLiteralSupport": {"codeActionKind": {"valueSet": ["quickfix"]}}
+    }}});
+    let mut client = Client::open(&root, &capabilities);
+    client.did_open(&path, child);
+    let mut base = Typed::open(
+        &mut client,
+        &root.join("base.php"),
+        r"<?php\nabstract class Base {\n    abstract function run($a = '\ud83d');\n}\n",
+    );
+    let found = code_actions(&mut client, &path, child, "class", &json!({}));
+    assert_eq!(found, json!([]));
+
+    let column = "    abstract function run($a = '".len() as u32 + 1;
+    base.replace(&mut client, 2, (column, column), r"\ude00");
+    let found = code_actions(&mut client, &path, child, "class", &json!({}));
+    assert_eq!(
+        kinds_and_titles(&found),
+        [("quickfix", "未実装のメソッド `run` を追加")]
+    );
+    let edits = found[0]["edit"]["changes"][uri(&path)].as_array().unwrap();
+    let written: String = edits
+        .iter()
+        .map(|edit| edit["newText"].as_str().unwrap())
+        .collect();
+    assert!(written.contains("'😀'"), "{written}");
+    assert!(!written.contains('\u{FFFD}'), "{written}");
+}
+
+#[test]
+fn real_replacement_characters_are_formatted_and_renamed() {
+    let text = "<?php\n\n$a\u{FFFD}   =   '\u{FFFD}';\n";
+    let root = project("real_replacement", &[("disk.php", text)]);
+    let mut client = Client::open(&root, &renames());
+    let opened = root.join("opened.php");
+    client.did_open(&opened, text);
+    for path in [root.join("disk.php"), opened] {
+        let written = formatted_text(&format_document(&mut client, &path));
+        assert!(written.contains("$a\u{FFFD} = '\u{FFFD}';"), "{written}");
+        let renamed = client.rename(&path, (2, 1), "total");
+        assert_eq!(renamed_places(&renamed), [(2, 1, "total".to_owned())]);
+    }
+}
+
+/// 補完の候補が文書に足す文字。`textEdit` と `additionalTextEdits` のもの。
+fn inserted(client: &mut Client, path: &Path, (line, column): (usize, usize)) -> Vec<String> {
+    let list = client.request("textDocument/completion", &at(path, line, column));
+    let items = list["items"].as_array().unwrap().iter();
+    items
+        .flat_map(|item| {
+            let imports = item["additionalTextEdits"].as_array().into_iter().flatten();
+            std::iter::once(&item["textEdit"]).chain(imports)
+        })
+        .map(|edit| edit["newText"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// `name` を足す候補があるか。
+fn offers(inserted: &[String], name: &str) -> bool {
+    inserted.iter().any(|text| text.contains(name))
+}
+
+#[test]
+fn variables_with_half_of_an_emoji_are_not_completed() {
+    let root = project("emoji_completion_variables", &[]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    let mut typed = Typed::open(
+        &mut client,
+        &path,
+        r"<?php\nfunction f() {\n    $ab\ud83d = 1;\n    $abc = 2;\n    $ab\n}\n",
+    );
+    let found = inserted(&mut client, &path, (4, 7));
+    assert!(offers(&found, "abc"), "{found:?}");
+    assert!(!offers(&found, "\u{FFFD}"), "{found:?}");
+
+    typed.replace(&mut client, 2, (8, 8), r"\ude00");
+    let found = inserted(&mut client, &path, (4, 7));
+    assert!(offers(&found, "abc"), "{found:?}");
+    assert!(offers(&found, "ab😀"), "{found:?}");
+}
+
+#[test]
+fn declarations_with_half_of_an_emoji_in_other_documents_are_not_completed() {
+    let root = project("emoji_completion_declarations", &[]);
+    let path = root.join("a.php");
+    let other = root.join("b.php");
+    let mut client = Client::open(&root, &json!({}));
+    let mut declared = Typed::open(
+        &mut client,
+        &other,
+        r"<?php\nfunction zz\ud83d() {}\nfunction zzz() {}\nclass Zy\ud83d {}\nclass Zyz {}\n",
+    );
+    Typed::open(&mut client, &path, r"<?php\nzz;\nnew Zy;\n");
+    let (function, class) = ((1, 2), (2, 6));
+
+    let found = inserted(&mut client, &path, function);
+    assert!(offers(&found, "zzz"), "{found:?}");
+    assert!(!offers(&found, "\u{FFFD}"), "{found:?}");
+    let found = inserted(&mut client, &path, class);
+    assert!(offers(&found, "Zyz"), "{found:?}");
+    assert!(!offers(&found, "\u{FFFD}"), "{found:?}");
+
+    // クラスの片側が残る間も、揃った関数は出す。
+    declared.replace(&mut client, 1, (12, 12), r"\ude00");
+    let found = inserted(&mut client, &path, function);
+    assert!(offers(&found, "zz😀"), "{found:?}");
+    let found = inserted(&mut client, &path, class);
+    assert!(!offers(&found, "\u{FFFD}"), "{found:?}");
+
+    declared.replace(&mut client, 3, (9, 9), r"\ude00");
+    let found = inserted(&mut client, &path, class);
+    assert!(offers(&found, "Zy😀"), "{found:?}");
+}
+
+#[test]
+fn names_with_real_replacement_characters_are_completed() {
+    let root = project("real_replacement_completion", &[]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open(
+        &path,
+        "<?php\nfunction f() {\n    $ab\u{FFFD} = 1;\n    $ab\n}\n",
+    );
+    let found = inserted(&mut client, &path, (3, 7));
+    assert!(offers(&found, "ab\u{FFFD}"), "{found:?}");
+}
+
+#[test]
+fn halves_in_other_documents_do_not_stop_formatting() {
+    let root = project("emoji_formatting_other", &[]);
+    let path = root.join("a.php");
+    let mut client = Client::open(&root, &json!({}));
+    Typed::open(&mut client, &root.join("b.php"), r"<?php\n// \ud83d\n");
+    client.did_open(&path, "<?php\n\n$a   =   '\u{FFFD}';\n");
+    let written = formatted_text(&format_document(&mut client, &path));
+    assert!(written.contains("$a = '\u{FFFD}';"), "{written}");
+}
+
 #[test]
 fn a_huge_content_length_does_not_crash_the_server() {
     let root = project("huge_length", &[]);

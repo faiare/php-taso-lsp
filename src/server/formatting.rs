@@ -5,10 +5,10 @@ use std::path::{Component, Path};
 
 use lsp_types::{FormattingOptions, Range, TextEdit};
 use serde_json::{Value, json};
+use taso_lsp_base::position::Positions;
 
 use super::php_files;
-use super::position::Positions;
-use super::query::{Client, Snapshot};
+use super::query::{Client, Snapshot, is_replaced};
 use crate::formatting::template::is_left_alone;
 use crate::formatting::{Options, Style, format, format_blade};
 use crate::keys::App;
@@ -17,7 +17,7 @@ use crate::parse::{Syntax, TextRange};
 /// Laravel の本体にだけあるクラス。
 const APPLICATION: &str = "Illuminate\\Foundation\\Application";
 
-/// ファイル `path` を整形する編集。`range` があれば、その中だけ。整形しなければ `null`。
+/// ファイル `path` を整形する編集。`range` があれば、その中だけ。整形しないか、片側だけの文字を書くことになれば `null`。
 pub fn edits(
     snapshot: &Snapshot,
     path: &Path,
@@ -51,12 +51,17 @@ pub fn edits(
     let Some(edits) = edits else {
         return Value::Null;
     };
+    // 書く文字は、この文書から来たものだけ。
+    let has_halves = snapshot.has_halves(path);
+    if has_halves && edits.iter().any(|edit| is_replaced(&edit.text)) {
+        return Value::Null;
+    }
     let offsets = edits
         .iter()
-        .flat_map(|edit| [edit.range.start, edit.range.end]);
-    let positions = Positions::new(client.encoding, text.as_bytes(), offsets.collect());
+        .flat_map(|edit| [edit.range.start as usize, edit.range.end as usize]);
+    let positions = Positions::new(client.encoding, text.as_bytes(), offsets);
     let edits = edits.into_iter().map(|edit| TextEdit {
-        range: positions.range(edit.range),
+        range: positions.range(edit.range.bytes()),
         new_text: edit.text,
     });
     json!(edits.collect::<Vec<_>>())

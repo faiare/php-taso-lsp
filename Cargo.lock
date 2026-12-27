@@ -670,6 +670,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "taso-lsp-base",
 ]
 
 [[package]]
@@ -981,6 +982,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "taso-lsp-base"
+version = "0.1.1"
+source = "git+https://github.com/faiare/taso-lsp-base?tag=v0.1.1#06be518dc949e5a91edef9d8d72d44492af5c4c8"
+dependencies = [
+ "lsp-server",
+ "lsp-types",
+ "serde_json",
 ]
 
 [[package]]

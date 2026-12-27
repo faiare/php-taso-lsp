@@ -16,7 +16,7 @@ use crate::completion::{Edit, Item, ItemKind, complete, signature};
 use crate::index::Index;
 use crate::infer::{KeyKind, Symbol};
 use crate::keys::App;
-use crate::parse::Syntax;
+use crate::parse::{Syntax, TextRange};
 use crate::types::Type;
 
 /// `text` の `offset` の候補。説明は、選ばれたものだけを [`resolve`] で足す。
@@ -55,7 +55,11 @@ pub fn items(
         // 文字列かタグの中でだけ、候補を開く。
         return json!(CompletionList::default());
     }
-    let range = |range| client.encoding.range(text.as_bytes(), range);
+    found.items.retain(|item| {
+        let import = item.import.as_ref();
+        !snapshot.has_lost(&item.text) && import.is_none_or(|edit| !snapshot.has_lost(&edit.text))
+    });
+    let range = |range: TextRange| client.encoding.range(text.as_bytes(), range.bytes());
     // 行と列は先頭から数えるので、候補ごとに求めない。
     let replaced = range(found.range);
     let import = |edit: Edit| TextEdit {

@@ -14,10 +14,11 @@ use lsp_types::{
 };
 use mago_allocator::LocalArena;
 use serde_json::{Value, json};
+use taso_lsp_base::position::Encoding;
+use taso_lsp_base::text::Text;
 
 use super::actions::{self, Asked};
 use super::pointed::{Pointed, Spot, declarations, documented_members};
-use super::position::Encoding;
 use super::search::Search;
 use super::tokens::{self, Legend};
 use super::{
@@ -38,7 +39,7 @@ pub struct Document {
     /// 相手の書いたままの URI。
     pub uri: Uri,
     pub version: i32,
-    pub text: Arc<str>,
+    pub text: Arc<Text>,
 }
 
 /// ある時点の状態。変わらないので、別のスレッドに渡せる。
@@ -54,7 +55,7 @@ impl Snapshot {
     /// 開いていればその内容、なければディスクの内容。
     pub fn source(&self, path: &Path) -> Option<Cow<'_, [u8]>> {
         match self.documents.get(path) {
-            Some(document) => Some(Cow::Borrowed(document.text.as_bytes())),
+            Some(document) => Some(Cow::Borrowed(document.text.as_str().as_bytes())),
             None => fs::read(path).ok().map(Cow::Owned),
         }
     }
@@ -62,6 +63,19 @@ impl Snapshot {
     /// 開いていれば、その版。
     pub fn version(&self, path: &Path) -> Option<i32> {
         Some(self.documents.get(path)?.version)
+    }
+
+    /// 開いていて、片側だけの文字（絵文字の片側など）が残っているか。
+    pub fn has_halves(&self, path: &Path) -> bool {
+        let open = self.documents.get(path);
+        open.is_some_and(|open| open.text.has_halves())
+    }
+
+    /// `written` に、開いている文書のどれかに残る片側だけの文字の、代わりのものがあるかもしれないか。
+    ///
+    /// もとの値と違うので、相手の文書に書いてはならず、同じ名前かどうかも分からない。
+    pub fn has_lost(&self, written: &str) -> bool {
+        is_replaced(written) && self.documents.values().any(|open| open.text.has_halves())
     }
 
     /// 参照を探す対象。
@@ -90,6 +104,11 @@ impl Snapshot {
             None => uri::from_path(path),
         }
     }
+}
+
+/// 片側だけの文字の代わりと同じ文字を含むか。もとからある `U+FFFD` かもしれない。
+pub(super) fn is_replaced(text: &str) -> bool {
+    text.contains(char::REPLACEMENT_CHARACTER)
 }
 
 /// 相手の受け取れる形。
@@ -421,7 +440,7 @@ impl Query {
         if let Some(Symbol::Variable(range)) = symbol {
             found.extend(snapshot.uri(&self.path).map(|uri| Location {
                 uri,
-                range: client.encoding.range(text.as_bytes(), range),
+                range: client.encoding.range(text.as_bytes(), range.bytes()),
             }));
         } else if let Some(symbol) = &symbol {
             let files = declaring_files(&snapshot.index, symbol);
@@ -455,7 +474,7 @@ impl Query {
                 uri: snapshot.uri(&key.path)?,
                 range: client
                     .encoding
-                    .range(&snapshot.source(&key.path)?, key.range),
+                    .range(&snapshot.source(&key.path)?, key.range.bytes()),
             })
         });
         let found = found.collect();
@@ -474,7 +493,7 @@ pub(super) fn linked(
     if !links {
         return json!(found);
     }
-    let origin = client.encoding.range(text.as_bytes(), name);
+    let origin = client.encoding.range(text.as_bytes(), name.bytes());
     let links = found.into_iter().map(|location| LocationLink {
         origin_selection_range: Some(origin),
         target_uri: location.uri,
@@ -539,7 +558,7 @@ fn hover(snapshot: &Snapshot, client: Client, text: &str, pointed: Option<Pointe
     }
     json!(Hover {
         contents: HoverContents::Markup(MarkupContent { kind, value }),
-        range: Some(client.encoding.range(text.as_bytes(), name)),
+        range: Some(client.encoding.range(text.as_bytes(), name.bytes())),
     })
 }
 
@@ -600,7 +619,7 @@ fn declared_in(
     let ranges = declared_ranges(&source, Syntax::of(path), symbol).into_iter();
     let locations = ranges.map(|range| Location {
         uri: uri.clone(),
-        range: encoding.range(&source, range),
+        range: encoding.range(&source, range.bytes()),
     });
     locations.collect()
 }

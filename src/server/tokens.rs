@@ -6,8 +6,8 @@ use lsp_types::{
 };
 use mago_syntax::cst::Program;
 use serde_json::{Value, json};
+use taso_lsp_base::position::Positions;
 
-use super::position::Positions;
 use super::query::{Client, includes};
 use crate::index::Index;
 use crate::parse::TextRange;
@@ -114,8 +114,8 @@ pub fn answer(program: &Program, index: &Index, client: Client, range: Option<Te
         found.retain(|token| asked.start < token.range.end && token.range.start < asked.end);
     }
     let ends = found.iter();
-    let ends = ends.flat_map(|token| [token.range.start, token.range.end]);
-    let positions = Positions::new(client.encoding, program.source_text, ends.collect());
+    let ends = ends.flat_map(|token| [token.range.start as usize, token.range.end as usize]);
+    let positions = Positions::new(client.encoding, program.source_text, ends);
     let mut line = 0;
     let mut start = 0;
     let mut data = Vec::new();
@@ -126,7 +126,7 @@ pub fn answer(program: &Program, index: &Index, client: Client, range: Option<Te
         let Range {
             start: from,
             end: to,
-        } = positions.range(token.range);
+        } = positions.range(token.range.bytes());
         if from.line > line {
             start = 0;
         }

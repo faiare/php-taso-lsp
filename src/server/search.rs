@@ -75,7 +75,7 @@ impl Search<'_> {
             range: self
                 .client
                 .encoding
-                .range(self.text.as_bytes(), place.range),
+                .range(self.text.as_bytes(), place.range.bytes()),
             kind: None,
         };
         let highlights: Vec<_> = places.iter().map(highlight).collect();
@@ -94,7 +94,10 @@ impl Search<'_> {
             return refused(&refusal, self.client.locale);
         }
         Some(Ok(json!(PrepareRenameResponse::RangeWithPlaceholder {
-            range: self.client.encoding.range(self.text.as_bytes(), name),
+            range: self
+                .client
+                .encoding
+                .range(self.text.as_bytes(), name.bytes()),
             placeholder: self.written(name).to_owned(),
         })))
     }
@@ -207,6 +210,9 @@ impl Search<'_> {
                 "名前空間の名前は変えられない"
             )));
         }
+        if self.snapshot.has_lost(whole) {
+            return Err(failed(&lost(locale)));
+        }
         if whole == "$this" {
             return Err(failed(&Refusal::Predefined(whole.into()).text(locale)));
         }
@@ -283,6 +289,15 @@ pub(super) fn unreadable(locale: Locale) -> String {
         locale,
         "Cannot read a file to change",
         "変えるファイルを読めない"
+    )
+}
+
+/// 片側だけの文字を、もとの値で書けないことを知らせる文。
+pub(super) fn lost(locale: Locale) -> String {
+    localized!(
+        locale,
+        "Cannot change this while half of an emoji remains in an open document",
+        "絵文字の片側だけの文字が残っているので変えられない"
     )
 }
 

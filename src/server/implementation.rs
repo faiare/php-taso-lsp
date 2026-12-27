@@ -159,7 +159,7 @@ impl Search<'_> {
         ranges.sort_unstable_by_key(|range| range.start);
         let locations = ranges.into_iter().map(|range| Location {
             uri: uri.clone(),
-            range: self.client.encoding.range(&source, range),
+            range: self.client.encoding.range(&source, range.bytes()),
         });
         locations.collect()
     }
