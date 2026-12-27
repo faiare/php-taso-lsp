@@ -671,6 +671,7 @@ dependencies = [
  "serde",
  "serde_json",
  "taso-lsp-base",
+ "taso-lsp-testing",
 ]
 
 [[package]]
@@ -986,11 +987,19 @@ dependencies = [
 
 [[package]]
 name = "taso-lsp-base"
-version = "0.1.1"
-source = "git+https://github.com/faiare/taso-lsp-base?tag=v0.1.1#06be518dc949e5a91edef9d8d72d44492af5c4c8"
+version = "0.2.0"
+source = "git+https://github.com/faiare/taso-lsp-base?tag=v0.2.0#ca0ea962d75d5bf26801e8b7b260023604286520"
 dependencies = [
  "lsp-server",
  "lsp-types",
+ "serde_json",
+]
+
+[[package]]
+name = "taso-lsp-testing"
+version = "0.2.0"
+source = "git+https://github.com/faiare/taso-lsp-base?tag=v0.2.0#ca0ea962d75d5bf26801e8b7b260023604286520"
+dependencies = [
  "serde_json",
 ]
 

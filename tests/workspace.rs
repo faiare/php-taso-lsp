@@ -3,8 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use taso_lsp_testing::client::{at, place, uri, write_file};
 
-use client::{Client, at, place, project, uri, write_file};
+use client::{Client, project};
 
 #[allow(dead_code, reason = "一部の項目だけを使う")]
 mod client;

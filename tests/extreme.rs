@@ -23,8 +23,9 @@ use php_taso_lsp::symbols::search::{locate, select};
 use php_taso_lsp::tokens::tokens;
 use php_taso_lsp::types::Type;
 use serde_json::json;
+use taso_lsp_testing::client::{at, uri};
 
-use client::{Client, at, project, uri};
+use client::{Client, project};
 
 #[allow(dead_code, reason = "一部の項目だけを使う")]
 mod client;
