@@ -11,7 +11,7 @@ use lsp_types::{
 use serde_json::json;
 
 use super::query::{Answer, Client, Snapshot};
-use super::search::{failed, unreadable};
+use super::search::{failed, lost, unreadable};
 use super::uri;
 use super::writer::{Writer, some};
 use crate::locale::{Locale, localized};
@@ -60,6 +60,9 @@ pub fn will_rename(
         Err(Stopped::Cancelled) => return None,
         Err(stopped) => return Some(Err(failed(&stopped.text(client.locale)))),
     };
+    if result.edits.iter().any(|(_, text)| snapshot.has_lost(text)) {
+        return Some(Err(failed(&lost(client.locale))));
+    }
     let mut writer = Writer::new(snapshot, client);
     let notice = notice(&result, &mut writer, client.locale);
     let edits = result.edits.iter().map(|(place, text)| (place, &**text));

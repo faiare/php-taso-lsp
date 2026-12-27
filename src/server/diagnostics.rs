@@ -33,7 +33,7 @@ pub fn report(snapshot: &Snapshot, path: &Path, client: Client) -> Value {
         let kind = diagnostic.message.kind();
         let (severity, code) = described(kind);
         Diagnostic {
-            range: client.encoding.range(&source, diagnostic.range),
+            range: client.encoding.range(&source, diagnostic.range.bytes()),
             severity: Some(severity),
             code: Some(NumberOrString::String(code.into())),
             source: Some(env!("CARGO_PKG_NAME").into()),

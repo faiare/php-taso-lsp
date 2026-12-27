@@ -11,11 +11,9 @@ mod folders;
 mod formatting;
 mod hints;
 mod implementation;
-mod input;
 mod moved;
 mod php_files;
 mod pointed;
-mod position;
 mod query;
 mod search;
 mod symbols;
@@ -61,6 +59,8 @@ use lsp_types::{
 };
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde_json::{Value, json};
+use taso_lsp_base::text::Text;
+use taso_lsp_base::transport::{self, Incoming, Marked};
 
 use crate::index::{FileSummary, Index};
 use crate::locale::{Locale, localized};
@@ -93,7 +93,7 @@ const WATCHING: &str = "php-taso-lsp/watching";
 
 /// メインループが受け取るもの。
 enum Event {
-    Message(Message),
+    Message(Incoming),
     /// 標準入力が閉じた。
     Disconnected,
     /// 索引作りの進み具合（百分率）。
@@ -153,9 +153,9 @@ fn read(input: &mut impl BufRead, events: &Sender<Event>) {
 
 fn read_messages(input: &mut impl BufRead, events: &Sender<Event>) {
     loop {
-        match input::read(input) {
-            Ok(Some(message)) => {
-                if events.send(Event::Message(message)).is_err() {
+        match transport::read(input) {
+            Ok(Some(incoming)) => {
+                if events.send(Event::Message(incoming)).is_err() {
                     return;
                 }
             }
@@ -197,8 +197,13 @@ fn await_initialize(
     outgoing: &Sender<Message>,
 ) -> Option<(RequestId, Value)> {
     for event in incoming {
+        let event = match event {
+            Event::Message(incoming) => incoming.message,
+            Event::Disconnected => break,
+            _ => continue,
+        };
         let (id, code, message) = match event {
-            Event::Message(Message::Request(request)) if request.method == Initialize::METHOD => {
+            Message::Request(request) if request.method == Initialize::METHOD => {
                 if request.params["capabilities"].is_object() {
                     return Some((request.id, request.params));
                 }
@@ -209,14 +214,13 @@ fn await_initialize(
                 );
                 (request.id, ErrorCode::InvalidParams, message)
             }
-            Event::Message(Message::Request(request)) => (
+            Message::Request(request) => (
                 request.id,
                 ErrorCode::ServerNotInitialized,
                 // 相手の言語は、まだ分からない。
                 "The server is not initialized".into(),
             ),
-            Event::Message(Message::Notification(sent)) if sent.method == Exit::METHOD => break,
-            Event::Disconnected => break,
+            Message::Notification(sent) if sent.method == Exit::METHOD => break,
             _ => continue,
         };
         let response = Response::new_err(id, code as i32, message);
@@ -396,18 +400,15 @@ impl Server {
     /// 起きたことを 1 つ扱う。終わるときは、終了コードを返す。
     fn handle(&mut self, event: Event) -> Option<ExitCode> {
         match event {
-            Event::Message(Message::Request(request)) => self.request(request),
-            Event::Message(Message::Notification(sent)) if sent.method != Exit::METHOD => {
-                self.notified(sent);
-            }
-            Event::Message(Message::Response(response)) => self.answered_by_client(&response),
-            Event::Message(Message::Notification(_)) | Event::Disconnected => {
-                return Some(if self.shut_down {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::FAILURE
-                });
-            }
+            Event::Message(Incoming { message, marked }) => match message {
+                Message::Request(request) => self.request(request),
+                Message::Notification(sent) if sent.method == Exit::METHOD => {
+                    return Some(self.exit_code());
+                }
+                Message::Notification(sent) => self.notified(sent, &marked),
+                Message::Response(response) => self.answered_by_client(&response),
+            },
+            Event::Disconnected => return Some(self.exit_code()),
             Event::Indexing(percentage) => {
                 if self.reporting == Reporting::Begun {
                     self.report(WorkDoneProgress::Report(WorkDoneProgressReport {
@@ -421,6 +422,14 @@ impl Server {
             Event::Answered { ticket, answer } => self.answered(ticket, answer),
         }
         None
+    }
+
+    fn exit_code(&self) -> ExitCode {
+        if self.shut_down {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        }
     }
 
     fn send(&self, message: impl Into<Message>) {
@@ -698,14 +707,14 @@ impl Server {
 
     // 知らせ。
 
-    fn notified(&mut self, sent: Notification) {
+    fn notified(&mut self, sent: Notification, marked: &Marked) {
         let method = sent.method.clone();
-        if let Err(error) = self.notification(sent) {
+        if let Err(error) = self.notification(sent, marked) {
             eprintln!("cannot read {method}: {error}");
         }
     }
 
-    fn notification(&mut self, sent: Notification) -> serde_json::Result<()> {
+    fn notification(&mut self, sent: Notification, marked: &Marked) -> serde_json::Result<()> {
         fn params<N: lsp_types::notification::Notification>(
             sent: Notification,
         ) -> serde_json::Result<N::Params> {
@@ -730,7 +739,7 @@ impl Server {
             DidOpenTextDocument::METHOD => {
                 let document = params::<DidOpenTextDocument>(sent)?.text_document;
                 let path = uri::opened(&document.uri, &document.language_id);
-                let edit = |_: Option<&str>| Some(document.text);
+                let edit = |_: Option<&Text>| Some(Text::open(document.text, marked));
                 self.edit(path, &document.uri, document.version, edit);
             }
             DidChangeTextDocument::METHOD => {
@@ -738,10 +747,8 @@ impl Server {
                 let encoding = self.client.encoding;
                 let VersionedTextDocumentIdentifier { uri, version } = &params.text_document;
                 self.edit(self.snapshot.path(uri), uri, *version, |before| {
-                    let mut text = before?.to_owned();
-                    for change in &params.content_changes {
-                        encoding.apply(&mut text, change);
-                    }
+                    let mut text = before?.clone();
+                    text.apply(encoding, &params.content_changes, marked);
                     Some(text)
                 });
             }
@@ -782,7 +789,7 @@ impl Server {
         path: Option<PathBuf>,
         uri: &Uri,
         version: i32,
-        edit: impl FnOnce(Option<&str>) -> Option<String>,
+        edit: impl FnOnce(Option<&Text>) -> Option<Text>,
     ) {
         let Some(path) = path else {
             return;
@@ -799,7 +806,7 @@ impl Server {
         let document = Document {
             uri: uri.clone(),
             version,
-            text: text.into(),
+            text: Arc::new(text),
         };
         // 標準の宣言は、もう索引にある。
         if !php_files::contains(&path) {
@@ -1097,7 +1104,7 @@ fn pool(name: &'static str, threads: usize) -> io::Result<ThreadPool> {
 
 /// 開いているファイルの宣言。解析が落ちたら、宣言がないものとする。
 fn summary(path: &Path, document: &Document) -> FileSummary {
-    summarize_file(path, document.text.as_bytes()).unwrap_or_default()
+    summarize_file(path, document.text.as_str().as_bytes()).unwrap_or_default()
 }
 
 fn error(code: ErrorCode, message: &str) -> ResponseError {
@@ -1196,7 +1203,10 @@ mod tests {
                 DocumentSymbolRequest::METHOD.into(),
                 json!({"textDocument": {"uri": "file:///nowhere/a.php"}}),
             );
-            server.handle(Event::Message(request.into()));
+            server.handle(Event::Message(Incoming {
+                message: request.into(),
+                marked: Marked::default(),
+            }));
         }
         assert!(incoming.try_recv().is_err(), "索引ができる前に答えた");
 

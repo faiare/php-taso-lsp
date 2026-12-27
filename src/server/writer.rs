@@ -39,7 +39,7 @@ impl<'a> Writer<'a> {
             self.sources.insert(place.path.clone(), source);
         }
         let source = &self.sources[&place.path];
-        Some(self.client.encoding.range(source, place.range))
+        Some(self.client.encoding.range(source, place.range.bytes()))
     }
 
     /// 作業フォルダーからのパス。複数あれば、フォルダーの名前から書く。

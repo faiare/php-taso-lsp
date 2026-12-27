@@ -1,5 +1,6 @@
 //! 構文解析の入口。書きかけのコードも読めるように、設定を 1 か所に揃える。
 
+use std::ops::Range;
 use std::path::Path;
 
 use mago_allocator::{Arena, LocalArena};
@@ -38,6 +39,11 @@ impl TextRange {
             start: offset(start),
             end: offset(start + length),
         }
+    }
+
+    #[must_use]
+    pub fn bytes(self) -> Range<usize> {
+        self.start as usize..self.end as usize
     }
 
     /// 後ろの `length` バイトだけの範囲。

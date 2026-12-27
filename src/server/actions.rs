@@ -118,6 +118,13 @@ pub fn answer(
     );
     let mut writer = Writer::new(snapshot, client);
     let found = found.into_iter().filter_map(|action| {
+        if action
+            .edits
+            .iter()
+            .any(|edit| snapshot.has_lost(&edit.text))
+        {
+            return None;
+        }
         let edits = action.edits.iter().map(|edit| {
             let place = Location {
                 path: path.to_owned(),
@@ -151,7 +158,7 @@ fn fixed<'a>(action: &Action, text: &str, client: Client, asked: &'a Asked) -> V
     }
     let codes = described(action.kind).1;
     let ranges = action.fixes.iter();
-    let ranges = ranges.map(|range| json!(client.encoding.range(text.as_bytes(), *range)));
+    let ranges = ranges.map(|range| json!(client.encoding.range(text.as_bytes(), range.bytes())));
     let ranges: Vec<Value> = ranges.collect();
     let known = asked.diagnostics.iter().filter(|diagnostic| {
         diagnostic["source"] == env!("CARGO_PKG_NAME")

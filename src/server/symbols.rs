@@ -8,10 +8,10 @@ use lsp_types::{DocumentSymbol, Location, OneOf, SymbolKind, WorkspaceSymbol};
 use mago_allocator::LocalArena;
 use rayon::prelude::*;
 use serde_json::{Value, json};
+use taso_lsp_base::position::Positions;
 
-use super::position::Positions;
 use super::query::{Client, Snapshot};
-use crate::parse::Syntax;
+use crate::parse::{Syntax, TextRange};
 use crate::symbols::Kind;
 use crate::symbols::outline::{Item, outline};
 use crate::symbols::search::{Declared, locate, select};
@@ -29,9 +29,9 @@ pub fn document(snapshot: &Snapshot, path: &Path, client: Client) -> Value {
     if client.nests_symbols {
         json!(nested(items, &positions, client.knows_enum_members))
     } else {
-        let at = |range| Location {
+        let at = |range: TextRange| Location {
             uri: uri.clone(),
-            range: positions.range(range),
+            range: positions.range(range.bytes()),
         };
         let mut found = Vec::new();
         flatten(items, None, &mut |item, container| {
@@ -47,10 +47,10 @@ pub fn document(snapshot: &Snapshot, path: &Path, client: Client) -> Value {
     }
 }
 
-fn collect_offsets(items: &[Item], offsets: &mut Vec<u32>) {
+fn collect_offsets(items: &[Item], offsets: &mut Vec<usize>) {
     for item in items {
         for range in [item.range, item.name_range] {
-            offsets.extend([range.start, range.end]);
+            offsets.extend([range.start as usize, range.end as usize]);
         }
         collect_offsets(&item.children, offsets);
     }
@@ -70,8 +70,8 @@ fn nested(
             kind: kind(item.kind, knows_enum_members),
             tags: None,
             deprecated: None,
-            range: positions.range(item.range),
-            selection_range: positions.range(item.name_range),
+            range: positions.range(item.range.bytes()),
+            selection_range: positions.range(item.name_range.bytes()),
             children: (!children.is_empty()).then_some(children),
         }
     });
@@ -145,7 +145,7 @@ fn in_file(
     let names: Vec<Declared> = wanted.iter().map(|(_, declared)| *declared).collect();
     let ranges = locate(program, &names);
     let offsets = ranges.iter().flatten();
-    let offsets = offsets.flat_map(|range| [range.start, range.end]).collect();
+    let offsets = offsets.flat_map(|range| [range.start as usize, range.end as usize]);
     let positions = Positions::new(client.encoding, &source, offsets);
     let found = wanted
         .iter()
@@ -159,7 +159,7 @@ fn in_file(
             let container = Some(declared.container).filter(|container| !container.is_empty());
             let location = Location {
                 uri: uri.clone(),
-                range: positions.range(range?),
+                range: positions.range(range?.bytes()),
             };
             let kind = kind(declared.kind, client.finds_enum_members);
             let name = format!("{sigil}{}", declared.name);
